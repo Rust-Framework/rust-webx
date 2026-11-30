@@ -210,7 +210,11 @@ pub fn handler(attr: TokenStream, item: TokenStream) -> TokenStream {
     WebxRequestMeta,
     attributes(
         frompath, fromquery, frombody, fromform, fromfile, fromheader, fromclaim, fromclient,
-        validate, request, serde
+        validate, request, serde,
+        // Aliases for `#[validate(<rule>)]`: a bare rule name is the same rule.
+        required, length, range, multiple_of, email, url, uuid, phone, id_card, pattern, one_of,
+        starts_with, ends_with, contains, each, nested, eq_field, ne_field, lt_field, le_field,
+        gt_field, ge_field, custom
     )
 )]
 pub fn webx_request_meta(input: TokenStream) -> TokenStream {

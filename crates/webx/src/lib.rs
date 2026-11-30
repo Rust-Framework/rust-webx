@@ -146,7 +146,10 @@ pub use webx_core::storage::{
 };
 pub use webx_core::stream::{SseEvent, SseResult, StreamEnd};
 pub use webx_core::time::{IClock, SystemClock, TestClock};
-pub use webx_core::validation::{char_len, email_is_valid};
+pub use webx_core::validation::{
+    char_len, email_is_valid, id_card_is_valid, phone_is_valid, url_is_valid, uuid_is_valid,
+    Pattern,
+};
 pub use webx_core::IPatchable;
 
 // --- DI extensions ---

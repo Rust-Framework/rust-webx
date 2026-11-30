@@ -35,6 +35,8 @@ bytes.workspace = true
 # TURN REST credentials (HMAC-SHA1) for the signaling control plane (2.4-1).
 hmac.workspace = true
 sha1.workspace = true
+# `#[validate(pattern = "...")]` matching (`Pattern`).
+regex.workspace = true
 data-encoding.workspace = true
 
 [target.'cfg(unix)'.dependencies]
@@ -42,4 +44,12 @@ libc = "0.2"
 
 [lints]
 workspace = true
+
+# cargo-semver-checks: 2.9.5 adds `ParamConstraint::{MultipleOf, Pattern, Enum, Items}`
+# (the extended declarative-validation rules). A downstream exhaustive `match` on
+# `ParamConstraint` must add a wildcard arm; the exception is registered in
+# CHANGELOG [2.9.5] and docs/design/compatibility.md §3. Drop this allow once the
+# semver baseline moves past v2.9.5.
+[package.metadata.cargo-semver-checks.lints]
+enum_variant_added = "allow"
 

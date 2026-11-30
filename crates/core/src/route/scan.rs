@@ -27,8 +27,16 @@ pub enum ParamConstraint {
     Minimum(f64),
     /// Inclusive numeric upper bound.
     Maximum(f64),
-    /// Semantic format (`"email"`).
+    /// The value must be an exact multiple of this number.
+    MultipleOf(f64),
+    /// Semantic format (`"email"`, `"url"`, `"uuid"`, `"phone"`, `"id-card"`).
     Format(&'static str),
+    /// Regular-expression shape constraint (JSON Schema `pattern`).
+    Pattern(&'static str),
+    /// The closed set of allowed values (JSON Schema `enum`).
+    Enum(&'static [&'static str]),
+    /// Constraints applied to each collection item (`each(...)`).
+    Items(&'static [ParamConstraint]),
 }
 
 /// Metadata about a request parameter for OpenAPI generation.

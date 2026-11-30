@@ -88,7 +88,11 @@ rust-webx 是刻意「有主见」的：它不追求做最小的路由库。如�
 - **零配置 Handler 注册** — `#[handler]` 属性宏自动向 DI 容器注册 Handler。
 - **认证与授权** — JWT Bearer（HS256/RS256/ES256 + JWKS/kid）、OIDC、Cookie 会话 + CSRF、刷新令牌轮换、TOTP/WebAuthn、mTLS、DPoP、HTTP Basic、RFC 7662/7009、OAuth 2.0 社交登录（GitHub/Google/Microsoft/GitLab/Gitee/钉钉/飞书/微信/微博/QQ/抖音/支付宝/Facebook），以及声明式 `#[authorize]`。机器身份另有四块：非对称 JWT 签发 + JWKS 发布（`Jwt.Signing`）、多 issuer/audience 资源服务器与 `scope` 校验、OAuth 2.0 client credentials 取机器令牌、外部 PDP 客户端——见 [JWT 与 JWKS](docs/rust-webx/09-auth-security/jwt-authentication.md)、[服务账号取 token](docs/rust-webx/09-auth-security/client-credentials.md)、[资源授权](docs/rust-webx/09-auth-security/resource-authorization.md)。快速上手见 [10 分钟认证快速上手](docs/rust-webx/09-auth-security/quickstart.md)。
 - **身份即请求字段** — `#[fromclaim] user: IdentityUser` 把认证身份（id、名称、邮箱、租户、角色）绑定为普通字段；Handler 不再解析 token。`#[fromclaim(optional)] viewer: Option<IdentityUser>` 覆盖匿名端点（匿名访问必须显式声明）。
-- **声明式校验** — 请求字段上的 `#[validate(length/range/email/custom)]` 在绑定后执行，失败汇入同一个 `400 problem+json` `errors`，并把约束同步进 OpenAPI（`minLength`/`minItems`/`minimum`/`format`）。
+- **声明式校验** — 请求字段上的 `#[validate(...)]` 或其裸别名（`#[email]`、`#[length(..)]` 等）：
+  `required`、长度/区间/整除、email/url/uuid/phone/id_card、`pattern`、`one_of`、前后缀/包含、
+  逐元素 `each(...)`、同型跨字段比较。在绑定后、handler 前执行，失败汇入同一个
+  `400 problem+json` `errors`，并把约束同步进 OpenAPI
+  （`minLength`/`minItems`/`minimum`/`multipleOf`/`pattern`/`enum`/`items`/`format`）。
 - **Keyset 分页、客户端信息、实例级校验** — `KeysetRequest`/`CursorPage` 与 offset `PagedRequest`/`PagedResult` 并存；`#[fromclient] ClientInfo` 绑定对端地址与受信 `X-Forwarded-For`；`RequestUser::require_owner`/`require_same_tenant` 收敛实例级 401/403。
 - **事务性 outbox** — `rust-webx-outbox` 提供端口、基于租约的 `OutboxDispatcher`（经 `EventDispatcher`：退避/死信/保留期）与 `InMemoryOutbox` 默认实现，`add_outbox` 注册。同事务入队属于数据适配：EF 参考实现在 `examples/adapters/outbox/ef`（`add_outbox_ef`，非发布）。
 - **面向 IM 规模的实时能力** — 一套事件模型、两种投递类（`EventDelivery::Competing` / `Broadcast`）：`RealtimeFanoutEvent` / `RealtimeUserFanoutEvent` 通过同一 `IEventPublisher` 跨节点扇出（Redis Pub/Sub、NATS 广播 subject、RabbitMQ fanout exchange），`RedisRealtimeEventStore` 共享续传日志，`IOnlinePresence`（含 Redis 实现与宿主心跳桥接）共享在线态，`WebSocketLimits::with_session_revalidation` 在 JWT/Cookie 会话被撤销后关闭实时连接（close `1008`）。见[多实例实时部署](docs/rust-webx/11-production/realtime-cluster.md)。
@@ -422,7 +426,7 @@ $env:CARGO_PROFILE_DEV_INCREMENTAL = 'true'    # 重新开启增量编译
   [compatibility.md](docs/design/compatibility.md) §3，升级窗口见
   [known-boundaries.md](docs/design/known-boundaries.md) C4。2.x 加性演进线见
   [2.5 升级指南](docs/rust-webx/16-migration/upgrade-to-2.5.md)；2.9.1 逐条改动见
-  [2.9.1 升级指南](docs/rust-webx/16-migration/upgrade-to-2.9.1.md)。
+  [2.9.1 升级指南](docs/rust-webx/16-migration/upgrade-to-2.9.1.md)。2.9.5 是加性补丁（声明式校验规则、逐条文案与本地化、嵌套对象校验），无需迁移。
 - **rust-ef 参考** — ORM 手册随 [`rust-ef`](https://crates.io/crates/rust-ef) crate 维护（见其 [docs.rs](https://docs.rs/rust-ef) 文档），`docbit` 示例使用。
 - `docbit` 参考应用也把这些文档作为实时网站提供（`GET /api/docs/rust-webx/...`）。Monorepo 开发时 `DocService` 按 slug 实时解析 sibling 仓库文档，无需将 sibling 文档复制到 `rust-webx/docs/`；standalone 发布时 `examples/docbit/publish.*` 在打包时从源仓库复制文档进 bundle。可通过 `RUST_FRAMEWORK_ROOT` 显式指定 monorepo 根目录。
 

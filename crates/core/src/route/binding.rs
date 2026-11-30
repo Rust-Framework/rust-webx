@@ -26,11 +26,13 @@ use crate::auth::IClaims;
 use crate::error::{Error, Result};
 use crate::form::{FormFile, MultipartForm};
 use crate::http::IHttpContext;
+use crate::localization::IStringLocalizer;
 use crate::problem::{FieldError, ProblemDetails};
 use crate::route::scan::ParamMeta;
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use crate::http::IHttpRequest;
 
@@ -163,6 +165,17 @@ pub trait RequestModel: Sized + Send + 'static {
     /// extra boxed future.
     fn bind_inline(ctx: &mut dyn IHttpContext) -> impl Future<Output = Result<Self>> + Send + '_ {
         async move { Self::bind(ctx).await }
+    }
+
+    /// Re-run this request's declarative rules against an already-built value.
+    ///
+    /// `#[validate(nested)]` on a body field uses this: the nested object was
+    /// produced by `serde`, so its own `bind` (and therefore its rules) never
+    /// ran. The derive overrides this method and evaluates the same rules
+    /// against `self`; the default does nothing, which keeps hand-written
+    /// models and rule-free request types working.
+    fn validate_bound(&self, binder: &mut Binder) {
+        let _ = binder;
     }
 }
 
@@ -397,12 +410,72 @@ pub struct Binder {
     /// dependency-injection or authorization error) must win over the aggregate
     /// binding error.
     fatal: Option<Error>,
+    /// The host's localizer, for `message_key` overrides. `None` keeps the
+    /// generated English messages.
+    ///
+    /// `AssertUnwindSafe` because `Binder` is a public type that was
+    /// `UnwindSafe`/`RefUnwindSafe` before this field existed: the trait object
+    /// is shared immutably and never crosses a `catch_unwind` boundary mutated,
+    /// and keeping the auto traits is what makes the addition a patch change.
+    localizer: Option<std::panic::AssertUnwindSafe<Arc<dyn IStringLocalizer>>>,
 }
 
 impl Binder {
     /// A binder with no recorded errors.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A binder that resolves `message_key` overrides through `localizer`.
+    pub fn with_localizer(localizer: Option<Arc<dyn IStringLocalizer>>) -> Self {
+        Self {
+            localizer: localizer.map(std::panic::AssertUnwindSafe),
+            ..Self::default()
+        }
+    }
+
+    /// A child binder for one nested object: empty, but sharing the localizer.
+    pub fn child(&self) -> Self {
+        Self {
+            errors: Vec::new(),
+            fatal: None,
+            localizer: self
+                .localizer
+                .as_ref()
+                .map(|inner| std::panic::AssertUnwindSafe(Arc::clone(&inner.0))),
+        }
+    }
+
+    /// Resolve a `message_key` override.
+    ///
+    /// `None` when no localizer is attached or the key is missing, so callers
+    /// fall back to the generated English default instead of leaking the key.
+    pub fn localize(&self, key: &str) -> Option<String> {
+        let resolved = self.localizer.as_ref()?.0.get(key);
+        (!resolved.resource_not_found).then_some(resolved.value)
+    }
+
+    /// Validate a nested object through its own `RequestModel::validate_bound`.
+    ///
+    /// Errors are recorded under `prefix.field` so a nested `city` cannot be
+    /// confused with a top-level `city`.
+    pub fn validate_nested<T: RequestModel>(&mut self, prefix: &str, value: &T) {
+        let mut child = self.child();
+        value.validate_bound(&mut child);
+        self.absorb(prefix, child);
+    }
+
+    /// Fold a child binder's field errors into this one, prefixing every field.
+    fn absorb(&mut self, prefix: &str, child: Binder) {
+        for error in child.errors {
+            self.errors.push(FieldError::new(
+                format!("{prefix}.{}", error.field),
+                error.message,
+            ));
+        }
+        if self.fatal.is_none() {
+            self.fatal = child.fatal;
+        }
     }
 
     /// Whether any field failed.

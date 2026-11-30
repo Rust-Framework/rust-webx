@@ -3,6 +3,72 @@
 All notable changes to **rust-webx** are documented in this file.
 
 
+## [2.9.5] — 2026-11-30 — 声明式校验成熟（别名 · 规则全集 · 消息与本地化 · 嵌套）
+
+> 设计权威：[docs/rust-webx/05-request-pattern/validation.md](docs/rust-webx/05-request-pattern/validation.md)
+
+### English
+
+**Additive patch.** Declarative validation grows from four rules into a complete input-shape
+toolkit. Existing declarations keep their behavior and their generated messages, and no API is
+removed; `cargo-semver-checks` against v2.9.4 reports additions only.
+
+#### Added
+
+- **Rule aliases** — a bare rule name is the same rule as `#[validate(<rule>)]`: `#[email]`,
+  `#[length(min = 3, max = 64)]`, `#[pattern("^...$")]`. One parser, one codegen; the macro tests
+  assert both spellings generate identical code.
+- **Complete rule set** — `required`, `length`, `range`, `multiple_of`, `email`, `url`, `uuid`,
+  `phone`, `id_card`, `pattern`, `one_of`, `starts_with`, `ends_with`, `contains`, `each(...)`,
+  same-type cross-field `eq_field` / `ne_field` / `lt_field` / `le_field` / `gt_field` /
+  `ge_field`, and `custom`. A rule that does not fit the field shape (for example `email` on a
+  number, `each` on a scalar) is a compile error.
+- **Per-rule messages** — `message = "..."` replaces the generated text; `message_key = "..."`
+  resolves through the host's `IStringLocalizer` and falls back to the generated English default
+  when no localizer or key exists. Both are rule arguments; omitting them keeps every existing
+  message byte-for-byte.
+- **Nested objects** — `#[validate(nested)]` runs a body object's own rules. The body path
+  decodes nested structs with `serde`, so their `bind` never ran and their rules used to be
+  silently ignored. Errors are keyed with the field prefix (`address.city`); the nested type must
+  derive both `Deserialize` and `WebxRequestMeta`.
+- **OpenAPI sync** — `multipleOf`, `pattern`, `enum` and `items` constraints, `format` for
+  url/uuid/phone/id-card, and `required: true` for the `required` rule.
+
+#### Changed
+
+- `cargo-semver-checks` baseline advanced to v2.9.4; the N-2 smoke is pinned to rust-webx 2.9.3.
+- `rust-webx-core` depends on `regex` (only for `pattern`). The derive crate validates `pattern`
+  with the same engine **and size limit** at build time, so a pattern that passes the macro cannot
+  fail on the request path.
+
+### 简体中文
+
+**加性补丁。** 声明式校验从 4 条规则扩展为完整的输入形状工具集；已有声明的行为与文案保持不变，
+没有删除任何 API。对 v2.9.4 的 `cargo-semver-checks` 只报告新增项。
+
+#### 新增
+
+- **规则别名** — 裸规则名与 `#[validate(<规则>)]` 是同一条规则：`#[email]`、
+  `#[length(min = 3, max = 64)]`、`#[pattern("^...$")]`。同一解析器、同一份代码生成；宏测试断言
+  两种写法生成完全相同的代码。
+- **完整规则集** — `required`、`length`、`range`、`multiple_of`、`email`、`url`、`uuid`、
+  `phone`、`id_card`、`pattern`、`one_of`、`starts_with`、`ends_with`、`contains`、`each(...)`、
+  同型跨字段 `eq_field` / `ne_field` / `lt_field` / `le_field` / `gt_field` / `ge_field` 与
+  `custom`。规则与字段形状不匹配（例如 `email` 用在数字上、`each` 用在标量上）是编译错误。
+- **逐条文案** — `message = "..."` 替换生成的文案；`message_key = "..."` 经宿主
+  `IStringLocalizer` 解析，未配置本地化或键缺失时回退到生成的英文默认。两者都是规则参数；
+  不写时已有文案逐字不变。
+- **嵌套对象** — `#[validate(nested)]` 执行 body 内嵌对象自己的规则。body 走 `serde` 解码，
+  内嵌类型的 `bind` 不会执行，此前它的规则是静默忽略的。错误键带字段前缀（`address.city`）；
+  内嵌类型必须同时 `derive(Deserialize)` 与 `derive(WebxRequestMeta)`。
+- **OpenAPI 同步** — `multipleOf`、`pattern`、`enum`、`items` 约束，url/uuid/phone/id-card 的
+  `format`，以及 `required` 规则生成的 `required: true`。
+
+#### 变更
+
+- `cargo-semver-checks` 基线前移到 v2.9.4；N-2 冒烟固定 rust-webx 2.9.3。
+- `rust-webx-core` 依赖 `regex`（只用于 `pattern`）。derive crate 在构建期用**同一个引擎与
+  同一大小限制**校验 `pattern`，因此宏里通过校验的模式不会在请求路径上失败。
 ## [2.9.4] — 2026-11-27 — 联邦认证与机器身份（F1–F4）+ 安全硬化
 
 ### English

@@ -1207,7 +1207,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx"
-version = "2.9.2"
+version = "2.9.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "51bb2c78b580b9bd6648c57cfb546021c576ce44cb7b3a1fda59fb3494d93325"
 dependencies = [
@@ -1232,7 +1232,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-client"
-version = "2.9.2"
+version = "2.9.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9676a65110d08d6b08090b5fde6e228b7c606b28a416d2216309e47a628065d7"
 dependencies = [
@@ -1257,7 +1257,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-core"
-version = "2.9.2"
+version = "2.9.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ab26e932e4ef440dbf7a58e0749bf19e5f36df981d7ca576bc1b73a113f78220"
 dependencies = [
@@ -1284,7 +1284,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-engine"
-version = "2.9.2"
+version = "2.9.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3da74fcf38e71d7b24c1d71511d118d496829bdc001083c8ea17d4b90a3b41bc"
 dependencies = [
@@ -1314,7 +1314,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-host"
-version = "2.9.2"
+version = "2.9.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4f8ae9b1c3a6d0f58b3cb3d3a392beff1e51eb2c80d0f4ff30ecaae60cbd9fa"
 dependencies = [
@@ -1361,7 +1361,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-macros"
-version = "2.9.2"
+version = "2.9.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "23a32cb683cc44c72bc3b1b9be04be9d682fa576417fc2daadfd2fe6ab73c898"
 dependencies = [
@@ -1372,7 +1372,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-openapi"
-version = "2.9.2"
+version = "2.9.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b032e4c02810a66ff75475e912fd13bd59c571662e2b9c4900c26a522deee427"
 dependencies = [
@@ -1383,7 +1383,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-outbox"
-version = "2.9.2"
+version = "2.9.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6589778ea4661671cf04b3ea5ff424eb41cf2cdf430b82d52de683a0b01bdf4f"
 dependencies = [
@@ -1397,7 +1397,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-spa"
-version = "2.9.2"
+version = "2.9.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "427cf9741f4faff290a0c6a4b1cdeb821b5af550198d389114b54a72a52528fc"
 dependencies = [

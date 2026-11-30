@@ -367,7 +367,18 @@ fn apply_constraints(schema: &mut JsonValue, constraints: &[ParamConstraint]) {
             }
             ParamConstraint::Minimum(value) => schema["minimum"] = json!(value),
             ParamConstraint::Maximum(value) => schema["maximum"] = json!(value),
+            ParamConstraint::MultipleOf(value) => schema["multipleOf"] = json!(value),
             ParamConstraint::Format(format) => schema["format"] = json!(format),
+            ParamConstraint::Pattern(pattern) => schema["pattern"] = json!(pattern),
+            ParamConstraint::Enum(values) => schema["enum"] = json!(values),
+            ParamConstraint::Items(items) => {
+                if !schema.get("items").is_some_and(JsonValue::is_object) {
+                    schema["items"] = json!({});
+                }
+                if let Some(item_schema) = schema.get_mut("items") {
+                    apply_constraints(item_schema, items);
+                }
+            }
         }
     }
 }
@@ -544,5 +555,44 @@ mod tests {
         );
         assert_eq!(number["minimum"], 18.0);
         assert_eq!(number["maximum"], 120.0);
+    }
+
+    #[test]
+    fn the_extended_rule_set_becomes_openapi_keywords() {
+        let mut schema = json!({ "type": "string" });
+        apply_constraints(
+            &mut schema,
+            &[
+                ParamConstraint::Pattern("^[a-z]+$"),
+                ParamConstraint::Enum(&["draft", "published"]),
+            ],
+        );
+        assert_eq!(schema["pattern"], "^[a-z]+$");
+        assert_eq!(schema["enum"], json!(["draft", "published"]));
+
+        let mut number = json!({ "type": "integer" });
+        apply_constraints(&mut number, &[ParamConstraint::MultipleOf(5.0)]);
+        assert_eq!(number["multipleOf"], 5.0);
+
+        // `each(...)` constraints document the item schema, not the array.
+        let mut array = json!({ "type": "array", "items": { "type": "string" } });
+        apply_constraints(
+            &mut array,
+            &[ParamConstraint::Items(&[
+                ParamConstraint::MinLength(1),
+                ParamConstraint::MaxLength(8),
+            ])],
+        );
+        assert_eq!(array["items"]["type"], "string");
+        assert_eq!(array["items"]["minLength"], 1);
+        assert_eq!(array["items"]["maxLength"], 8);
+
+        // A parameter without an `items` schema still gets one.
+        let mut bare = json!({ "type": "array" });
+        apply_constraints(
+            &mut bare,
+            &[ParamConstraint::Items(&[ParamConstraint::Format("email")])],
+        );
+        assert_eq!(bare["items"]["format"], "email");
     }
 }

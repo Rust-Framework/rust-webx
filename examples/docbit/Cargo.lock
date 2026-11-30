@@ -2110,7 +2110,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx"
-version = "2.9.4"
+version = "2.9.5"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2133,7 +2133,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-build"
-version = "2.9.4"
+version = "2.9.5"
 dependencies = [
  "brotli",
  "mime_guess",
@@ -2142,7 +2142,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-client"
-version = "2.9.4"
+version = "2.9.5"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2165,7 +2165,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-core"
-version = "2.9.4"
+version = "2.9.5"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2190,7 +2190,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-engine"
-version = "2.9.4"
+version = "2.9.5"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2218,7 +2218,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-host"
-version = "2.9.4"
+version = "2.9.5"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -2266,7 +2266,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-macros"
-version = "2.9.4"
+version = "2.9.5"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2275,7 +2275,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-openapi"
-version = "2.9.4"
+version = "2.9.5"
 dependencies = [
  "inventory",
  "rust-webx-core",
@@ -2284,7 +2284,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-outbox"
-version = "2.9.4"
+version = "2.9.5"
 dependencies = [
  "async-trait",
  "rust-dix",
@@ -2296,7 +2296,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-spa"
-version = "2.9.4"
+version = "2.9.5"
 dependencies = [
  "async-trait",
  "brotli-decompressor",

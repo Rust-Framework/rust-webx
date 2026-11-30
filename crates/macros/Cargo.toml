@@ -21,6 +21,10 @@ proc-macro = true
 syn.workspace = true
 quote.workspace = true
 proc-macro2.workspace = true
+# Compile-time `pattern = "..."` check with the *same* engine the request path
+# uses (`regex`), so a pattern that compiles here cannot fail (and panic) at
+# runtime on the size limit.
+regex.workspace = true
 
 [lints]
 workspace = true

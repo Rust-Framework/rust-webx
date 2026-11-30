@@ -2,8 +2,8 @@ use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote, ToTokens};
 use syn::{
-    parenthesized, parse_macro_input, Attribute, Data, DeriveInput, Field, Fields, GenericArgument,
-    Ident, LitStr, Meta, PathArguments, Token, Type,
+    parenthesized, parse_macro_input, spanned::Spanned, Attribute, Data, DeriveInput, Field,
+    Fields, GenericArgument, Ident, LitStr, Meta, PathArguments, Token, Type,
 };
 
 /// `#[derive(WebxRequestMeta)]` — declares where each request field comes from.
@@ -63,6 +63,28 @@ use syn::{
 /// query/path/header/claim only when marked explicitly.
 ///
 /// `#[request(queryall)]` forces unmarked fields to the query string.
+///
+/// # Validation
+///
+/// `#[validate(<rules>)]` adds input-shape checks that run inside `bind`, after
+/// the field is bound and before the handler: a failure is a `400` folded into
+/// the same `errors` map as a binding failure. Every rule also has a bare
+/// alias — `#[validate(email)]` and `#[email]` are the same rule, parsed by the
+/// same code and reflected into the same OpenAPI constraint.
+///
+/// | Rule | Applies to |
+/// |------|------------|
+/// | `required` | `String`, collections, `Option<T>` |
+/// | `length(min = N, max = N)` | `String` (characters), `Vec<T>` (items) |
+/// | `range(min = N, max = N)` | numeric scalars |
+/// | `multiple_of = N` | numeric scalars |
+/// | `email`, `url`, `uuid`, `phone`, `id_card` | `String` |
+/// | `pattern = "regex"` | `String` (syntax checked at compile time) |
+/// | `one_of("a", "b")` | `String` |
+/// | `starts_with` / `ends_with` / `contains = "text"` | `String` |
+/// | `each(<rules>)` | `Vec<T>` (rules run per item) |
+/// | `eq_field` / `ne_field` / `lt_field` / `le_field` / `gt_field` / `ge_field` | scalar fields of the same type |
+/// | `custom = "path::to::fn"` | any field (`fn(&T) -> Result<(), String>`) |
 pub fn derive_request_meta(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     match expand(&input) {
@@ -139,6 +161,14 @@ impl Shape {
 
     fn is_file(&self) -> bool {
         matches!(self, Shape::File | Shape::OptionalFile | Shape::Files)
+    }
+
+    /// The shape of one collection element (`Vec<T>` / `Option<Vec<T>>`).
+    fn element_shape(&self) -> Option<Shape> {
+        match self {
+            Shape::Many(ty) | Shape::OptionalMany(ty) => Some(shape_of(ty)),
+            _ => None,
+        }
     }
 
     /// Whether an absent value is acceptable (and therefore not "required").
@@ -729,9 +759,40 @@ enum BodyKind {
     Custom,
 }
 
+/// A per-rule message override.
+///
+/// The default message is generated from the rule (English, deterministic); an
+/// override replaces it either with literal text or with a resource key the
+/// host's `IStringLocalizer` resolves at request time.
+#[derive(Clone)]
+enum Message {
+    /// Literal text. In `each(...)`, `{}` is replaced by the failing index.
+    Literal(String),
+    /// Resource key; falls back to the generated default when it is missing.
+    Key(String),
+}
+
+/// One rule plus its optional message override.
+#[derive(Clone)]
+struct Rule {
+    kind: ValidationRule,
+    message: Option<Message>,
+}
+
+impl Rule {
+    fn new(kind: ValidationRule) -> Self {
+        Self {
+            kind,
+            message: None,
+        }
+    }
+}
+
 /// One `#[validate(...)]` rule compiled into the request binder.
 #[derive(Clone)]
 enum ValidationRule {
+    /// `required`: the value is present and not empty.
+    Required,
     /// `length(min = .., max = ..)` for strings (characters) / collections (items).
     Length { min: Option<u64>, max: Option<u64> },
     /// `range(min = .., max = ..)` for numeric scalars.
@@ -739,10 +800,165 @@ enum ValidationRule {
         min: Option<NumberBound>,
         max: Option<NumberBound>,
     },
+    /// `multiple_of = N` for numeric scalars.
+    MultipleOf(NumberBound),
     /// `email` for strings.
     Email,
+    /// `url` for strings.
+    Url,
+    /// `uuid` for strings.
+    Uuid,
+    /// `phone` for strings.
+    Phone,
+    /// `id_card` for strings.
+    IdCard,
+    /// `pattern = "..."` for strings; the syntax is checked at compile time.
+    Pattern(String),
+    /// `one_of("a", "b")` for strings.
+    OneOf(Vec<String>),
+    /// `starts_with = "..."` for strings.
+    StartsWith(String),
+    /// `ends_with = "..."` for strings.
+    EndsWith(String),
+    /// `contains = "..."` for strings.
+    Contains(String),
+    /// `each(...)`: every item of a collection must satisfy the nested rules.
+    Each(Vec<Rule>),
+    /// `nested`: run the field type's own rules on the value.
+    ///
+    /// The body path decodes nested objects with `serde`, so their `bind` never
+    /// runs; this is the explicit opt-in that applies the nested model's rules
+    /// anyway (errors are prefixed with the field name).
+    Nested,
+    /// Cross-field comparison against another field of the same request.
+    FieldCmp { other: Ident, op: FieldOp },
     /// `custom = "path::to::fn"` (`fn(&T) -> Result<(), String>`).
     Custom(syn::Path),
+}
+
+/// The comparison a `eq_field` / `lt_field` family rule performs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FieldOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl FieldOp {
+    fn operator(self) -> TokenStream2 {
+        match self {
+            FieldOp::Eq => quote! { == },
+            FieldOp::Ne => quote! { != },
+            FieldOp::Lt => quote! { < },
+            FieldOp::Le => quote! { <= },
+            FieldOp::Gt => quote! { > },
+            FieldOp::Ge => quote! { >= },
+        }
+    }
+
+    fn word(self) -> &'static str {
+        match self {
+            FieldOp::Eq => "match",
+            FieldOp::Ne => "differ from",
+            FieldOp::Lt => "be less than",
+            FieldOp::Le => "be at most",
+            FieldOp::Gt => "be greater than",
+            FieldOp::Ge => "be at least",
+        }
+    }
+}
+
+/// The rule names one `#[validate(...)]` (or bare attribute) accepts.
+const RULE_NAMES: &str = "`required`, `length`, `range`, `multiple_of`, `email`, `url`, \
+`uuid`, `phone`, `id_card`, `pattern`, `one_of`, `starts_with`, `ends_with`, `contains`, \
+`each`, `nested`, `eq_field`, `ne_field`, `lt_field`, `le_field`, `gt_field`, `ge_field`, \
+`custom` (every rule also accepts `message = \"...\"` / `message_key = \"...\"`)";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RuleKind {
+    Required,
+    Length,
+    Range,
+    MultipleOf,
+    Email,
+    Url,
+    Uuid,
+    Phone,
+    IdCard,
+    Pattern,
+    OneOf,
+    StartsWith,
+    EndsWith,
+    Contains,
+    Each,
+    Nested,
+    Custom,
+    EqField,
+    NeField,
+    LtField,
+    LeField,
+    GtField,
+    GeField,
+}
+
+impl RuleKind {
+    fn from_ident(ident: &Ident) -> Option<Self> {
+        Some(match ident.to_string().as_str() {
+            "required" => Self::Required,
+            "length" => Self::Length,
+            "range" => Self::Range,
+            "multiple_of" => Self::MultipleOf,
+            "email" => Self::Email,
+            "url" => Self::Url,
+            "uuid" => Self::Uuid,
+            "phone" => Self::Phone,
+            "id_card" => Self::IdCard,
+            "pattern" => Self::Pattern,
+            "one_of" => Self::OneOf,
+            "starts_with" => Self::StartsWith,
+            "ends_with" => Self::EndsWith,
+            "contains" => Self::Contains,
+            "each" => Self::Each,
+            "nested" => Self::Nested,
+            "custom" => Self::Custom,
+            "eq_field" => Self::EqField,
+            "ne_field" => Self::NeField,
+            "lt_field" => Self::LtField,
+            "le_field" => Self::LeField,
+            "gt_field" => Self::GtField,
+            "ge_field" => Self::GeField,
+            _ => return None,
+        })
+    }
+
+    /// The comparison of a cross-field rule.
+    fn field_op(self) -> Option<FieldOp> {
+        Some(match self {
+            Self::EqField => FieldOp::Eq,
+            Self::NeField => FieldOp::Ne,
+            Self::LtField => FieldOp::Lt,
+            Self::LeField => FieldOp::Le,
+            Self::GtField => FieldOp::Gt,
+            Self::GeField => FieldOp::Ge,
+            _ => return None,
+        })
+    }
+
+    /// The comparison rule's own name (for diagnostics).
+    fn field_rule_name(self) -> &'static str {
+        match self {
+            Self::EqField => "eq_field",
+            Self::NeField => "ne_field",
+            Self::LtField => "lt_field",
+            Self::LeField => "le_field",
+            Self::GtField => "gt_field",
+            Self::GeField => "ge_field",
+            _ => unreachable!("not a cross-field rule"),
+        }
+    }
 }
 
 /// One numeric bound: the literal for the comparison and its value for OpenAPI.
@@ -754,126 +970,729 @@ struct NumberBound {
     float: bool,
 }
 
-/// Parse every `#[validate(...)]` attribute on `field`.
+/// One rule invocation's arguments, normalized from either surface form.
+///
+/// `#[validate(length(min = 2))]` and the alias `#[length(min = 2)]` both reach
+/// [`apply_rule`] as [`RuleArgs::Paren`]; `#[validate(pattern = "...")]` and
+/// `#[pattern = "..."]` both arrive as [`RuleArgs::Expr`]. Keeping one parser for
+/// both spellings is what makes the alias a *synonym* instead of a second
+/// implementation that can drift.
+enum RuleArgs<'a> {
+    Bare,
+    Expr(syn::Expr),
+    Paren(syn::parse::ParseStream<'a>),
+}
+
+/// Parse every validation rule on `field`, in either spelling.
 ///
 /// Rules are validated against the field's shape here (compile-time error instead
-/// of a runtime surprise), and repeated attributes compose.
-fn parse_validation(field: &Field, shape: &Shape) -> syn::Result<Vec<ValidationRule>> {
+/// of a runtime surprise); repeated attributes and repeated rules compose in
+/// declaration order.
+fn parse_validation(field: &Field, shape: &Shape) -> syn::Result<Vec<Rule>> {
     let mut rules = Vec::new();
     for attr in &field.attrs {
-        if !attr.path().is_ident("validate") {
+        if attr.path().is_ident("validate") {
+            match &attr.meta {
+                Meta::List(_) => attr.parse_args_with(|input: syn::parse::ParseStream<'_>| {
+                    parse_rule_list(input, shape, &mut rules)
+                })?,
+                other => {
+                    return Err(syn::Error::new_spanned(
+                        other,
+                        "write the rules inside the attribute: `#[validate(length(min = 2))]`",
+                    ))
+                }
+            }
             continue;
         }
-        attr.parse_nested_meta(|meta| {
-            if meta.path.is_ident("email") {
-                if !is_string_shape(shape) {
-                    return Err(meta.error("`email` applies to a `String` field"));
-                }
-                rules.push(ValidationRule::Email);
-                return Ok(());
+
+        // A bare rule name is the alias for `#[validate(<rule>)]`.
+        let Some(kind) = attr.path().get_ident().and_then(RuleKind::from_ident) else {
+            continue;
+        };
+        let span = attr
+            .path()
+            .get_ident()
+            .map_or_else(|| attr.path().span(), Ident::span);
+        match &attr.meta {
+            Meta::Path(_) => apply_rule(kind, RuleArgs::Bare, span, shape, &mut rules)?,
+            Meta::NameValue(named) => {
+                apply_rule(
+                    kind,
+                    RuleArgs::Expr(named.value.clone()),
+                    span,
+                    shape,
+                    &mut rules,
+                )?;
             }
-            if meta.path.is_ident("length") {
-                let (min, max) = parse_length_bounds(&meta)?;
-                if min.is_none() && max.is_none() {
-                    return Err(meta.error("`length` needs `min` and/or `max`"));
-                }
-                if !(is_string_shape(shape) || is_collection_shape(shape)) {
-                    return Err(meta.error("`length` applies to a `String` or collection field"));
-                }
-                rules.push(ValidationRule::Length { min, max });
-                return Ok(());
-            }
-            if meta.path.is_ident("range") {
-                let (min, max) = parse_range_bounds(&meta)?;
-                if min.is_none() && max.is_none() {
-                    return Err(meta.error("`range` needs `min` and/or `max`"));
-                }
-                if !is_numeric_shape(shape) {
-                    return Err(meta.error("`range` applies to a numeric field"));
-                }
-                if is_unsigned_shape(shape)
-                    && (min.as_ref().is_some_and(|bound| bound.value < 0.0)
-                        || max.as_ref().is_some_and(|bound| bound.value < 0.0))
-                {
-                    return Err(
-                        meta.error("`range` bounds must be non-negative for an unsigned field")
-                    );
-                }
-                if is_integer_shape(shape)
-                    && (min.as_ref().is_some_and(|bound| bound.float)
-                        || max.as_ref().is_some_and(|bound| bound.float))
-                {
-                    return Err(meta.error("`range` bounds must be integers for an integer field"));
-                }
-                rules.push(ValidationRule::Range { min, max });
-                return Ok(());
-            }
-            if meta.path.is_ident("custom") {
-                let value = meta.value()?;
-                let lit: LitStr = value.parse()?;
-                let path: syn::Path = lit
-                    .parse()
-                    .map_err(|_| syn::Error::new_spanned(&lit, "`custom` needs a function path"))?;
-                rules.push(ValidationRule::Custom(path));
-                return Ok(());
-            }
-            Err(meta
-                .error("unknown validation rule; expected `length`, `range`, `email` or `custom`"))
-        })?;
+            Meta::List(_) => attr.parse_args_with(|input: syn::parse::ParseStream<'_>| {
+                apply_rule(kind, RuleArgs::Paren(input), span, shape, &mut rules)
+            })?,
+        }
     }
     Ok(rules)
 }
 
+fn parse_rule_list(
+    input: syn::parse::ParseStream<'_>,
+    shape: &Shape,
+    rules: &mut Vec<Rule>,
+) -> syn::Result<()> {
+    while !input.is_empty() {
+        // A list-level `message` overrides the rule right before it. Inside a
+        // rule's parentheses it overrides that rule instead; both spellings
+        // reach the same field.
+        if take_list_message(input, rules)? {
+            if input.peek(Token![,]) {
+                input.parse::<Token![,]>()?;
+            } else if !input.is_empty() {
+                return Err(input.error("expected `,` after `message`"));
+            }
+            continue;
+        }
+        let name: Ident = input.parse()?;
+        let kind = RuleKind::from_ident(&name).ok_or_else(|| {
+            syn::Error::new(
+                name.span(),
+                format!("unknown validation rule `{name}`; expected one of {RULE_NAMES}"),
+            )
+        })?;
+        if input.peek(Token![=]) {
+            input.parse::<Token![=]>()?;
+            let expr: syn::Expr = input.parse()?;
+            apply_rule(kind, RuleArgs::Expr(expr), name.span(), shape, rules)?;
+        } else if input.peek(syn::token::Paren) {
+            let content;
+            parenthesized!(content in input);
+            apply_rule(kind, RuleArgs::Paren(&content), name.span(), shape, rules)?;
+        } else {
+            apply_rule(kind, RuleArgs::Bare, name.span(), shape, rules)?;
+        }
+        if input.peek(Token![,]) {
+            input.parse::<Token![,]>()?;
+        } else if !input.is_empty() {
+            return Err(input.error("expected `,` between validation rules"));
+        }
+    }
+    Ok(())
+}
+
+/// Read `message = "..."` / `message_key = "..."` at the rule-list level and
+/// attach it to the rule that precedes it.
+fn take_list_message(input: syn::parse::ParseStream<'_>, rules: &mut [Rule]) -> syn::Result<bool> {
+    if input.is_empty() || !input.peek(Ident) {
+        return Ok(false);
+    }
+    let Ok(next) = input.fork().parse::<Ident>() else {
+        return Ok(false);
+    };
+    if next != "message" && next != "message_key" {
+        return Ok(false);
+    }
+    let message = parse_message_pair(input)?;
+    let Some(last) = rules.last_mut() else {
+        return Err(syn::Error::new(
+            next.span(),
+            "`message` must follow the rule it overrides",
+        ));
+    };
+    if last.message.is_some() {
+        return Err(syn::Error::new(
+            next.span(),
+            "a rule takes one `message` / `message_key` override",
+        ));
+    }
+    last.message = Some(message);
+    Ok(true)
+}
+
+/// Parse `message = "..."` or `message_key = "..."`.
+fn parse_message_pair(input: syn::parse::ParseStream<'_>) -> syn::Result<Message> {
+    let key: Ident = input.parse()?;
+    input.parse::<Token![=]>()?;
+    let literal: LitStr = input.parse()?;
+    if literal.value().is_empty() {
+        return Err(syn::Error::new(
+            literal.span(),
+            "a validation message must not be empty",
+        ));
+    }
+    Ok(match key.to_string().as_str() {
+        "message" => Message::Literal(literal.value()),
+        "message_key" => Message::Key(literal.value()),
+        other => {
+            return Err(syn::Error::new(
+                key.span(),
+                format!("expected `message` or `message_key`, found `{other}`"),
+            ))
+        }
+    })
+}
+
+/// Apply one rule after checking it against the field shape it will run on.
+fn apply_rule(
+    kind: RuleKind,
+    args: RuleArgs<'_>,
+    span: proc_macro2::Span,
+    shape: &Shape,
+    rules: &mut Vec<Rule>,
+) -> syn::Result<()> {
+    match kind {
+        RuleKind::Required => {
+            let message = message_only(args, span, "required")?;
+            if !(is_string_shape(shape) || is_collection_shape(shape)) {
+                return Err(syn::Error::new(
+                    span,
+                    "`required` applies to a `String` or collection field",
+                ));
+            }
+            rules.push(Rule {
+                kind: ValidationRule::Required,
+                message,
+            });
+        }
+        RuleKind::Nested => {
+            let message = message_only(args, span, "nested")?;
+            if message.is_some() {
+                return Err(syn::Error::new(
+                    span,
+                    "`nested` has no message of its own; put `message` on the nested \
+                     model's rules",
+                ));
+            }
+            if is_string_shape(shape)
+                || is_numeric_shape(shape)
+                || is_collection_shape(shape)
+                || shape.is_file()
+            {
+                return Err(syn::Error::new(
+                    span,
+                    "`nested` applies to a field whose type is a request model (a struct \
+                     that also derives `WebxRequestMeta`)",
+                ));
+            }
+            rules.push(Rule::new(ValidationRule::Nested));
+        }
+        RuleKind::Length => {
+            let content = rule_paren(args, span, "`length(min = N, max = N)`")?;
+            let (min, max, message) = parse_length_bounds(content)?;
+            if min.is_none() && max.is_none() {
+                return Err(syn::Error::new(span, "`length` needs `min` and/or `max`"));
+            }
+            if !(is_string_shape(shape) || is_collection_shape(shape)) {
+                return Err(syn::Error::new(
+                    span,
+                    "`length` applies to a `String` or collection field",
+                ));
+            }
+            rules.push(Rule {
+                kind: ValidationRule::Length { min, max },
+                message,
+            });
+        }
+        RuleKind::Range => {
+            let content = rule_paren(args, span, "`range(min = N, max = N)`")?;
+            let (min, max, message) = parse_range_bounds(content)?;
+            if min.is_none() && max.is_none() {
+                return Err(syn::Error::new(span, "`range` needs `min` and/or `max`"));
+            }
+            if !is_numeric_shape(shape) {
+                return Err(syn::Error::new(span, "`range` applies to a numeric field"));
+            }
+            if is_unsigned_shape(shape)
+                && (min.as_ref().is_some_and(|bound| bound.value < 0.0)
+                    || max.as_ref().is_some_and(|bound| bound.value < 0.0))
+            {
+                return Err(syn::Error::new(
+                    span,
+                    "`range` bounds must be non-negative for an unsigned field",
+                ));
+            }
+            if is_integer_shape(shape)
+                && (min.as_ref().is_some_and(|bound| bound.float)
+                    || max.as_ref().is_some_and(|bound| bound.float))
+            {
+                return Err(syn::Error::new(
+                    span,
+                    "`range` bounds must be integers for an integer field",
+                ));
+            }
+            rules.push(Rule {
+                kind: ValidationRule::Range { min, max },
+                message,
+            });
+        }
+        RuleKind::MultipleOf => {
+            let (expr, message) = rule_value_with_message(args, span, "`multiple_of = N`")?;
+            let Some((literal, value, float)) = eval_number(&expr) else {
+                return Err(syn::Error::new_spanned(
+                    expr,
+                    "`multiple_of` needs an integer or float literal",
+                ));
+            };
+            if value == 0.0 {
+                return Err(syn::Error::new(span, "`multiple_of` must not be zero"));
+            }
+            if !is_numeric_shape(shape) {
+                return Err(syn::Error::new(
+                    span,
+                    "`multiple_of` applies to a numeric field",
+                ));
+            }
+            if is_unsigned_shape(shape) && value < 0.0 {
+                return Err(syn::Error::new(
+                    span,
+                    "`multiple_of` must be positive for an unsigned field",
+                ));
+            }
+            if is_integer_shape(shape) && float {
+                return Err(syn::Error::new(
+                    span,
+                    "`multiple_of` must be an integer for an integer field",
+                ));
+            }
+            rules.push(Rule {
+                kind: ValidationRule::MultipleOf(NumberBound {
+                    literal,
+                    value,
+                    float,
+                }),
+                message,
+            });
+        }
+        RuleKind::Email | RuleKind::Url | RuleKind::Uuid | RuleKind::Phone | RuleKind::IdCard => {
+            let name = match kind {
+                RuleKind::Email => "email",
+                RuleKind::Url => "url",
+                RuleKind::Uuid => "uuid",
+                RuleKind::Phone => "phone",
+                _ => "id_card",
+            };
+            let message = message_only(args, span, name)?;
+            if !is_string_shape(shape) {
+                return Err(syn::Error::new(
+                    span,
+                    format!("`{name}` applies to a `String` field"),
+                ));
+            }
+            let kind = match kind {
+                RuleKind::Email => ValidationRule::Email,
+                RuleKind::Url => ValidationRule::Url,
+                RuleKind::Uuid => ValidationRule::Uuid,
+                RuleKind::Phone => ValidationRule::Phone,
+                _ => ValidationRule::IdCard,
+            };
+            rules.push(Rule { kind, message });
+        }
+        RuleKind::Pattern => {
+            let (literal, message) =
+                rule_string_with_message(args, span, "`pattern = \"^[a-z]+$\"`")?;
+            // Compile with the same engine and the same limits as the generated
+            // code, so a pattern accepted here can never fail on the request path.
+            if let Err(error) = regex::Regex::new(&literal.value()) {
+                return Err(syn::Error::new(
+                    literal.span(),
+                    format!("invalid regular expression: {error}"),
+                ));
+            }
+            if !is_string_shape(shape) {
+                return Err(syn::Error::new(
+                    span,
+                    "`pattern` applies to a `String` field",
+                ));
+            }
+            rules.push(Rule {
+                kind: ValidationRule::Pattern(literal.value()),
+                message,
+            });
+        }
+        RuleKind::OneOf => {
+            // `one_of("a", "b")` (the practical alias form) and
+            // `validate(one_of = ["a", "b"])` both land here; an attribute's
+            // `= value` must be a literal, so the alias uses the parenthesized
+            // list and only the nested form can carry an array.
+            let mut accepted = Vec::new();
+            let mut message = None;
+            match args {
+                RuleArgs::Paren(content) => {
+                    if content.peek(syn::token::Bracket) {
+                        let expr: syn::Expr = content.parse()?;
+                        message = message_after_value(content)?;
+                        accepted = one_of_values(&expr)?;
+                    } else {
+                        while !content.is_empty() {
+                            if content.peek(Ident) {
+                                // `one_of("a", "b", message = "...")`
+                                message = Some(parse_message_pair(content)?);
+                                break;
+                            }
+                            let literal: LitStr = content.parse().map_err(|_| {
+                                content.error("`one_of` values must be string literals")
+                            })?;
+                            accepted.push(literal.value());
+                            if content.peek(Token![,]) {
+                                content.parse::<Token![,]>()?;
+                            } else if !content.is_empty() {
+                                return Err(content.error("expected `,` between values"));
+                            }
+                        }
+                        if !content.is_empty() {
+                            return Err(content.error("`message` must be the last argument"));
+                        }
+                    }
+                }
+                RuleArgs::Expr(expr) => accepted = one_of_values(&expr)?,
+                RuleArgs::Bare => {
+                    return Err(syn::Error::new(span, "expected `one_of(\"a\", \"b\")`"))
+                }
+            }
+            if accepted.is_empty() {
+                return Err(syn::Error::new(span, "`one_of` needs at least one value"));
+            }
+            if !is_string_shape(shape) {
+                return Err(syn::Error::new(
+                    span,
+                    "`one_of` applies to a `String` field",
+                ));
+            }
+            rules.push(Rule {
+                kind: ValidationRule::OneOf(accepted),
+                message,
+            });
+        }
+        RuleKind::StartsWith | RuleKind::EndsWith | RuleKind::Contains => {
+            let name = match kind {
+                RuleKind::StartsWith => "starts_with",
+                RuleKind::EndsWith => "ends_with",
+                _ => "contains",
+            };
+            let (literal, message) =
+                rule_string_with_message(args, span, &format!("`{name} = \"text\"`"))?;
+            if !is_string_shape(shape) {
+                return Err(syn::Error::new(
+                    span,
+                    format!("`{name}` applies to a `String` field"),
+                ));
+            }
+            let value = literal.value();
+            let kind = match kind {
+                RuleKind::StartsWith => ValidationRule::StartsWith(value),
+                RuleKind::EndsWith => ValidationRule::EndsWith(value),
+                _ => ValidationRule::Contains(value),
+            };
+            rules.push(Rule { kind, message });
+        }
+        RuleKind::Each => {
+            let content = rule_paren(args, span, "`each(<rules>)`")?;
+            let Some(element) = shape.element_shape() else {
+                return Err(syn::Error::new(
+                    span,
+                    "`each` applies to a collection field",
+                ));
+            };
+            let mut nested = Vec::new();
+            parse_rule_list(content, &element, &mut nested)?;
+            if nested.is_empty() {
+                return Err(syn::Error::new(span, "`each` needs at least one rule"));
+            }
+            if nested
+                .iter()
+                .any(|rule| matches!(rule.kind, ValidationRule::Each(_)))
+            {
+                return Err(syn::Error::new(
+                    span,
+                    "`each` cannot be nested inside `each`",
+                ));
+            }
+            if nested.iter().any(|rule| {
+                matches!(
+                    rule.kind,
+                    ValidationRule::Required | ValidationRule::FieldCmp { .. }
+                )
+            }) {
+                return Err(syn::Error::new(
+                    span,
+                    "`each` accepts value rules only; `required` and cross-field rules \
+                     belong on the collection field",
+                ));
+            }
+            rules.push(Rule::new(ValidationRule::Each(nested)));
+        }
+        RuleKind::Custom => {
+            let (literal, message) =
+                rule_string_with_message(args, span, "`custom = \"path::to::fn\"`")?;
+            let path: syn::Path = literal
+                .parse()
+                .map_err(|_| syn::Error::new(literal.span(), "`custom` needs a function path"))?;
+            rules.push(Rule {
+                kind: ValidationRule::Custom(path),
+                message,
+            });
+        }
+        other => {
+            let op = other
+                .field_op()
+                .expect("every remaining rule is a cross-field comparison");
+            let (literal, message) = rule_string_with_message(
+                args,
+                span,
+                &format!("`{} = \"other_field\"`", other.field_rule_name()),
+            )?;
+            let target: Ident = literal.parse().map_err(|_| {
+                syn::Error::new(literal.span(), "a cross-field rule needs a field name")
+            })?;
+            rules.push(Rule {
+                kind: ValidationRule::FieldCmp { other: target, op },
+                message,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// The string literals of a `one_of` array expression.
+fn one_of_values(expr: &syn::Expr) -> syn::Result<Vec<String>> {
+    let syn::Expr::Array(array) = expr else {
+        return Err(syn::Error::new_spanned(
+            expr,
+            "`one_of` needs an array of string literals",
+        ));
+    };
+    let mut values = Vec::new();
+    for element in &array.elems {
+        match element {
+            syn::Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Str(literal),
+                ..
+            }) => values.push(literal.value()),
+            other => {
+                return Err(syn::Error::new_spanned(
+                    other,
+                    "`one_of` values must be string literals",
+                ))
+            }
+        }
+    }
+    Ok(values)
+}
+
+/// Accept no arguments, or exactly one `message` / `message_key`.
+fn message_only(
+    args: RuleArgs<'_>,
+    span: proc_macro2::Span,
+    name: &str,
+) -> syn::Result<Option<Message>> {
+    match args {
+        RuleArgs::Bare => Ok(None),
+        RuleArgs::Expr(_) => Err(syn::Error::new(
+            span,
+            format!("`{name}` takes no arguments (only `message` / `message_key`)"),
+        )),
+        RuleArgs::Paren(content) => {
+            let message = parse_message_pair(content)?;
+            if !content.is_empty() {
+                return Err(content.error("expected a single `message` / `message_key`"));
+            }
+            Ok(Some(message))
+        }
+    }
+}
+
+fn rule_paren<'a>(
+    args: RuleArgs<'a>,
+    span: proc_macro2::Span,
+    expected: &str,
+) -> syn::Result<syn::parse::ParseStream<'a>> {
+    match args {
+        RuleArgs::Paren(content) => Ok(content),
+        _ => Err(syn::Error::new(span, format!("expected {expected}"))),
+    }
+}
+
+/// Parse a rule's single value plus an optional trailing `message`.
+fn rule_value_with_message(
+    args: RuleArgs<'_>,
+    span: proc_macro2::Span,
+    expected: &str,
+) -> syn::Result<(syn::Expr, Option<Message>)> {
+    match args {
+        RuleArgs::Expr(expr) => Ok((expr, None)),
+        RuleArgs::Paren(content) => {
+            if content.is_empty() {
+                return Err(syn::Error::new(span, format!("expected {expected}")));
+            }
+            let expr: syn::Expr = content.parse()?;
+            let message = message_after_value(content)?;
+            Ok((expr, message))
+        }
+        RuleArgs::Bare => Err(syn::Error::new(span, format!("expected {expected}"))),
+    }
+}
+
+/// Read the `, message = "..."` tail of a rule's parentheses.
+fn message_after_value(input: syn::parse::ParseStream<'_>) -> syn::Result<Option<Message>> {
+    if input.is_empty() {
+        return Ok(None);
+    }
+    input
+        .parse::<Token![,]>()
+        .map_err(|_| input.error("expected `,` then `message = \"...\"`"))?;
+    let message = parse_message_pair(input)?;
+    if !input.is_empty() {
+        return Err(input.error("`message` must be the last argument"));
+    }
+    Ok(Some(message))
+}
+
+fn rule_string_with_message(
+    args: RuleArgs<'_>,
+    span: proc_macro2::Span,
+    expected: &str,
+) -> syn::Result<(LitStr, Option<Message>)> {
+    let (expr, message) = rule_value_with_message(args, span, expected)?;
+    match expr {
+        syn::Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Str(literal),
+            ..
+        }) => Ok((literal, message)),
+        other => Err(syn::Error::new_spanned(
+            other,
+            format!("expected {expected}"),
+        )),
+    }
+}
+
 fn parse_length_bounds(
-    meta: &syn::meta::ParseNestedMeta<'_>,
-) -> syn::Result<(Option<u64>, Option<u64>)> {
+    content: syn::parse::ParseStream<'_>,
+) -> syn::Result<(Option<u64>, Option<u64>, Option<Message>)> {
     let mut min = None;
     let mut max = None;
-    meta.parse_nested_meta(|inner| {
-        let target = if inner.path.is_ident("min") {
-            &mut min
-        } else if inner.path.is_ident("max") {
-            &mut max
-        } else {
-            return Err(inner.error("`length` takes `min` and/or `max`"));
-        };
-        let value = inner.value()?;
-        let literal: syn::LitInt = value.parse()?;
-        *target = Some(literal.base10_parse::<u64>()?);
-        Ok(())
-    })?;
-    Ok((min, max))
+    let mut message = None;
+    while !content.is_empty() {
+        let key: Ident = content.parse()?;
+        content.parse::<Token![=]>().map_err(|_| {
+            syn::Error::new(
+                key.span(),
+                "`length` takes `min = N`, `max = N` and optional `message = \"...\"`",
+            )
+        })?;
+        match key.to_string().as_str() {
+            "min" => {
+                let literal: syn::LitInt = content.parse()?;
+                min = Some(literal.base10_parse::<u64>()?);
+            }
+            "max" => {
+                let literal: syn::LitInt = content.parse()?;
+                max = Some(literal.base10_parse::<u64>()?);
+            }
+            "message" | "message_key" => {
+                if message.is_some() {
+                    return Err(syn::Error::new(
+                        key.span(),
+                        "a rule takes one `message` override",
+                    ));
+                }
+                let literal: LitStr = content.parse()?;
+                if literal.value().is_empty() {
+                    return Err(syn::Error::new(
+                        literal.span(),
+                        "a validation message must not be empty",
+                    ));
+                }
+                message = Some(if key == "message" {
+                    Message::Literal(literal.value())
+                } else {
+                    Message::Key(literal.value())
+                });
+            }
+            other => {
+                return Err(syn::Error::new(
+                    key.span(),
+                    format!("`length` takes `min`, `max` and `message`; found `{other}`"),
+                ))
+            }
+        }
+        if content.peek(Token![,]) {
+            content.parse::<Token![,]>()?;
+        } else if !content.is_empty() {
+            return Err(content.error("expected `,` between bounds"));
+        }
+    }
+    Ok((min, max, message))
 }
 
 fn parse_range_bounds(
-    meta: &syn::meta::ParseNestedMeta<'_>,
-) -> syn::Result<(Option<NumberBound>, Option<NumberBound>)> {
+    content: syn::parse::ParseStream<'_>,
+) -> syn::Result<(Option<NumberBound>, Option<NumberBound>, Option<Message>)> {
     let mut min = None;
     let mut max = None;
-    meta.parse_nested_meta(|inner| {
-        let target = if inner.path.is_ident("min") {
-            &mut min
-        } else if inner.path.is_ident("max") {
-            &mut max
-        } else {
-            return Err(inner.error("`range` takes `min` and/or `max`"));
-        };
-        let value = inner.value()?;
-        let expr: syn::Expr = value.parse()?;
+    let mut message = None;
+    while !content.is_empty() {
+        let key: Ident = content.parse()?;
+        content.parse::<Token![=]>().map_err(|_| {
+            syn::Error::new(
+                key.span(),
+                "`range` takes `min = N`, `max = N` and optional `message = \"...\"`",
+            )
+        })?;
+        if key == "message" || key == "message_key" {
+            if message.is_some() {
+                return Err(syn::Error::new(
+                    key.span(),
+                    "a rule takes one `message` override",
+                ));
+            }
+            let literal: LitStr = content.parse()?;
+            if literal.value().is_empty() {
+                return Err(syn::Error::new(
+                    literal.span(),
+                    "a validation message must not be empty",
+                ));
+            }
+            message = Some(if key == "message" {
+                Message::Literal(literal.value())
+            } else {
+                Message::Key(literal.value())
+            });
+            if content.peek(Token![,]) {
+                content.parse::<Token![,]>()?;
+            } else if !content.is_empty() {
+                return Err(content.error("expected `,` between bounds"));
+            }
+            continue;
+        }
+        let expr: syn::Expr = content.parse()?;
         let Some((literal, number, float)) = eval_number(&expr) else {
             return Err(syn::Error::new_spanned(
-                &expr,
+                expr,
                 "`range` bounds must be integer or float literals",
             ));
         };
-        *target = Some(NumberBound {
-            literal,
-            value: number,
-            float,
-        });
-        Ok(())
-    })?;
-    Ok((min, max))
+        if key == "min" {
+            min = Some(NumberBound {
+                literal,
+                value: number,
+                float,
+            });
+        } else if key == "max" {
+            max = Some(NumberBound {
+                literal,
+                value: number,
+                float,
+            });
+        } else {
+            return Err(syn::Error::new(
+                key.span(),
+                "`range` takes `min` and/or `max`",
+            ));
+        }
+        if content.peek(Token![,]) {
+            content.parse::<Token![,]>()?;
+        } else if !content.is_empty() {
+            return Err(content.error("expected `,` between bounds"));
+        }
+    }
+    Ok((min, max, message))
 }
 
 /// Evaluate a numeric expression (`5`, `3.5`, `-1`) for a range bound.
@@ -981,7 +1800,7 @@ struct FieldSpec {
     hint: &'static str,
     custom: Option<CustomKind>,
     /// Declarative `#[validate(...)]` rules (checked after binding).
-    validation: Vec<ValidationRule>,
+    validation: Vec<Rule>,
     /// Name of the hidden helper struct for flatten / custom deserializers.
     helper: Ident,
     /// `#[fromquery(nested)]`: the field binds as its own `RequestModel`.
@@ -1304,7 +2123,68 @@ fn build_fields(
         ));
     }
 
+    validate_cross_field_rules(&specs)?;
+
     Ok(specs)
+}
+
+/// Check every `eq_field` / `lt_field` / ... reference against the field list.
+///
+/// Both sides must be present, scalar-shaped and the same type: the generated
+/// comparison is `&T op &T`, so a mismatch would otherwise surface as a Rust type
+/// error inside macro output instead of a readable diagnostic.
+fn validate_cross_field_rules(specs: &[FieldSpec]) -> syn::Result<()> {
+    for field in specs {
+        for rule in &field.validation {
+            let ValidationRule::FieldCmp { other, .. } = &rule.kind else {
+                continue;
+            };
+            if *other == field.ident {
+                return Err(syn::Error::new_spanned(
+                    other,
+                    "a cross-field rule cannot compare a field with itself",
+                ));
+            }
+            let Some(target) = specs
+                .iter()
+                .find(|candidate| candidate.ident == *other && !candidate.skipped)
+            else {
+                return Err(syn::Error::new_spanned(
+                    other,
+                    format!("`{other}` is not a field of this request"),
+                ));
+            };
+            if !matches!(target.shape, Shape::Scalar(_) | Shape::Optional(_)) {
+                return Err(syn::Error::new_spanned(
+                    other,
+                    "a cross-field rule compares scalar fields; collections and files \
+                     cannot be compared",
+                ));
+            }
+            if !matches!(field.shape, Shape::Scalar(_) | Shape::Optional(_)) {
+                return Err(syn::Error::new_spanned(
+                    &field.ident,
+                    "a cross-field rule applies to a scalar field; use `each(...)` for \
+                     collections",
+                ));
+            }
+            if type_key(&target.ty) != type_key(&field.ty) {
+                return Err(syn::Error::new_spanned(
+                    other,
+                    format!(
+                        "`{}` and `{}` must have the same type to be compared",
+                        field.name, target.name
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A comparable spelling of a type (whitespace-insensitive).
+fn type_key(ty: &Type) -> String {
+    quote!(#ty).to_string().replace(' ', "")
 }
 
 // ---------------------------------------------------------------------------
@@ -1388,6 +2268,14 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
 
     let helpers = helper_structs(&fields);
     let binder = bind_fn(&fields, &plan);
+    // `validate_bound` re-runs the same declarative rules against `self`, which
+    // is what `#[validate(nested)]` needs for a serde-decoded body object.
+    let ref_checks: Vec<TokenStream2> = fields
+        .iter()
+        .filter(|f| !f.skipped)
+        .map(|f| validation_checks(f, ValueMode::Ref))
+        .chain(std::iter::once(cross_field_checks(&fields, ValueMode::Ref)))
+        .collect();
 
     let user_impl = fields
         .iter()
@@ -1426,6 +2314,10 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
             }
 
             #binder
+
+            fn validate_bound(&self, __binder: &mut ::webx::binding::Binder) {
+                #(#ref_checks)*
+            }
         }
 
         #user_impl
@@ -1499,9 +2391,31 @@ fn body_type_hint(field: &FieldSpec) -> &'static str {
 
 /// Compile-time OpenAPI constraints for one field's `#[validate]` rules.
 fn param_constraints(f: &FieldSpec) -> TokenStream2 {
+    let items = constraint_tokens(&f.validation);
+    quote! { &[#(#items),*] }
+}
+
+/// Whether the field is documented as required.
+///
+/// A non-optional field is required by its type; an `Option<T>` field becomes
+/// required on the wire when it carries the `required` rule (which rejects
+/// `None` at bind time), so the document follows the runtime.
+fn documented_required(f: &FieldSpec) -> bool {
+    f.required
+        || f.validation
+            .iter()
+            .any(|rule| matches!(rule.kind, ValidationRule::Required))
+}
+
+/// Translate rules into `ParamConstraint`s (recursively for `each`).
+///
+/// Only rules with a declarative shape are advertised: `custom`, the
+/// cross-field comparisons, `nested` and `required` (which becomes the
+/// parameter's `required` flag) have no schema keyword.
+fn constraint_tokens(rules: &[Rule]) -> Vec<TokenStream2> {
     let mut items = Vec::new();
-    for rule in &f.validation {
-        match rule {
+    for rule in rules {
+        match &rule.kind {
             ValidationRule::Length { min, max } => {
                 if let Some(min) = min {
                     items.push(quote! { ::webx::ParamConstraint::MinLength(#min) });
@@ -1520,14 +2434,78 @@ fn param_constraints(f: &FieldSpec) -> TokenStream2 {
                     items.push(quote! { ::webx::ParamConstraint::Maximum(#value) });
                 }
             }
+            ValidationRule::MultipleOf(bound) => {
+                let value = proc_macro2::Literal::f64_unsuffixed(bound.value);
+                items.push(quote! { ::webx::ParamConstraint::MultipleOf(#value) });
+            }
             ValidationRule::Email => {
                 items.push(quote! { ::webx::ParamConstraint::Format("email") })
             }
-            // A custom rule has no declarative shape to advertise.
-            ValidationRule::Custom(_) => {}
+            ValidationRule::Url => items.push(quote! { ::webx::ParamConstraint::Format("url") }),
+            ValidationRule::Uuid => items.push(quote! { ::webx::ParamConstraint::Format("uuid") }),
+            ValidationRule::Phone => {
+                items.push(quote! { ::webx::ParamConstraint::Format("phone") })
+            }
+            ValidationRule::IdCard => {
+                items.push(quote! { ::webx::ParamConstraint::Format("id-card") })
+            }
+            ValidationRule::Pattern(pattern) => {
+                let literal = LitStr::new(pattern, proc_macro2::Span::call_site());
+                items.push(quote! { ::webx::ParamConstraint::Pattern(#literal) });
+            }
+            ValidationRule::OneOf(values) => {
+                let literals: Vec<LitStr> = values
+                    .iter()
+                    .map(|value| LitStr::new(value, proc_macro2::Span::call_site()))
+                    .collect();
+                items.push(quote! { ::webx::ParamConstraint::Enum(&[#(#literals),*]) });
+            }
+            // Prefix / suffix / substring checks are regex-shaped in JSON Schema
+            // (`pattern` is unanchored, so `contains` maps to it directly).
+            ValidationRule::StartsWith(prefix) => {
+                let literal = LitStr::new(
+                    &format!("^{}", escape_regex(prefix)),
+                    proc_macro2::Span::call_site(),
+                );
+                items.push(quote! { ::webx::ParamConstraint::Pattern(#literal) });
+            }
+            ValidationRule::EndsWith(suffix) => {
+                let literal = LitStr::new(
+                    &format!("{}$", escape_regex(suffix)),
+                    proc_macro2::Span::call_site(),
+                );
+                items.push(quote! { ::webx::ParamConstraint::Pattern(#literal) });
+            }
+            ValidationRule::Contains(needle) => {
+                let literal = LitStr::new(&escape_regex(needle), proc_macro2::Span::call_site());
+                items.push(quote! { ::webx::ParamConstraint::Pattern(#literal) });
+            }
+            ValidationRule::Each(inner) => {
+                let nested = constraint_tokens(inner);
+                items.push(quote! { ::webx::ParamConstraint::Items(&[#(#nested),*]) });
+            }
+            ValidationRule::Required
+            | ValidationRule::FieldCmp { .. }
+            | ValidationRule::Nested
+            | ValidationRule::Custom(_) => {}
         }
     }
-    quote! { &[#(#items),*] }
+    items
+}
+
+/// Escape a literal for use inside a JSON Schema `pattern`.
+fn escape_regex(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        if matches!(
+            character,
+            '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$'
+        ) {
+            escaped.push('\\');
+        }
+        escaped.push(character);
+    }
+    escaped
 }
 
 /// OpenAPI parameter metadata.
@@ -1567,7 +2545,7 @@ fn param_meta(fields: &[FieldSpec], has_form: bool) -> Vec<TokenStream2> {
                 f.json_key.as_str()
             };
             let hint = body_type_hint(f);
-            let required = f.required;
+            let required = documented_required(f);
             let constraints = param_constraints(f);
             let json_key = if f.flattened {
                 quote! { ::core::option::Option::None }
@@ -1602,7 +2580,7 @@ fn param_meta(fields: &[FieldSpec], has_form: bool) -> Vec<TokenStream2> {
         } else {
             f.hint
         };
-        let required = f.required;
+        let required = documented_required(f);
         let constraints = param_constraints(f);
         let json_key = if f.src == Src::Auto && !has_form {
             let key = LitStr::new(&f.json_key, f.ident.span());
@@ -1788,6 +2766,8 @@ fn bind_fn(fields: &[FieldSpec], plan: &BindingPlan) -> TokenStream2 {
         .filter(|f| !f.skipped && f.nested)
         .map(bind_nested_field)
         .collect();
+    // Cross-field rules run last: both sides have a bound local by then.
+    let cross_checks = cross_field_checks(fields, ValueMode::Bound);
 
     let unknown_check = if plan.deny_unknown_fields {
         quote! {
@@ -1834,9 +2814,15 @@ fn bind_fn(fields: &[FieldSpec], plan: &BindingPlan) -> TokenStream2 {
 
                 #claim_guard
 
-                let mut __binder = ::webx::binding::Binder::new();
+                let mut __binder = ::webx::binding::Binder::with_localizer(
+                    // `message_key` overrides resolve through the host's
+                    // localizer; without one the generated defaults are used.
+                    ctx.dispatch_runtime()
+                        .and_then(|__runtime| __runtime.localizer().cloned()),
+                );
                 #(#statements)*
                 #(#nested_statements)*
+                #cross_checks
                 #unknown_check
 
                 if __binder.has_errors() {
@@ -1884,124 +2870,614 @@ enum Read {
 ///
 /// Runs after the field's local value is bound, records failures into `__binder`
 /// (same `400 errors` map as binding), and skips optional fields that are absent.
-fn validation_checks(f: &FieldSpec) -> TokenStream2 {
+/// How the generated message names the value: the field itself, or one item of
+/// a collection (`each`), where the message also carries the item index.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SubjectStyle {
+    Field,
+    Item,
+}
+
+/// Build the message for one failed rule.
+///
+/// The item style keeps one `{}` for the runtime index; everything else in the
+/// body is escaped so user-supplied text (a `one_of` value, a prefix) cannot
+/// break the `format!` call the item style emits.
+fn compose_message(style: SubjectStyle, field_name: &str, body: &str) -> String {
+    match style {
+        SubjectStyle::Field => format!("The `{field_name}` field{body}"),
+        SubjectStyle::Item => format!(
+            "The `{field_name}` item at index {{}}{}",
+            escape_braces(body)
+        ),
+    }
+}
+
+/// Escape `{` / `}` so a literal can be embedded in a `format!` template.
+fn escape_braces(value: &str) -> String {
+    value.replace('{', "{{").replace('}', "}}")
+}
+
+/// One failing condition and its message body (without the subject).
+///
+/// Emitting `(fails_when, body)` instead of a final `if` keeps `each` and the
+/// plain-field path on one rule table: only the `if` around it differs.
+fn rule_conditions(
+    rule: &ValidationRule,
+    shape: &Shape,
+    value: &TokenStream2,
+) -> Vec<(TokenStream2, String)> {
+    let mut out = Vec::new();
+    match rule {
+        ValidationRule::Length { min, max } => {
+            let string = is_string_shape(shape);
+            let len = if string {
+                quote! { ::webx::char_len(::core::convert::AsRef::<str>::as_ref(#value)) }
+            } else {
+                quote! { (#value).len() }
+            };
+            if let Some(min) = min {
+                out.push((
+                    quote! { #len < (#min as usize) },
+                    format!(" must be at least {min} {}.", unit_for(string, *min)),
+                ));
+            }
+            if let Some(max) = max {
+                out.push((
+                    quote! { #len > (#max as usize) },
+                    format!(" must be at most {max} {}.", unit_for(string, *max)),
+                ));
+            }
+        }
+        ValidationRule::Range { min, max } => {
+            let value_ty = shape.value_ty().expect("numeric shape");
+            // Float fields accept integer bounds (`18` means `18.0`); integer
+            // fields compare against the literal directly so an out-of-range
+            // bound is a compile-time error instead of a wrapping cast.
+            let cast = if is_float_shape(shape) {
+                quote! { as #value_ty }
+            } else {
+                quote! {}
+            };
+            if let Some(bound) = min {
+                let literal = &bound.literal;
+                out.push((
+                    quote! { * #value < (#literal #cast) },
+                    format!(" must be at least {}.", bound.value),
+                ));
+            }
+            if let Some(bound) = max {
+                let literal = &bound.literal;
+                out.push((
+                    quote! { * #value > (#literal #cast) },
+                    format!(" must be at most {}.", bound.value),
+                ));
+            }
+        }
+        ValidationRule::MultipleOf(bound) => {
+            let literal = &bound.literal;
+            let fails = if bound.float {
+                quote! { * #value % (#literal) != 0.0 }
+            } else {
+                quote! { * #value % (#literal) != 0 }
+            };
+            out.push((fails, format!(" must be a multiple of {}.", bound.value)));
+        }
+        ValidationRule::Email => out.push((
+            quote! { !::webx::email_is_valid(::core::convert::AsRef::<str>::as_ref(#value)) },
+            " must be a valid email address.".to_string(),
+        )),
+        ValidationRule::Url => out.push((
+            quote! { !::webx::url_is_valid(::core::convert::AsRef::<str>::as_ref(#value)) },
+            " must be a valid URL.".to_string(),
+        )),
+        ValidationRule::Uuid => out.push((
+            quote! { !::webx::uuid_is_valid(::core::convert::AsRef::<str>::as_ref(#value)) },
+            " must be a valid UUID.".to_string(),
+        )),
+        ValidationRule::Phone => out.push((
+            quote! { !::webx::phone_is_valid(::core::convert::AsRef::<str>::as_ref(#value)) },
+            " must be a valid phone number.".to_string(),
+        )),
+        ValidationRule::IdCard => out.push((
+            quote! { !::webx::id_card_is_valid(::core::convert::AsRef::<str>::as_ref(#value)) },
+            " must be a valid ID card number.".to_string(),
+        )),
+        ValidationRule::Pattern(pattern) => {
+            let literal = LitStr::new(pattern, proc_macro2::Span::call_site());
+            out.push((
+                quote! {{
+                    static __WEBX_PATTERN: ::std::sync::LazyLock<::webx::Pattern> =
+                        ::std::sync::LazyLock::new(|| {
+                            ::webx::Pattern::new(#literal)
+                                .expect("the `pattern` syntax is checked at compile time")
+                        });
+                    !__WEBX_PATTERN.is_match(::core::convert::AsRef::<str>::as_ref(#value))
+                }},
+                " must match the required format.".to_string(),
+            ));
+        }
+        ValidationRule::OneOf(values) => {
+            let literals: Vec<LitStr> = values
+                .iter()
+                .map(|value| LitStr::new(value, proc_macro2::Span::call_site()))
+                .collect();
+            out.push((
+                quote! {
+                    !::core::matches!(
+                        ::core::convert::AsRef::<str>::as_ref(#value),
+                        #(#literals)|*
+                    )
+                },
+                format!(" must be one of: {}.", values.join(", ")),
+            ));
+        }
+        ValidationRule::StartsWith(prefix) => {
+            let literal = LitStr::new(prefix, proc_macro2::Span::call_site());
+            out.push((
+                quote! {
+                    !::core::convert::AsRef::<str>::as_ref(#value).starts_with(#literal)
+                },
+                format!(" must start with `{prefix}`."),
+            ));
+        }
+        ValidationRule::EndsWith(suffix) => {
+            let literal = LitStr::new(suffix, proc_macro2::Span::call_site());
+            out.push((
+                quote! {
+                    !::core::convert::AsRef::<str>::as_ref(#value).ends_with(#literal)
+                },
+                format!(" must end with `{suffix}`."),
+            ));
+        }
+        ValidationRule::Contains(needle) => {
+            let literal = LitStr::new(needle, proc_macro2::Span::call_site());
+            out.push((
+                quote! {
+                    !::core::convert::AsRef::<str>::as_ref(#value).contains(#literal)
+                },
+                format!(" must contain `{needle}`."),
+            ));
+        }
+        ValidationRule::Required
+        | ValidationRule::Each(_)
+        | ValidationRule::Nested
+        | ValidationRule::FieldCmp { .. }
+        | ValidationRule::Custom(_) => {}
+    }
+    out
+}
+
+/// Where the check reads the field's value from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ValueMode {
+    /// The bound local `__f_<field>` (a scalar is `Option<T>` there).
+    Bound,
+    /// `&self.<field>` — used by the generated `validate_bound`.
+    Ref,
+}
+
+impl ValueMode {
+    /// The expression that yields the field's raw value (an `Option<T>` for a
+    /// scalar field, the value itself for collections).
+    fn expr(self, ident: &Ident) -> TokenStream2 {
+        match self {
+            Self::Bound => {
+                let local = format_ident!("__f_{}", ident);
+                quote! { #local }
+            }
+            Self::Ref => quote! { self.#ident },
+        }
+    }
+}
+
+/// Emit one `__binder.validation(...)` statement for a failed rule.
+///
+/// The default message is composed from the rule; an override replaces it.
+/// Inside `each(...)` the default carries `{}`, and an override may use `{}`
+/// for the failing item index (`index` is `Some(__index)` there).
+fn validation_statement(
+    field: &LitStr,
+    rule_message: Option<&Message>,
+    default: &LitStr,
+    index: Option<&TokenStream2>,
+    span: proc_macro2::Span,
+) -> TokenStream2 {
+    let default_expr = match index {
+        Some(index) => quote! { ::std::format!(#default, #index) },
+        None => quote! { #default },
+    };
+    // `unwrap_or_else` needs the fallback as an owned `String`.
+    let default_owned = match index {
+        Some(index) => quote! { ::std::format!(#default, #index) },
+        None => quote! { ::std::string::String::from(#default) },
+    };
+    match rule_message {
+        None => quote! { __binder.validation(#field, #default_expr); },
+        Some(Message::Literal(text)) => {
+            let literal = LitStr::new(text, span);
+            match index {
+                // `replace` instead of `format!`: a message may contain zero to
+                // many `{}`, and a `format!` with the wrong arity does not compile.
+                Some(index) => quote! {
+                    __binder.validation(
+                        #field,
+                        ::std::string::String::from(#literal)
+                            .replace("{}", &::std::string::ToString::to_string(#index)),
+                    );
+                },
+                None => quote! { __binder.validation(#field, #literal); },
+            }
+        }
+        Some(Message::Key(key)) => {
+            let key = LitStr::new(key, span);
+            let resolved = match index {
+                Some(index) => quote! {
+                    __binder.localize(#key).map(|__text| {
+                        __text.replace("{}", &::std::string::ToString::to_string(#index))
+                    })
+                },
+                None => quote! { __binder.localize(#key) },
+            };
+            quote! {
+                {
+                    let __overridden = #resolved;
+                    __binder.validation(#field, __overridden.unwrap_or_else(|| #default_owned));
+                }
+            }
+        }
+    }
+}
+
+/// Declarative `#[validate]` checks for one bound field.
+///
+/// Runs after the field's local value is bound, records failures into `__binder`
+/// (same `400 errors` map as binding), and skips optional fields that are absent.
+/// `required` is emitted before the "value is present" guard (it is what decides
+/// presence); `custom` reports the function's own message.
+fn validation_checks(f: &FieldSpec, mode: ValueMode) -> TokenStream2 {
     if f.validation.is_empty() {
         return quote! {};
     }
-    let local = format_ident!("__f_{}", f.ident);
     let field = LitStr::new(&f.name, f.ident.span());
-    let string = is_string_shape(&f.shape);
+    let value = mode.expr(&f.ident);
+    let mut presence = TokenStream2::new();
     let mut checks = TokenStream2::new();
 
     for rule in &f.validation {
-        match rule {
-            ValidationRule::Length { min, max } => {
-                let len = if string {
-                    quote! { ::webx::char_len(::core::convert::AsRef::<str>::as_ref(__value)) }
-                } else {
-                    quote! { __value.len() }
-                };
-                if let Some(min) = min {
-                    let message = LitStr::new(
-                        &format!(
-                            "The `{}` field must be at least {} {}.",
-                            f.name,
-                            min,
-                            unit_for(string, *min)
-                        ),
-                        f.ident.span(),
-                    );
-                    checks.extend(quote! {
-                        if #len < (#min as usize) {
-                            __binder.validation(#field, #message);
-                        }
-                    });
-                }
-                if let Some(max) = max {
-                    let message = LitStr::new(
-                        &format!(
-                            "The `{}` field must be at most {} {}.",
-                            f.name,
-                            max,
-                            unit_for(string, *max)
-                        ),
-                        f.ident.span(),
-                    );
-                    checks.extend(quote! {
-                        if #len > (#max as usize) {
-                            __binder.validation(#field, #message);
-                        }
-                    });
-                }
+        match &rule.kind {
+            ValidationRule::Required => {
+                presence.extend(required_checks(f, mode, rule.message.as_ref(), &field))
             }
-            ValidationRule::Range { min, max } => {
-                let value_ty = f.shape.value_ty().expect("numeric shape");
-                // Float fields accept integer bounds (`18` means `18.0`); integer
-                // fields compare against the literal directly so an out-of-range
-                // bound is a compile-time error instead of a wrapping cast.
-                let cast = if is_float_shape(&f.shape) {
-                    quote! { as #value_ty }
-                } else {
-                    quote! {}
+            // Cross-field rules are emitted once, after every field is bound.
+            ValidationRule::FieldCmp { .. } => {}
+            ValidationRule::Each(items) => checks.extend(each_checks(f, items, &field)),
+            ValidationRule::Nested => {}
+            ValidationRule::Custom(path) => {
+                let message = match rule.message.as_ref() {
+                    Some(Message::Literal(text)) => {
+                        let literal = LitStr::new(text, f.ident.span());
+                        quote! { #literal.to_string() }
+                    }
+                    Some(Message::Key(key)) => {
+                        let key = LitStr::new(key, f.ident.span());
+                        quote! { __binder.localize(#key).unwrap_or_else(|| __message.clone()) }
+                    }
+                    None => quote! { __message.clone() },
                 };
-                if let Some(bound) = min {
-                    let literal = &bound.literal;
-                    let message = LitStr::new(
-                        &format!("The `{}` field must be at least {}.", f.name, bound.value),
-                        f.ident.span(),
-                    );
-                    checks.extend(quote! {
-                        if *__value < (#literal #cast) {
-                            __binder.validation(#field, #message);
-                        }
-                    });
-                }
-                if let Some(bound) = max {
-                    let literal = &bound.literal;
-                    let message = LitStr::new(
-                        &format!("The `{}` field must be at most {}.", f.name, bound.value),
-                        f.ident.span(),
-                    );
-                    checks.extend(quote! {
-                        if *__value > (#literal #cast) {
-                            __binder.validation(#field, #message);
-                        }
-                    });
-                }
-            }
-            ValidationRule::Email => {
-                let message = LitStr::new(
-                    &format!("The `{}` field must be a valid email address.", f.name),
-                    f.ident.span(),
-                );
                 checks.extend(quote! {
-                    if !::webx::email_is_valid(::core::convert::AsRef::<str>::as_ref(__value)) {
+                    if let ::core::result::Result::Err(__message) = #path(__value) {
                         __binder.validation(#field, #message);
                     }
                 });
             }
-            ValidationRule::Custom(path) => {
-                checks.extend(quote! {
-                    if let ::core::result::Result::Err(__message) = #path(__value) {
-                        __binder.validation(#field, __message);
-                    }
-                });
+            kind => {
+                for (fails, body) in rule_conditions(kind, &f.shape, &quote! { __value }) {
+                    let default = LitStr::new(
+                        &compose_message(SubjectStyle::Field, &f.name, &body),
+                        f.ident.span(),
+                    );
+                    let emit = validation_statement(
+                        &field,
+                        rule.message.as_ref(),
+                        &default,
+                        None,
+                        f.ident.span(),
+                    );
+                    checks.extend(quote! {
+                        if #fails {
+                            #emit
+                        }
+                    });
+                }
             }
         }
     }
 
-    match f.shape {
-        Shape::Scalar(_) | Shape::Optional(_) | Shape::OptionalMany(_) => quote! {
-            if let ::core::option::Option::Some(__value) = &#local {
+    let guarded = if checks.is_empty() {
+        quote! {}
+    } else {
+        match (&f.shape, mode) {
+            (Shape::Scalar(_), ValueMode::Bound)
+            | (Shape::Optional(_), _)
+            | (Shape::OptionalMany(_), _) => quote! {
+                if let ::core::option::Option::Some(__value) = &#value {
+                    #checks
+                }
+            },
+            (Shape::Scalar(_), ValueMode::Ref) => quote! {
+                {
+                    let __value = &#value;
+                    #checks
+                }
+            },
+            (Shape::Many(_), _) => quote! {
+                let __value = &#value;
                 #checks
+            },
+            (Shape::File | Shape::OptionalFile | Shape::Files, _) => quote! {},
+        }
+    };
+
+    let nested = nested_statements(f, mode);
+
+    quote! {
+        #presence
+        #guarded
+        #nested
+    }
+}
+
+/// `nested`: validate the field's own request model and prefix its errors.
+fn nested_statements(f: &FieldSpec, mode: ValueMode) -> TokenStream2 {
+    let has_nested = f
+        .validation
+        .iter()
+        .any(|rule| matches!(rule.kind, ValidationRule::Nested));
+    if !has_nested {
+        return quote! {};
+    }
+    let value = mode.expr(&f.ident);
+    let prefix = LitStr::new(&f.name, f.ident.span());
+    match (&f.shape, mode) {
+        (Shape::Scalar(_), ValueMode::Bound) | (Shape::Optional(_), _) => quote! {
+            if let ::core::option::Option::Some(__nested) = &#value {
+                __binder.validate_nested(#prefix, __nested);
             }
         },
-        Shape::Many(_) => quote! {
-            let __value = &#local;
-            #checks
+        (Shape::Scalar(_), ValueMode::Ref) => quote! {
+            __binder.validate_nested(#prefix, &#value);
         },
-        Shape::File | Shape::OptionalFile | Shape::Files => quote! {},
+        _ => quote! {},
     }
+}
+
+/// `required`: the value must be there and not empty.
+///
+/// Presence is checked before the "only when bound" guard: an `Option<T>` field
+/// that is `None` never reaches the ordinary rule block, so it needs its own
+/// statement.
+fn required_checks(
+    f: &FieldSpec,
+    mode: ValueMode,
+    message: Option<&Message>,
+    field: &LitStr,
+) -> TokenStream2 {
+    let span = f.ident.span();
+    let value = mode.expr(&f.ident);
+    let required = LitStr::new(&format!("The `{}` field is required.", f.name), span);
+    let empty = LitStr::new(&format!("The `{}` field must not be empty.", f.name), span);
+    let string = is_string_shape(&f.shape);
+    let len = |value: TokenStream2| {
+        if string {
+            quote! { ::webx::char_len(::core::convert::AsRef::<str>::as_ref(#value)) }
+        } else {
+            quote! { (#value).len() }
+        }
+    };
+    // The override replaces whichever of the two default sentences fires.
+    let emit = |default: &LitStr, index: Option<&TokenStream2>| {
+        validation_statement(field, message, default, index, span)
+    };
+
+    match (&f.shape, mode) {
+        (Shape::Scalar(_), ValueMode::Bound) => {
+            let length = len(quote! { __value });
+            let emit = emit(&empty, None);
+            quote! {
+                if let ::core::option::Option::Some(__value) = &#value {
+                    if #length == 0 {
+                        #emit
+                    }
+                }
+            }
+        }
+        (Shape::Scalar(_), ValueMode::Ref) => {
+            let length = len(quote! { __value });
+            let emit = emit(&empty, None);
+            quote! {
+                {
+                    let __value = &#value;
+                    if #length == 0 {
+                        #emit
+                    }
+                }
+            }
+        }
+        (Shape::Optional(_), _) => {
+            let length = len(quote! { __value });
+            let missing = emit(&required, None);
+            let blank = emit(&empty, None);
+            quote! {
+                if #value.is_none() {
+                    #missing
+                } else if let ::core::option::Option::Some(__value) = &#value {
+                    if #length == 0 {
+                        #blank
+                    }
+                }
+            }
+        }
+        (Shape::Many(_), _) => {
+            let blank = emit(&empty, None);
+            quote! {
+                if #value.is_empty() {
+                    #blank
+                }
+            }
+        }
+        (Shape::OptionalMany(_), _) => {
+            let missing = emit(&required, None);
+            let blank = emit(&empty, None);
+            quote! {
+                match &#value {
+                    ::core::option::Option::None => { #missing }
+                    ::core::option::Option::Some(__value) if __value.is_empty() => { #blank }
+                    _ => {}
+                }
+            }
+        }
+        (Shape::File | Shape::OptionalFile | Shape::Files, _) => quote! {},
+    }
+}
+
+/// `each(...)`: run the nested rules over every item, reporting the first
+/// failure with its index.
+fn each_checks(f: &FieldSpec, rules: &[Rule], field: &LitStr) -> TokenStream2 {
+    let Some(element) = f.shape.element_shape() else {
+        return quote! {};
+    };
+    let span = f.ident.span();
+    let mut checks = TokenStream2::new();
+    for rule in rules {
+        if let ValidationRule::Custom(path) = &rule.kind {
+            // A custom failure's text is "The `tags` item at index 2: <reason>".
+            // An override replaces the prefix; `{}` in it is the failing index.
+            let default_prefix = LitStr::new(
+                &format!("The `{}` item at index {{}}", escape_braces(&f.name)),
+                span,
+            );
+            let prefix = match rule.message.as_ref() {
+                Some(Message::Literal(text)) => {
+                    let literal = LitStr::new(text, span);
+                    quote! {
+                        ::std::string::String::from(#literal)
+                            .replace("{}", &::std::string::ToString::to_string(__index))
+                    }
+                }
+                Some(Message::Key(key)) => {
+                    let key = LitStr::new(key, span);
+                    quote! {
+                        __binder.localize(#key)
+                            .map(|text| text.replace(
+                                "{}",
+                                &::std::string::ToString::to_string(__index),
+                            ))
+                            .unwrap_or_else(|| ::std::format!(#default_prefix, __index))
+                    }
+                }
+                None => quote! { ::std::format!(#default_prefix, __index) },
+            };
+            checks.extend(quote! {
+                if let ::core::result::Result::Err(__message) = #path(__item) {
+                    let __prefix = #prefix;
+                    __binder.validation(#field, ::std::format!("{}: {}", __prefix, __message));
+                    break;
+                }
+            });
+            continue;
+        }
+        for (fails, body) in rule_conditions(&rule.kind, &element, &quote! { __item }) {
+            let default = LitStr::new(&compose_message(SubjectStyle::Item, &f.name, &body), span);
+            let emit = validation_statement(
+                field,
+                rule.message.as_ref(),
+                &default,
+                Some(&quote! { __index }),
+                span,
+            );
+            checks.extend(quote! {
+                if #fails {
+                    #emit
+                    break;
+                }
+            });
+        }
+    }
+    quote! {
+        for (__index, __item) in __value.iter().enumerate() {
+            #checks
+        }
+    }
+}
+
+/// Cross-field rules, emitted after every field is bound.
+///
+/// In [`ValueMode::Bound`] both sides are `Option<T>` (a scalar that failed to
+/// bind is `None`), so the comparison only runs when both values are present.
+/// In [`ValueMode::Ref`] the values live on `self`: a scalar pair is compared
+/// directly, an optional pair only when both are `Some`.
+fn cross_field_checks(fields: &[FieldSpec], mode: ValueMode) -> TokenStream2 {
+    let mut checks = TokenStream2::new();
+    for field in fields.iter().filter(|field| !field.skipped) {
+        for rule in &field.validation {
+            let ValidationRule::FieldCmp { other, op } = &rule.kind else {
+                continue;
+            };
+            let left = mode.expr(&field.ident);
+            let right = mode.expr(other);
+            let operator = op.operator();
+            let default = LitStr::new(
+                &format!("The `{}` field must {} `{}`.", field.name, op.word(), other),
+                field.ident.span(),
+            );
+            let name = LitStr::new(&field.name, field.ident.span());
+            let emit = validation_statement(
+                &name,
+                rule.message.as_ref(),
+                &default,
+                None,
+                field.ident.span(),
+            );
+            let comparison = match mode {
+                ValueMode::Bound => quote! {
+                    if let (
+                        ::core::option::Option::Some(__left),
+                        ::core::option::Option::Some(__right),
+                    ) = (&#left, &#right)
+                    {
+                        if !(__left #operator __right) {
+                            #emit
+                        }
+                    }
+                },
+                ValueMode::Ref => quote! {
+                    if !(&#left #operator &#right) {
+                        #emit
+                    }
+                },
+            };
+            // An optional pair only compares when both values are present.
+            let comparison = if mode == ValueMode::Ref && matches!(field.shape, Shape::Optional(_))
+            {
+                quote! {
+                    if let (
+                        ::core::option::Option::Some(__left),
+                        ::core::option::Option::Some(__right),
+                    ) = (&#left, &#right)
+                    {
+                        if !(__left #operator __right) {
+                            #emit
+                        }
+                    }
+                }
+            } else {
+                comparison
+            };
+            checks.extend(comparison);
+        }
+    }
+    checks
 }
 
 /// Bind one `#[fromquery(nested)]` field through its own `RequestModel`.
@@ -2040,7 +3516,7 @@ fn bind_field(f: &FieldSpec, plan: &BindingPlan) -> TokenStream2 {
         Shape::File | Shape::OptionalFile => quote! { ::core::option::Option<::webx::FormFile> },
         Shape::Files => quote! { ::std::vec::Vec<::webx::FormFile> },
     };
-    let checks = validation_checks(f);
+    let checks = validation_checks(f, ValueMode::Bound);
 
     if f.nested {
         // The value is bound after the ordinary fields so the `BindInput` borrow
@@ -2796,9 +4272,9 @@ mod tests {
 
         let name = entry_with(&entries, "\"name\"");
         // The route method decides between body and query, so the source stays
-        // empty …
+        // empty —
         assert!(name.contains("source : \"\""), "{name}");
-        // … but the JSON key is there for the write-method case.
+        // — but the JSON key is there for the write-method case.
         assert!(
             name.contains("json_key : :: core :: option :: Option :: Some (\"name\")"),
             "{name}"
@@ -2921,5 +4397,240 @@ mod tests {
         let entries = param_entries(r#"struct Req { #[frombody] plain: String }"#);
         let plain = entry_with(&entries, "\"plain\"");
         assert!(plain.contains("constraints : & []"), "{plain}");
+    }
+
+    #[test]
+    fn a_bare_rule_name_is_the_same_declaration_as_validate() {
+        // The alias must be a *synonym*: same parser, same generated checks.
+        let alias = code(r#"struct Req { #[email] email: String }"#);
+        let nested = code(r#"struct Req { #[validate(email)] email: String }"#);
+        assert_eq!(
+            alias, nested,
+            "the alias must not be a second implementation"
+        );
+
+        let alias = code(r#"struct Req { #[length(min = 2, max = 4)] name: String }"#);
+        let nested = code(r#"struct Req { #[validate(length(min = 2, max = 4))] name: String }"#);
+        assert_eq!(alias, nested);
+    }
+
+    #[test]
+    fn several_rules_fit_in_one_attribute() {
+        let generated = code(
+            r#"struct Req {
+                #[validate(email, length(min = 3, max = 64))]
+                email: String,
+            }"#,
+        );
+        assert!(generated.contains("email_is_valid"), "{generated}");
+        assert!(generated.contains("char_len"), "{generated}");
+    }
+
+    #[test]
+    fn every_new_rule_reaches_the_generated_checks() {
+        let generated = code(
+            r#"struct Req {
+                #[required] name: Option<String>,
+                #[multiple_of = 5] count: u32,
+                #[url] site: String,
+                #[uuid] id: String,
+                #[phone] mobile: String,
+                #[id_card] card: String,
+                #[pattern = "^[a-z]+$"] slug: String,
+                #[one_of("draft", "published")] state: String,
+                #[starts_with = "ord_"] code: String,
+                #[ends_with = ".pdf"] file: String,
+                #[contains = "@"] handle: String,
+                #[each(length(min = 1, max = 8))] tags: Vec<String>,
+                #[validate(eq_field = "code")] confirm: String,
+            }"#,
+        );
+        for helper in [
+            "url_is_valid",
+            "uuid_is_valid",
+            "phone_is_valid",
+            "id_card_is_valid",
+            "Pattern :: new",
+            "is_match",
+            "starts_with",
+            "ends_with",
+            "contains",
+            "must not be empty",
+            "__index",
+            "__left",
+        ] {
+            assert!(
+                generated.contains(helper),
+                "missing `{helper}` in {generated}"
+            );
+        }
+        assert!(generated.contains("multiple of"), "{generated}");
+        assert!(generated.contains("must be one of"), "{generated}");
+        assert!(generated.contains("is required"), "{generated}");
+    }
+
+    #[test]
+    fn the_new_rules_are_reflected_in_param_meta() {
+        let entries = param_entries(
+            r#"struct Req {
+                #[frombody] #[multiple_of = 5] count: u32,
+                #[frombody] #[pattern = "^[a-z]+$"] slug: String,
+                #[frombody] #[one_of("a", "b")] state: String,
+                #[frombody] #[starts_with = "x."] code: String,
+                #[frombody] #[each(length(min = 1, max = 8))] tags: Vec<String>,
+                #[frombody] #[required] name: Option<String>,
+            }"#,
+        );
+        assert!(
+            entry_with(&entries, "\"count\"").contains("ParamConstraint :: MultipleOf"),
+            "{}",
+            entry_with(&entries, "\"count\"")
+        );
+        let slug = entry_with(&entries, "\"slug\"");
+        assert!(slug.contains("ParamConstraint :: Pattern"), "{slug}");
+        assert!(slug.contains("\"^[a-z]+$\""), "{slug}");
+        let state = entry_with(&entries, "\"state\"");
+        assert!(state.contains("ParamConstraint :: Enum"), "{state}");
+        let code = entry_with(&entries, "\"code\"");
+        assert!(code.contains("Pattern"), "{code}");
+        assert!(code.contains("\"^x\\\\.\""), "{code}");
+        let tags = entry_with(&entries, "\"tags\"");
+        assert!(tags.contains("ParamConstraint :: Items"), "{tags}");
+        // `required` on an `Option<T>` becomes a required parameter.
+        assert!(
+            entry_with(&entries, "\"name\"").contains("required : true"),
+            "{}",
+            entry_with(&entries, "\"name\"")
+        );
+    }
+
+    #[test]
+    fn new_rules_are_checked_against_the_field_shape() {
+        assert!(err(r#"struct Req { #[required] count: u32 }"#).contains("collection field"));
+        assert!(err(r#"struct Req { #[email] count: u32 }"#).contains("String"));
+        assert!(
+            err(r#"struct Req { #[each(range(min = 1))] tags: Vec<String> }"#).contains("numeric")
+        );
+        assert!(err(r#"struct Req { #[each(length(min = 1))] count: u32 }"#).contains("collection"));
+        assert!(
+            err(r#"struct Req { #[validate(each(required))] tags: Vec<String> }"#)
+                .contains("value rules only")
+        );
+        assert!(err(r#"struct Req { #[pattern = "[a-z"] slug: String }"#)
+            .contains("invalid regular expression"));
+        // The compile-time check uses the same engine as the request path, so a
+        // pattern that would exceed `Regex`' size limit is rejected here instead
+        // of panicking on the first request.
+        assert!(
+            err(r#"struct Req { #[pattern = "a{1000000}"] slug: String }"#).contains("size limit")
+        );
+        assert!(err(r#"struct Req { #[multiple_of = 0] count: u8 }"#).contains("zero"));
+        assert!(err(r#"struct Req { #[url = "x"] site: String }"#).contains("takes no arguments"));
+    }
+
+    #[test]
+    fn cross_field_rules_are_checked_at_compile_time() {
+        assert!(
+            err(r#"struct Req { #[validate(eq_field = "missing")] a: String, b: String }"#)
+                .contains("not a field")
+        );
+        assert!(err(r#"struct Req { #[validate(eq_field = "a")] a: String }"#).contains("itself"));
+        assert!(
+            err(r#"struct Req { #[validate(eq_field = "b")] a: String, b: u32 }"#)
+                .contains("same type")
+        );
+        assert!(
+            err(r#"struct Req { #[validate(lt_field = "b")] a: String, b: Vec<String> }"#)
+                .contains("collections")
+        );
+        assert!(err(
+            r#"struct Req { #[validate(eq_field = "b")] a: Vec<String>, b: Vec<String> }"#
+        )
+        .contains("collections"));
+    }
+
+    #[test]
+    fn a_message_override_replaces_the_generated_default() {
+        // Literal override, alias form.
+        let generated =
+            code(r#"struct Req { #[email(message = "邮箱格式不正确")] email: String }"#);
+        assert!(generated.contains("邮箱格式不正确"), "{generated}");
+        assert!(
+            !generated.contains("must be a valid email address"),
+            "{generated}"
+        );
+
+        // Literal override after a list-level rule.
+        let generated =
+            code(r#"struct Req { #[validate(pattern = "^x$", message = "nope")] slug: String }"#);
+        assert!(generated.contains("nope"), "{generated}");
+
+        // Resource key: resolved through the binder, default kept as fallback.
+        let generated = code(
+            r#"struct Req { #[length(min = 3, message_key = "validation.username")] name: String }"#,
+        );
+        assert!(generated.contains("localize"), "{generated}");
+        assert!(generated.contains("validation.username"), "{generated}");
+        assert!(generated.contains("at least 3"), "{generated}");
+
+        // `one_of` accepts the override after its value list.
+        let generated =
+            code(r#"struct Req { #[one_of("a", "b", message = "pick one")] state: String }"#);
+        assert!(generated.contains("pick one"), "{generated}");
+    }
+
+    #[test]
+    fn message_misuse_is_a_compile_error() {
+        assert!(
+            err(r#"struct Req { #[length(min = 1, message = "")] name: String }"#)
+                .contains("must not be empty")
+        );
+        assert!(err(
+            r#"struct Req { #[validate(email, message = "x", message_key = "y")] a: String }"#
+        )
+        .contains("one `message`"));
+        assert!(
+            err(r#"struct Req { #[validate(message = "x", email)] a: String }"#)
+                .contains("must follow the rule")
+        );
+        assert!(
+            err(r#"struct Req { #[validate(nested, message = "x")] a: String }"#)
+                .contains("`nested` applies")
+        );
+    }
+
+    #[test]
+    fn nested_validation_is_generated_and_shape_checked() {
+        let generated = code(r#"struct Req { #[frombody] #[validate(nested)] address: Address }"#);
+        assert!(generated.contains("validate_nested"), "{generated}");
+        assert!(generated.contains("fn validate_bound"), "{generated}");
+
+        // The bare alias is the same rule.
+        let aliased = code(r#"struct Req { #[frombody] #[nested] address: Address }"#);
+        assert!(aliased.contains("validate_nested"), "{aliased}");
+
+        // A scalar cannot be `nested`.
+        assert!(err(r#"struct Req { #[validate(nested)] name: String }"#).contains("request model"));
+        assert!(
+            err(r#"struct Req { #[validate(nested)] tags: Vec<String> }"#)
+                .contains("request model")
+        );
+    }
+
+    #[test]
+    fn validate_bound_repeats_the_same_rules_against_self() {
+        let generated = code(
+            r#"struct Req {
+                #[email] email: String,
+                #[validate(eq_field = "email")] confirm: String,
+            }"#,
+        );
+        let bound = generated
+            .split("fn validate_bound")
+            .nth(1)
+            .expect("validate_bound generated");
+        assert!(bound.contains("email_is_valid"), "{bound}");
+        assert!(bound.contains("self . confirm"), "{bound}");
+        assert!(bound.contains("self . email"), "{bound}");
     }
 }

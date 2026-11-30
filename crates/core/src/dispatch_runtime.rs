@@ -27,6 +27,12 @@ use crate::route::scan::HandlerCache;
 pub struct DispatchRuntime {
     provider: Arc<rust_dix::ServiceProvider>,
     handler_cache: Arc<HandlerCache>,
+    /// The host's string localizer, when it has one.
+    ///
+    /// Declarative validation resolves `message_key = "..."` overrides through
+    /// this. `None` means "no localizer": the generated English default is used
+    /// instead, so a hand-built runtime (tests, alternative hosts) keeps working.
+    localizer: Option<Arc<dyn crate::localization::IStringLocalizer>>,
 }
 
 impl DispatchRuntime {
@@ -34,7 +40,26 @@ impl DispatchRuntime {
         Self {
             provider,
             handler_cache,
+            localizer: None,
         }
+    }
+
+    /// Attach the host's string localizer.
+    ///
+    /// Validation `message_key = "..."` overrides are resolved through it; a
+    /// host without localization leaves it unset and keeps the English defaults.
+    #[must_use]
+    pub fn with_localizer(
+        mut self,
+        localizer: Arc<dyn crate::localization::IStringLocalizer>,
+    ) -> Self {
+        self.localizer = Some(localizer);
+        self
+    }
+
+    /// The host's string localizer, when one was attached.
+    pub fn localizer(&self) -> Option<&Arc<dyn crate::localization::IStringLocalizer>> {
+        self.localizer.as_ref()
     }
 
     /// The host's root service provider (rust-dix).

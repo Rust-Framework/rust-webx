@@ -2047,7 +2047,10 @@ impl HostBuilder {
         shutdown_token: CancellationToken,
     ) -> Result<Host> {
         // Per-host dispatch runtime (provider + handler registry).
-        let dispatch_runtime = Arc::new(DispatchRuntime::new(Arc::clone(&provider), handler_cache));
+        let dispatch_runtime = Arc::new(
+            DispatchRuntime::new(Arc::clone(&provider), handler_cache)
+                .with_localizer(Arc::clone(&localizer)),
+        );
 
         // Upload spooling and body limits come from the same merged config.
         let body_limits = Arc::new(webx_engine::BodyLimits::from_options(&options));

@@ -33,6 +33,19 @@ removed; `cargo-semver-checks` against v2.9.4 reports additions only.
   derive both `Deserialize` and `WebxRequestMeta`.
 - **OpenAPI sync** — `multipleOf`, `pattern`, `enum` and `items` constraints, `format` for
   url/uuid/phone/id-card, and `required: true` for the `required` rule.
+- **AI gateway assembly** — `webx_ai_gateway::AiGatewayHostBuilderExt::add_ai_gateway(Arc<GatewayExecutor>)`
+  is the single composition-root entry for the OpenAI-compatible surface: it registers the
+  executor, installs the `/v1/` OpenAI error writer and links the compile-time route inventory.
+  The old `install()` no-op stays for source compatibility but is no longer documented as the
+  assembly step. The extension lives in the domain crate, so no host capability or feature flag
+  was added; `add_*` is deliberate — a gateway surface is appended to the route inventory, not a
+  replacement of a single framework port (`use_*`).
+- **Declarative tenant gate** — `#[authorize(tenant)]` (also combinable with `dynamic`,
+  `role`/`permission`) declares that the caller must carry a tenant. The framework enforces it
+  before dynamic authorizers (401 anonymous / 403 without tenant), so a custom authorizer cannot
+  silently ignore it. The rule is exposed through `IEndpointCatalog.authorization` and the new
+  `IEndpointCatalog::requires_tenant(method, path)` helper; `AuthorizeRule` gains constructors
+  only, no new public fields. Instance-level ownership checks stay in handlers.
 
 #### Changed
 
@@ -40,6 +53,23 @@ removed; `cargo-semver-checks` against v2.9.4 reports additions only.
 - `rust-webx-core` depends on `regex` (only for `pattern`). The derive crate validates `pattern`
   with the same engine **and size limit** at build time, so a pattern that passes the macro cannot
   fail on the request path.
+- **Per-host upload spooling** — `Host::build()` no longer publishes `Form:TempDir` into the
+  process-wide spool root. Multipart parsing already passes `BodyLimits::spool_dir` explicitly, so
+  two hosts in one process can use different upload directories. `set_spool_root` and
+  `BodyLimits::apply_spool_root` remain as source-compatible helpers for direct `FormFileBuilder`
+  callers.
+- **CI lockfiles** — regenerated the stale lockfiles for the N-2 smoke, reference adapters and
+  fuzz workspaces; their recorded checksums no longer matched the current crates.io artifacts,
+  so   `--locked` gates failed. The N-2 manifest's stale version comment was corrected too.
+- `IDynamicAuthorizer` docs now match the implementation: a dynamic endpoint without a registered
+  authorizer is rejected at `Host::build()` and fails closed at request time; it is not a
+  pass-through to "authenticated only".
+
+#### Fixed
+
+- **Filename sanitisation idempotency** — `sanitize_file_name` re-normalises after byte truncation
+  so a cut cannot leave a trailing space/dot that a second pass would remove (found by the
+  `file_name_sanitize` fuzz target).
 
 ### 简体中文
 
@@ -63,12 +93,37 @@ removed; `cargo-semver-checks` against v2.9.4 reports additions only.
   内嵌类型必须同时 `derive(Deserialize)` 与 `derive(WebxRequestMeta)`。
 - **OpenAPI 同步** — `multipleOf`、`pattern`、`enum`、`items` 约束，url/uuid/phone/id-card 的
   `format`，以及 `required` 规则生成的 `required: true`。
+- **AI 网关装配** — `webx_ai_gateway::AiGatewayHostBuilderExt::add_ai_gateway(Arc<GatewayExecutor>)`
+  成为 OpenAI 兼容表面的唯一组合根入口：注册执行器、安装 `/v1/` 错误写入器，并把编译期路由
+  inventory 链入二进制。原 `install()` 空函数保留以维持源码兼容，但不再是文档推荐的装配步骤。
+  扩展位于领域 crate，host 未新增能力或 feature；`add_*` 动词是刻意的——网关是追加到路由清单的
+  HTTP 表面，不是替换单份框架端口（后者才是 `use_*`）。
+- **声明式租户 gate** — `#[authorize(tenant)]`（可与 `dynamic`、`role` / `permission` 混写）声明
+  调用者必须带租户。框架在动态授权器之前强制执行（匿名 401 / 无租户 403），自定义授权器无法
+  静默忽略；声明随 `IEndpointCatalog.authorization` 暴露，并提供
+  `IEndpointCatalog::requires_tenant(method, path)`。`AuthorizeRule` 只新增构造器，不新增公开字段。
+  实例级归属检查仍留在 Handler。
 
 #### 变更
 
 - `cargo-semver-checks` 基线前移到 v2.9.4；N-2 冒烟固定 rust-webx 2.9.3。
 - `rust-webx-core` 依赖 `regex`（只用于 `pattern`）。derive crate 在构建期用**同一个引擎与
   同一大小限制**校验 `pattern`，因此宏里通过校验的模式不会在请求路径上失败。
+- **上传临时目录按 Host 隔离** — `Host::build()` 不再把 `Form:TempDir` 写入进程级 spool root；
+  multipart 解析本来就会显式传递 `BodyLimits::spool_dir`，同一进程内的两个 Host 可以使用不同
+  的上传目录。`set_spool_root` 与 `BodyLimits::apply_spool_root` 保留为源码兼容入口，供直接
+  构造 `FormFileBuilder` 的调用方使用。
+- **CI lockfile 修复** — 重新生成 N-2 冒烟、参考适配器与 fuzz workspace 的过期 lockfile；旧校验和
+  已与 crates.io 当前发布物不一致，导致 `--locked` 门禁失败。同时修正升级冒烟 manifest 中过时
+  的版本注释。
+- `IDynamicAuthorizer` 文档与实现对齐：dynamic 端点没有注册授权器时 `Host::build()` 会拒绝，
+  请求期也会 fail-closed，而不是静默降级为"仅已认证"。
+
+#### 修复
+
+- **文件名清理幂等性** — `sanitize_file_name` 在按字节截断后重新归一化，避免截断边界暴露尾部
+  空白或点号，使第二次清理得到不同结果（Fuzz `file_name_sanitize` 发现的幂等性违约）。
+
 ## [2.9.4] — 2026-11-27 — 联邦认证与机器身份（F1–F4）+ 安全硬化
 
 ### English

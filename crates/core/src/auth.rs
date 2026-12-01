@@ -159,10 +159,12 @@ pub trait IAuthenticationScheme: Send + Sync {
 ///
 /// The framework automatically detects registered `IDynamicAuthorizer` implementations
 /// and invokes them on every route that has `#[authorize]` — static and
-/// `#[authorize(dynamic)]` alike. If no implementations are registered,
-/// authorization is pass-through (no dynamic checks; a dynamic endpoint then
-/// only requires an authenticated principal, so the application must enforce
-/// its permissions elsewhere or register an authorizer).
+/// `#[authorize(dynamic)]` alike. On a **static** endpoint, no registered
+/// authorizer means no additional dynamic checks. A **`#[authorize(dynamic)]`**
+/// endpoint requires a registered authorizer: `Host::build()` rejects the
+/// configuration with `Error::di`, and the request-time guard fails closed with
+/// a 500 internal error rather than silently degrading to "authenticated only".
+/// Register one before exposing a dynamic endpoint.
 ///
 /// # Methods
 ///

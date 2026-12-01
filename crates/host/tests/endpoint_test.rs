@@ -919,3 +919,116 @@ async fn dynamic_endpoint_reaches_authorize_only_implementation() {
     let (status, _, _) = ctx.into_response_parts();
     assert_eq!(status, 200);
 }
+
+// â”€â”€ Framework tenant gate â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+
+struct TenantClaims {
+    sub: String,
+    tenant: Option<String>,
+    roles: Vec<String>,
+    permissions: Vec<String>,
+}
+
+impl IClaims for TenantClaims {
+    fn subject(&self) -> &str {
+        &self.sub
+    }
+    fn roles(&self) -> &[String] {
+        &self.roles
+    }
+    fn permissions(&self) -> &[String] {
+        &self.permissions
+    }
+    fn claims(&self) -> &HashMap<String, String> {
+        static EMPTY: std::sync::OnceLock<HashMap<String, String>> = std::sync::OnceLock::new();
+        EMPTY.get_or_init(HashMap::new)
+    }
+    fn get_tenantid(&self) -> Option<&str> {
+        self.tenant.as_deref()
+    }
+    fn clone_box(&self) -> Box<dyn IClaims> {
+        Box::new(TenantClaims {
+            sub: self.sub.clone(),
+            tenant: self.tenant.clone(),
+            roles: self.roles.clone(),
+            permissions: self.permissions.clone(),
+        })
+    }
+}
+
+fn tenant_endpoint(dynamic: bool) -> StubEndpoint {
+    const TENANT_RULE: &[AuthorizeRule] = &[AuthorizeRule::tenant()];
+    StubEndpoint {
+        method: "POST",
+        path: "/orders",
+        handler_type: "CreateOrderRequest",
+        dispatch_fn: Some(mock_dispatch_ok),
+        authorization: TENANT_RULE,
+        authorization_dynamic: dynamic,
+        max_body_size: None,
+        authorizers: None,
+    }
+}
+
+#[tokio::test]
+async fn tenant_gate_allows_an_authenticated_principal_with_a_tenant() {
+    let endpoint = tenant_endpoint(false);
+    let mut ctx = test_utils::TestHttpContext::new("POST", "/orders");
+    ctx.set_claims(Box::new(TenantClaims {
+        sub: "key-1".into(),
+        tenant: Some("tenant-1".into()),
+        roles: vec![],
+        permissions: vec![],
+    }));
+    endpoint.handle(&mut ctx).await.expect("tenant present");
+    assert_eq!(ctx.into_response_parts().0, 200);
+}
+
+#[tokio::test]
+async fn tenant_gate_denies_an_authenticated_principal_without_a_tenant() {
+    let endpoint = tenant_endpoint(false);
+    let mut ctx = test_utils::TestHttpContext::new("POST", "/orders");
+    ctx.set_claims(Box::new(TenantClaims {
+        sub: "key-1".into(),
+        tenant: None,
+        roles: vec![],
+        permissions: vec![],
+    }));
+    endpoint
+        .handle(&mut ctx)
+        .await
+        .expect("403 is written by the guard");
+    let (status, _, body) = ctx.into_response_parts();
+    assert_eq!(status, 403);
+    assert!(body.is_some(), "the framework writes the 403 body");
+}
+
+#[tokio::test]
+async fn tenant_gate_runs_before_dynamic_authorizer_dispatch() {
+    // With no authorizer registered, a dynamic endpoint would normally answer
+    // 500. The tenant gate must still run first and answer 403.
+    let endpoint = tenant_endpoint(true);
+    let mut ctx = test_utils::TestHttpContext::new("POST", "/orders");
+    ctx.set_claims(Box::new(TenantClaims {
+        sub: "key-1".into(),
+        tenant: Some(String::new()),
+        roles: vec![],
+        permissions: vec![],
+    }));
+    endpoint
+        .handle(&mut ctx)
+        .await
+        .expect("403 is written by the guard");
+    assert_eq!(ctx.into_response_parts().0, 403);
+}
+
+#[tokio::test]
+async fn tenant_gate_rejects_anonymous_callers_with_401() {
+    let endpoint = tenant_endpoint(false);
+    let mut ctx = test_utils::TestHttpContext::new("POST", "/orders");
+    let err = endpoint
+        .handle(&mut ctx)
+        .await
+        .expect_err("anonymous caller is rejected before the tenant check");
+    assert!(err.code() == "unauthorized", "got {err:?}");
+}

@@ -5,7 +5,7 @@ edition = "2021"
 publish = false
 
 # N-2 (rust-webx 2.9.3) source-compatibility check: the N-2 baseline for the
-# 2.9.4 release is 2.9.2.
+# 2.9.5 release is 2.9.3.
 [[bin]]
 name = "upgrade-smoke"
 path = "../src/main.rs"
@@ -15,8 +15,8 @@ async-trait = "0.1"
 rust-webx = "=2.9.3"
 serde = { version = "1", features = ["derive"] }
 
-# Pin the whole 2.9.2 graph exactly, mirroring the framework's own `=x.y.z`
-# internal pins. A fresh resolution then cannot mix 2.9.2 with a newer internal
+# Pin the whole 2.9.3 graph exactly, mirroring the framework's own `=x.y.z`
+# internal pins. A fresh resolution then cannot mix 2.9.3 with a newer internal
 # crate, and the committed lockfile proves the resolved set.
 rust-webx-core = "=2.9.3"
 rust-webx-host = "=2.9.3"

@@ -32,6 +32,9 @@ docs/rust-webx/book/
 *.swp
 *.swo
 
+# WorkBuddy project data (local session memory, not release content)
+.workbuddy/
+
 # Optional local staging of sibling docs (scripts/sync-docs.*). Never commit these.
 # Publish copies directly from source repos; only docs/rust-webx/ is in git.
 docs/rust-dix/

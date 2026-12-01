@@ -414,6 +414,21 @@ mod tests {
     }
 
     #[test]
+    fn truncation_leaves_a_normalized_basename() {
+        // Truncating at a byte boundary can leave a trailing Unicode space or
+        // dot that the next sanitisation pass removes; libFuzzer found both.
+        let unicode_space = format!("{}\u{00a0}b", "a".repeat(198));
+        let once = fuzz_file_name_sanitize(unicode_space.as_bytes()).expect("utf-8");
+        assert!(!once.ends_with('\u{00a0}'), "{once:?}");
+        assert_eq!(fuzz_file_name_sanitize(once.as_bytes()), Some(once));
+
+        let trailing_dot = format!("{}b.{}", "a".repeat(198), "x".repeat(100));
+        let once = fuzz_file_name_sanitize(trailing_dot.as_bytes()).expect("utf-8");
+        assert!(!once.ends_with('.'), "{once:?}");
+        assert_eq!(fuzz_file_name_sanitize(once.as_bytes()), Some(once));
+    }
+
+    #[test]
     fn event_frames_round_trip() {
         let message = EventMessage::new("UserCreatedEvent", br#"{"id":"1"}"#.to_vec());
         let wire = message.to_wire().expect("encode");

@@ -2053,8 +2053,9 @@ impl HostBuilder {
         );
 
         // Upload spooling and body limits come from the same merged config.
+        // Multipart parsing passes `spool_dir` explicitly, so no process-wide
+        // setter is involved: two hosts can use different temp directories.
         let body_limits = Arc::new(webx_engine::BodyLimits::from_options(&options));
-        body_limits.apply_spool_root();
         tracing::info!(
             "[Host] Uploads: max request {} bytes, max file {} bytes, spool >{} bytes to {}",
             body_limits.multipart_body,

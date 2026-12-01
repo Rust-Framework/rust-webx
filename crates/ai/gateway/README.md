@@ -10,19 +10,22 @@ the canonical IR, JSON/SSE responses, and the OpenAI error envelope.
 use std::sync::Arc;
 use webx::Host;
 use webx_ai::GatewayExecutor;
+use webx_ai_gateway::AiGatewayHostBuilderExt;
 
-webx_ai_gateway::install(); // force the route inventory into the binary
-
-// Register the executor built from your catalog/router/quota/usage wiring.
+// `executor` is built from your catalog/router/quota/usage wiring.
 Host::builder()
     .use_authentication()          // management-plane JWT
     // or: .add_authentication_scheme(Arc::new(ApiKeyScheme::new(validator)))
-    .add_error_writer(Arc::new(webx_ai::OpenAiErrorWriter::new()))
-    .register(move |svc| svc.instance(Arc::new(executor)))
+    .add_ai_gateway(Arc::new(executor))
     .build()
     .run()
     .await?;
 ```
+
+`add_ai_gateway` is the only assembly entry: it registers the executor, installs
+the `/v1/` OpenAI error writer, and links the route inventory into the binary.
+Readiness is still explicit when needed — build a `GatewayHealth` and pass it to
+`add_health_check` on the same builder.
 
 The crate deliberately contains no provider/routing/quota logic: those live in
 `rust-webx-ai`. This crate is the HTTP adapter that makes the data plane

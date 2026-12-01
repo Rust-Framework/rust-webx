@@ -100,11 +100,36 @@ impl AuthorizeRule {
         }
     }
 
+    /// A rule that requires the authenticated principal to carry a tenant.
+    ///
+    /// This is a **framework gate**, not a claim comparison: the host checks
+    /// `IClaims::get_tenantid()` before dispatch and answers 403 when the
+    /// tenant is absent. It is deliberately encoded with the existing
+    /// `roles`/`permissions` fields so `AuthorizeRule` stays a literal-
+    /// constructible struct and 2.x keeps its additive API. The sentinel is
+    /// encapsulated here instead of being a string users have to know.
+    pub const fn tenant() -> Self {
+        Self {
+            roles: &["__webx_tenant__"],
+            permissions: &[],
+        }
+    }
+
+    /// Whether this is the framework's tenant gate rule.
+    pub fn is_tenant(&self) -> bool {
+        self.roles.len() == 1 && self.roles[0] == "__webx_tenant__" && self.permissions.is_empty()
+    }
+
     /// Whether this rule is satisfied by the given claims.
     ///
     /// The `"authenticated"` sentinel is accepted in `roles` for hand-written
-    /// metadata; a rule with no constraints has the same meaning.
+    /// metadata; a rule with no constraints has the same meaning. A tenant rule
+    /// is always reported as satisfied here because its enforcement happens in
+    /// the host's static gate before any dynamic authorizer runs.
     pub fn matches(&self, roles: &[String], permissions: &[String]) -> bool {
+        if self.is_tenant() {
+            return true;
+        }
         let role_ok = self.roles.is_empty()
             || self.roles.iter().any(|required| {
                 *required == "authenticated" || roles.iter().any(|actual| actual == required)
@@ -716,6 +741,19 @@ mod tests {
             "hand-written entries and `RouteEntry::new` must stay static"
         );
         assert_eq!(entry.authorization, AUTHENTICATED);
+    }
+
+    #[test]
+    fn tenant_rule_is_a_framework_gate_rule() {
+        let tenant = AuthorizeRule::tenant();
+        assert!(tenant.is_tenant());
+        assert!(!AuthorizeRule::authenticated().is_tenant());
+        assert!(
+            tenant.matches(&[], &[]),
+            "the host enforces the tenant gate; matches() must not re-deny it"
+        );
+        let serialized = serde_json::to_value(tenant).expect("serialize");
+        assert_eq!(serialized["roles"][0], "__webx_tenant__");
     }
 
     #[test]

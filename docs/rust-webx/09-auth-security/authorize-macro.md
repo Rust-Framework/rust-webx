@@ -38,6 +38,45 @@ impl IRequest<()> for DeleteOrderRequest {}
 `#[authorize(dynamic)]` 可与 `role` / `permission` 写在同一属性里；多条 `#[authorize]` 中只要有
 一条带 `dynamic`，整个端点就进入动态模式（声明规则本身保持不变，只是改由动态授权器评判）。
 
+```rust
+// 租户 gate：已认证且必须带 tenant claim，与动态授权器无关
+#[post("/api/orders")]
+#[authorize(permission = "tenant.order.write", tenant)]
+impl IRequest<OrderModel> for CreateOrderRequest {}
+```
+
+`tenant` 是 flag：`#[authorize(tenant = true)]` 是编译错误。它可单独使用，也可与
+`role` / `permission` / `dynamic` 混写；混写时只影响这一个端点。
+
+## 租户 gate 的语义
+
+"调用者必须带租户"是一条**框架 gate**，不是交给 `IDynamicAuthorizer` 的规则：
+
+- 匿名 → `401`，与所有受保护端点一致；
+- 已认证但 `tenant_id` / `tenant` claim 都为空 → `403`；
+- 在 `#[authorize(dynamic, tenant)]` 上，租户判定先于动态授权器执行，授权器无法静默忽略它；
+- 编译期写入 `RouteEntry.authorization` 的 `AuthorizeRule::tenant()`，因此
+  `IEndpointCatalog` 的 `authorization` 数组自动可见；权限同步工具也可用
+  `catalog.requires_tenant(method, path)` 查询；
+- Handler 里的 `req.user.require_tenant()` 仍可作为深度防御保留，但不是必须。
+
+实例级归属（`require_same_tenant` / `require_owner`）**不纳入**宏：授权器只拿到路由模式，
+看不到路径参数值与资源，先查资源再判归属的两步流程必须留在 Handler。
+
+## 状态码速查
+
+| 场景 | 结果 |
+|---|---|
+| 未认证（claims 为空）访问受保护端点 | `401 Unauthorized` |
+| 已认证但 `#[authorize(role/permission)]` 不满足 | `403 Forbidden` |
+| 已认证但 `#[authorize(tenant)]` 无租户 claim | `403 Forbidden` |
+| 已认证但 `#[fromclaim("key")]` 的具体 key 缺失 | `400 Validation`（不是 403） |
+| `#[authorize(dynamic)]` 未注册授权器 | `Host::build()` 失败；请求期 guard 再兜底 500 |
+| `tenant_id` / `tenant` claim 回退 | `IClaims::get_tenantid()` 先 `tenant_id` 再 `tenant` |
+| 已认证但无租户时 `RequestUser::tenant_id()` | `Some("")`；`require_tenant()` 才返回 403 |
+| 一个请求出现两个 `#[fromclaim] IdentityUser` 字段 | 编译错误 |
+| `#[fromquery(nested)]` 上写字段级规则 | 不支持；规则写在嵌套类型自身 |
+
 ## 模型：规则组
 
 `#[authorize]` 在编译期写入 `RouteEntry.authorization: &[AuthorizeRule]`，`AuthorizeRule` 只有两个

@@ -195,7 +195,18 @@ pub fn handler(attr: TokenStream, item: TokenStream) -> TokenStream {
 ///
 /// A bare `#[fromclaim]` on `Option<IdentityUser>` is a compile error, and so is
 /// `#[fromclaim(optional)]` on anything else. A request may carry at most one
-/// identity field. The derive also implements `RequestUser` for that field.
+/// identity field.
+///
+/// # What the derive actually generates
+///
+/// For an identity field, the derive implements `RequestUser` by supplying only
+/// the required `current_user()` method. The other 13 accessors are **default
+/// methods on the `RequestUser` trait**, not generated code: `user_id`,
+/// `user_name`, `user_email`, `tenant_id`, `roles`, `permissions`, `is_in_role`,
+/// `has_permission`, `require_user` (401 when anonymous), `require_role`
+/// (401/403), `require_tenant` (401/403), `require_owner` and
+/// `require_same_tenant` (403). They are available after `use webx::RequestUser`;
+/// they do not appear as inherent methods on the request struct.
 ///
 /// Unmarked fields follow the request method: `GET`/`HEAD`/`DELETE`/`OPTIONS`
 /// bind from the query string, then the route; `POST`/`PUT`/`PATCH` bind from
@@ -262,6 +273,13 @@ pub fn webx_request_meta(input: TokenStream) -> TokenStream {
 /// #[delete("/api/orders/{id}")]
 /// #[authorize(dynamic, permission = "order.delete")]
 /// impl IRequest<()> for DeleteOrderRequest {}
+///
+/// // Tenant gate: the framework requires an authenticated principal with a
+/// // tenant claim before dispatch. It is enforced even in dynamic mode and is
+/// // visible in `IEndpointCatalog`, so permission tooling can read it.
+/// #[post("/api/orders")]
+/// #[authorize(permission = "tenant.order.write", tenant)]
+/// impl IRequest<OrderModel> for CreateOrderRequest {}
 /// ```
 #[proc_macro_attribute]
 pub fn authorize(attr: TokenStream, item: TokenStream) -> TokenStream {

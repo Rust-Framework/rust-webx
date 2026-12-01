@@ -222,6 +222,17 @@ pub trait IEndpointCatalog: Send + Sync {
         self.all().iter().find(|descriptor| descriptor.guid == guid)
     }
 
+    /// Whether the endpoint declares `#[authorize(tenant)]`.
+    ///
+    /// The requirement is already visible in [`EndpointDescriptor::authorization`]
+    /// as [`AuthorizeRule::tenant`](crate::route::scan::AuthorizeRule::tenant);
+    /// this is only a convenience for permission-sync tooling that does not
+    /// want to interpret the rule encoding. It does not add catalog state.
+    fn requires_tenant(&self, method: &str, path: &str) -> bool {
+        self.get(method, path)
+            .is_some_and(|descriptor| descriptor.authorization.iter().any(|rule| rule.is_tenant()))
+    }
+
     /// Resolve every endpoint's text for the localizer's default culture.
     ///
     /// The order matches [`Self::all`], so syncing the result into a database is
@@ -377,5 +388,44 @@ fn duplicate_endpoint_id_error(
 impl IEndpointCatalog for EndpointCatalog {
     fn all(&self) -> &[EndpointDescriptor] {
         &self.descriptors
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::localization::TextRef;
+    use crate::route::scan::AuthorizeRule;
+
+    struct OneEndpoint {
+        descriptor: EndpointDescriptor,
+    }
+
+    impl IEndpointCatalog for OneEndpoint {
+        fn all(&self) -> &[EndpointDescriptor] {
+            std::slice::from_ref(&self.descriptor)
+        }
+    }
+
+    #[test]
+    fn requires_tenant_reads_the_framework_rule_from_the_descriptor() {
+        const RULES: &[AuthorizeRule] = &[AuthorizeRule::tenant(), AuthorizeRule::authenticated()];
+        let catalog = OneEndpoint {
+            descriptor: EndpointDescriptor {
+                id: "test::CreateOrderRequest",
+                guid: EndpointGuid::from_request_id("test::CreateOrderRequest"),
+                method: "POST",
+                path: "/orders",
+                name: TextRef::text("orders"),
+                description: TextRef::text(""),
+                category: TextRef::text(""),
+                authorization: RULES,
+                dynamic: false,
+                requires_auth: true,
+                response_type: "OrderModel",
+            },
+        };
+        assert!(catalog.requires_tenant("POST", "/orders"));
+        assert!(!catalog.requires_tenant("GET", "/orders"));
     }
 }

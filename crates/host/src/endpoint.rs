@@ -123,17 +123,29 @@ impl StubEndpoint {
         }
         ctx.request_mut().validate_declared_body_limit()?;
         if !self.authorization.is_empty() || self.authorization_dynamic {
-            if ctx.claims().is_none() {
-                return Err(webx_core::error::Error::unauthorized(
-                    "authentication required".to_string(),
-                ));
+            let claims = ctx.claims().ok_or_else(|| {
+                webx_core::error::Error::unauthorized("authentication required".to_string())
+            })?;
+
+            // Tenant is a framework gate, not a claim-snapshot rule and not
+            // something a dynamic authorizer can ignore: it runs before
+            // either branch and answers 403 for an authenticated caller
+            // without a tenant claim.
+            if self.authorization.iter().any(|rule| rule.is_tenant())
+                && claims
+                    .get_tenantid()
+                    .filter(|tenant| !tenant.is_empty())
+                    .is_none()
+            {
+                write_forbidden(ctx, "Forbidden: tenant claim required", HashMap::new()).await;
+                return Ok(false);
             }
 
             if !self.authorization_dynamic {
                 let denied = {
-                    let claims = ctx.claims().expect("claims presence is checked above");
                     self.authorization
                         .iter()
+                        .filter(|rule| !rule.is_tenant())
                         .find(|rule| !rule.matches(claims.roles(), claims.permissions()))
                         .map(|rule| (rule.roles, rule.permissions))
                 };

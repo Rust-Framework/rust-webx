@@ -12,9 +12,10 @@ use webx::*;
 use webx_ai::{
     hash_secret, Alias, ApiKeyRecord, CanonicalRequest, CanonicalResponse, CanonicalStream,
     ChatProvider, Delta, FinishReason, GatewayExecutor, MemoryApiKeyStore, Message, ModelCatalog,
-    ModelKey, ModelSpec, OpenAiErrorWriter, ProviderCapabilities, ProviderError, Role,
-    RouteStrategy, RouteTarget, StreamEvent, Usage,
+    ModelKey, ModelSpec, ProviderCapabilities, ProviderError, Role, RouteStrategy, RouteTarget,
+    StreamEvent, Usage,
 };
+use webx_ai_gateway::AiGatewayHostBuilderExt;
 
 const JWT_SECRET: &str = "gateway-surface-jwt-secret-at-least-32-bytes";
 
@@ -110,10 +111,6 @@ fn find_free_port() -> u16 {
 }
 
 async fn spawn_host() -> String {
-    // Force the inventory from the library crate into this binary.
-    webx_ai_gateway::install();
-    let _ = std::any::type_name::<webx_ai_gateway::OpenAiChatHandler>();
-
     let port = find_free_port();
     let addr = format!("127.0.0.1:{port}");
     let base = format!("http://{addr}");
@@ -128,8 +125,7 @@ async fn spawn_host() -> String {
                 options.jwt.secret = JWT_SECRET.to_string();
             });
         })
-        .add_error_writer(Arc::new(OpenAiErrorWriter::new()))
-        .register(move |svc| svc.instance(Arc::new(executor)))
+        .add_ai_gateway(Arc::new(executor))
         .build();
 
     tokio::spawn(async move {
@@ -146,9 +142,6 @@ async fn spawn_host() -> String {
 }
 
 async fn spawn_host_with_api_keys(store: Arc<MemoryApiKeyStore>) -> String {
-    webx_ai_gateway::install();
-    let _ = std::any::type_name::<webx_ai_gateway::OpenAiChatHandler>();
-
     let port = find_free_port();
     let addr = format!("127.0.0.1:{port}");
     let base = format!("http://{addr}");
@@ -159,8 +152,7 @@ async fn spawn_host_with_api_keys(store: Arc<MemoryApiKeyStore>) -> String {
         .mode(AppMode::Development)
         .no_spa()
         .add_authentication_scheme(Arc::new(ApiKeyScheme::new(Arc::new(validator))))
-        .add_error_writer(Arc::new(OpenAiErrorWriter::new()))
-        .register(move |svc| svc.instance(Arc::new(executor)))
+        .add_ai_gateway(Arc::new(executor))
         .build();
 
     tokio::spawn(async move {

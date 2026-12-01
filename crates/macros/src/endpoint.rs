@@ -134,7 +134,7 @@ fn expand_endpoint(
     let name = localized_name(&item_impl.attrs, &doc, &req_type_name)?;
     let description = localized_description(&item_impl.attrs, &doc)?;
     let category = localized_category(&item_impl.attrs)?;
-    let (authorization, authorization_dynamic) = extract_authorization(&item_impl.attrs)?;
+    let (authorization, authorization_dynamic, _tenant) = extract_authorization(&item_impl.attrs)?;
 
     // Parse response type back to a Type for use in generated code
     let rsp_type: syn::Type =
@@ -820,6 +820,10 @@ struct AuthorizeArgs {
     /// endpoint in dynamic mode even when other `#[authorize]` attributes are
     /// mixed in.
     dynamic: bool,
+    /// `#[authorize(tenant)]` — the framework requires an authenticated
+    /// principal with a tenant before dispatch, independent of dynamic
+    /// authorizers. Like `dynamic`, one declaration marks the whole endpoint.
+    tenant: bool,
 }
 
 impl Parse for AuthorizeArgs {
@@ -838,6 +842,17 @@ impl Parse for AuthorizeArgs {
                     return Err(syn::Error::new(key.span(), "duplicate `dynamic`"));
                 }
                 args.dynamic = true;
+            } else if key == "tenant" {
+                if input.peek(Token![=]) {
+                    return Err(syn::Error::new(
+                        key.span(),
+                        "`tenant` is a flag, not a key; write `#[authorize(tenant)]`",
+                    ));
+                }
+                if args.tenant {
+                    return Err(syn::Error::new(key.span(), "duplicate `tenant`"));
+                }
+                args.tenant = true;
             } else {
                 input.parse::<Token![=]>()?;
                 match key.to_string().as_str() {
@@ -850,7 +865,7 @@ impl Parse for AuthorizeArgs {
                             key.span(),
                             format!(
                                 "unknown `#[authorize]` key `{other}`; expected `dynamic`, \
-                                 role(s) or permission(s)"
+                                 `tenant`, role(s) or permission(s)"
                             ),
                         ))
                     }
@@ -878,17 +893,20 @@ fn parse_string_list(input: ParseStream, out: &mut Vec<String>) -> syn::Result<(
     Ok(())
 }
 
-/// Render the `&[AuthorizeRule]` literal for the generated code, plus whether
-/// any `#[authorize]` declaration carried the `dynamic` flag.
+/// Render the `&[AuthorizeRule]` literal for the generated code, plus the
+/// endpoint-level `dynamic` and `tenant` flags.
 ///
-/// Every attribute still contributes exactly one rule — `#[authorize(dynamic)]`
-/// on its own contributes the "any authenticated user" rule, which is what the
-/// dynamic mode's static gate enforces anyway. `dynamic` only changes *who*
-/// evaluates the rules (the registered `IDynamicAuthorizer` instead of the
-/// claim snapshot), never the declaration itself.
-fn extract_authorization(attrs: &[Attribute]) -> syn::Result<(proc_macro2::TokenStream, bool)> {
+/// Every attribute contributes at least one rule — `#[authorize(dynamic)]` on
+/// its own contributes the "any authenticated user" rule, which is what the
+/// dynamic mode's static gate enforces anyway. `tenant` contributes an extra
+/// framework-gate rule before the attribute's own role/permission rule; the
+/// rule is enforced by the host, never by `IDynamicAuthorizer`.
+fn extract_authorization(
+    attrs: &[Attribute],
+) -> syn::Result<(proc_macro2::TokenStream, bool, bool)> {
     let mut rules = Vec::new();
     let mut dynamic = false;
+    let mut tenant = false;
     for attr in attrs {
         // `authorize` is the public spelling; `__webx_authorize` is the
         // order-independent carrier emitted when the public attribute is
@@ -910,27 +928,36 @@ fn extract_authorization(attrs: &[Attribute]) -> syn::Result<(proc_macro2::Token
             Meta::NameValue(meta) => {
                 return Err(syn::Error::new_spanned(
                     meta,
-                    "use `#[authorize]`, `#[authorize(dynamic)]` or \
+                    "use `#[authorize]`, `#[authorize(dynamic)]`, `#[authorize(tenant)]` or \
                      `#[authorize(role = \"...\", permission = \"...\")]`",
                 ))
             }
         };
         dynamic |= parsed.dynamic;
+        tenant |= parsed.tenant;
         rules.push(parsed);
     }
 
-    let rendered = rules.iter().map(|rule| {
-        let roles = &rule.roles;
-        let permissions = &rule.permissions;
-        quote! {
-            ::webx::AuthorizeRule {
-                roles: &[#(#roles),*],
-                permissions: &[#(#permissions),*],
+    let rendered: Vec<_> = rules
+        .iter()
+        .flat_map(|rule| {
+            let roles = &rule.roles;
+            let permissions = &rule.permissions;
+            let normal = quote! {
+                ::webx::AuthorizeRule {
+                    roles: &[#(#roles),*],
+                    permissions: &[#(#permissions),*],
+                }
+            };
+            if rule.tenant {
+                vec![quote! { ::webx::AuthorizeRule::tenant() }, normal]
+            } else {
+                vec![normal]
             }
-        }
-    });
+        })
+        .collect();
 
-    Ok((quote! { &[#(#rendered),*] }, dynamic))
+    Ok((quote! { &[#(#rendered),*] }, dynamic, tenant))
 }
 
 /// Extract `///` doc comments from a list of attributes.
@@ -958,4 +985,48 @@ fn extract_doc_comments(attrs: &[Attribute]) -> String {
         .collect();
 
     lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tenant_flag_emits_a_framework_rule_alongside_the_declared_rule() {
+        let item: syn::ItemImpl = syn::parse_quote! {
+            #[authorize(permission = "tenant.order.write", tenant)]
+            impl IRequest<()> for CreateOrderRequest {}
+        };
+        let (tokens, dynamic, tenant) = extract_authorization(&item.attrs).expect("parse");
+        assert!(tenant);
+        assert!(!dynamic);
+        let rendered = tokens.to_string();
+        assert!(
+            rendered.contains("AuthorizeRule :: tenant ()"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("tenant.order.write"), "{rendered}");
+    }
+
+    #[test]
+    fn tenant_is_a_flag_not_a_key() {
+        let item: syn::ItemImpl = syn::parse_quote! {
+            #[authorize(tenant = true)]
+            impl IRequest<()> for CreateOrderRequest {}
+        };
+        let error = extract_authorization(&item.attrs).expect_err("must reject");
+        assert!(error.to_string().contains("flag, not a key"), "{error}");
+    }
+
+    #[test]
+    fn tenant_mixes_with_dynamic_without_changing_the_dynamic_flag() {
+        let item: syn::ItemImpl = syn::parse_quote! {
+            #[authorize(dynamic, tenant)]
+            impl IRequest<()> for DeleteOrderRequest {}
+        };
+        let (tokens, dynamic, tenant) = extract_authorization(&item.attrs).expect("parse");
+        assert!(dynamic);
+        assert!(tenant);
+        assert!(tokens.to_string().contains("AuthorizeRule :: tenant ()"));
+    }
 }

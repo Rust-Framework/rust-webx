@@ -11,10 +11,12 @@ const MAX_FILE_NAME_LEN: usize = 200;
 
 static SPOOL_ROOT: RwLock<Option<PathBuf>> = RwLock::new(None);
 
-/// Point spooling at `path`.
+/// Point spooling at `path` for callers that build `FormFileBuilder` directly.
 ///
-/// The host calls this from `Host::build()` with `Form:TempDir`. When unset,
-/// spooled uploads go to `webx-uploads` inside the system temporary directory.
+/// The host does not call this: `Form:TempDir` is carried per host in
+/// `BodyLimits::spool_dir` and passed explicitly by multipart parsing. When
+/// unset, direct `FormFileBuilder` use spools to `webx-uploads` inside the
+/// system temporary directory.
 pub fn set_spool_root(path: impl Into<PathBuf>) {
     let mut guard = SPOOL_ROOT
         .write()
@@ -55,17 +57,27 @@ pub fn sanitize_file_name(raw: &str) -> String {
         }
     }
 
-    // Windows rejects trailing dots and spaces; "." and ".." are traversal.
-    let trimmed = cleaned.trim().trim_end_matches(['.', ' ']);
-    let candidate = if trimmed.is_empty() { "file" } else { trimmed };
-    let candidate = if is_windows_reserved(candidate) {
-        // `CON`, `NUL`, `COM1`, ... resolve to devices even inside a directory.
-        format!("_{candidate}")
-    } else {
-        candidate.to_string()
-    };
+    let candidate = normalize_candidate(&cleaned);
+    let truncated = truncate_preserving_extension(&candidate, MAX_FILE_NAME_LEN);
+    // Truncation can expose a trailing dot/space (or Unicode whitespace that
+    // `trim_end_matches(['.', ' '])` does not cover) at the cut boundary.
+    // Normalising again keeps the result stable under a second sanitisation.
+    normalize_candidate(&truncated)
+}
 
-    truncate_preserving_extension(&candidate, MAX_FILE_NAME_LEN)
+/// Apply the basename rules that must hold before *and* after truncation.
+fn normalize_candidate(value: &str) -> String {
+    // Windows rejects trailing dots and spaces; "." and ".." are traversal.
+    let trimmed = value.trim().trim_end_matches(['.', ' ']);
+    if trimmed.is_empty() {
+        return "file".to_string();
+    }
+    if is_windows_reserved(trimmed) {
+        // `CON`, `NUL`, `COM1`, ... resolve to devices even inside a directory.
+        format!("_{trimmed}")
+    } else {
+        trimmed.to_string()
+    }
 }
 
 fn is_windows_reserved(name: &str) -> bool {

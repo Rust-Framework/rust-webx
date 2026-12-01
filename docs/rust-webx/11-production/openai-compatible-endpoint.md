@@ -9,18 +9,20 @@
 ```rust
 use std::sync::Arc;
 use webx::*;
-use webx_ai::{GatewayExecutor, OpenAiErrorWriter};
-
-webx_ai_gateway::install(); // 把路由 inventory 链入二进制
+use webx_ai::GatewayExecutor;
+use webx_ai_gateway::AiGatewayHostBuilderExt;
 
 Host::builder()
     .use_authentication()                 // 或 add_authentication_scheme(ApiKeyScheme…)
-    .add_error_writer(Arc::new(OpenAiErrorWriter::new()))
-    .register(move |svc| svc.instance(Arc::new(executor)))
+    .add_ai_gateway(Arc::new(executor))
     .build()
     .run()
     .await?;
 ```
+
+`add_ai_gateway` 是唯一装配入口：它注册 `GatewayExecutor`、安装 `/v1/` 的
+OpenAI 错误写入器，并把路由 inventory 链入二进制。需要就绪检查时，在同一
+builder 上显式构造 `GatewayHealth` 并调用 `add_health_check`。
 
 `executor` 是应用按 [模型目录与路由](model-routing.md) 装配好的 `GatewayExecutor`。
 请求 DTO 用 `#[fromclaim] user: IdentityUser` 取租户/key id；没有 tenant 返回 403。

@@ -83,8 +83,11 @@ impl BodyLimits {
         }
     }
 
-    /// Publish the spool directory so `FormFile` values can be validated
-    /// wherever they are bound.
+    /// Publish this directory as process-global spool state.
+    ///
+    /// Retained for callers that construct `FormFileBuilder` directly without
+    /// passing `spool_dir`. The host no longer calls this: multipart parsing
+    /// passes `spool_dir` explicitly, so upload configuration stays per host.
     pub fn apply_spool_root(&self) {
         webx_core::form::set_spool_root(self.spool_dir.clone());
     }

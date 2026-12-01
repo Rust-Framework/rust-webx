@@ -11,6 +11,14 @@ const ADMIN_PASSWORD_HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$oPXAx056HRCWKU
 pub fn register(ctx: &mut DbContext) {
     let now = 0i64;
 
+    // `bootstrap()` inserts `has_data` rows in entity registration order.
+    // Register the principals before the join table so the FK is satisfiable
+    // on every platform (the order of inventory-discovered entities differs
+    // between linkers, which made CI fail while local runs passed).
+    ctx.model().entity::<Role>();
+    ctx.model().entity::<User>();
+    ctx.model().entity::<RoleUser>();
+
     ctx.model().entity::<Role>().has_data(&[Role {
         id: id::ROLE_ADMIN.into(),
         name: "admin".into(),

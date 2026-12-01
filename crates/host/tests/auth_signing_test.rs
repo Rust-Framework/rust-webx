@@ -1,4 +1,4 @@
-﻿//! F1 閳?asymmetric JWT signing, JWKS publication and `kid` rotation.
+//! F1 閳?asymmetric JWT signing, JWKS publication and `kid` rotation.
 //!
 //! Covers the signing-side closed loop (sign with the private key, verify with
 //! the published public keys), the JWKS document shape (public parameters
@@ -694,7 +694,14 @@ fn group_readable_private_key_is_rejected() {
         &[],
     )
     .expect_err("a group/world-readable private key must fail startup");
-    assert!(error.to_string().contains("0600"), "got {error}");
+    // The diagnostic reports the *observed* POSIX mode (including file-type
+    // bits, e.g. 100644) and the remediation (`chmod 600`). Assert on both
+    // parts instead of expecting the literal string "0600", which never
+    // appears in the message.
+    assert!(
+        error.to_string().contains("group/other access") && error.to_string().contains("chmod 600"),
+        "got {error}"
+    );
 }
 
 // ---------------------------------------------------------------------------

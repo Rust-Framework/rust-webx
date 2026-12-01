@@ -340,22 +340,49 @@ pub fn free_port() -> u16 {
 }
 
 /// Poll until `GET {base}{health_path}` returns success.
+///
+/// Uses a 30-second budget: a cold CI runner can spend several seconds in
+/// schema bootstrap before the health endpoint answers. `spawn` uses a
+/// variant that also reports a server-task failure instead of waiting out
+/// the whole budget after the server has already died.
 #[cfg(feature = "testing")]
 pub async fn wait_until_ready(base_url: &str, health_path: &str) {
-    let url = format!(
+    let url = ready_url(base_url, health_path);
+    let server_error = Arc::new(std::sync::Mutex::new(None));
+    if !poll_ready(&url, &server_error).await {
+        panic!("server failed to become ready at {url}");
+    }
+}
+
+#[cfg(feature = "testing")]
+fn ready_url(base_url: &str, health_path: &str) -> String {
+    format!(
         "{}/{}",
         base_url.trim_end_matches('/'),
         health_path.trim_start_matches('/')
-    );
-    for _ in 0..60 {
-        if let Ok(resp) = reqwest::get(&url).await {
+    )
+}
+
+#[cfg(feature = "testing")]
+async fn poll_ready(url: &str, server_error: &Arc<std::sync::Mutex<Option<String>>>) -> bool {
+    // Bypass HTTP(S)_PROXY: a CI runner with a proxy configured would otherwise
+    // send a loopback health probe through the proxy and never reach the host.
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("build loopback health client");
+    for _ in 0..300 {
+        if let Ok(resp) = client.get(url).send().await {
             if resp.status().is_success() {
-                return;
+                return true;
             }
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        if server_error.lock().expect("error slot poisoned").is_some() {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    panic!("server failed to become ready at {url}");
+    false
 }
 
 /// Running test server instance.
@@ -386,10 +413,22 @@ pub async fn spawn_with_health(host: Host, port: u16, health_path: &str) -> Test
     let addr = format!("127.0.0.1:{port}");
     let base_url = format!("http://{addr}");
     let handle = host.server_handle();
+    let server_error: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
+    let captured = Arc::clone(&server_error);
     let task = tokio::spawn(async move {
-        let _ = host.run_at(&addr).await;
+        if let Err(error) = host.run_at(&addr).await {
+            *captured.lock().expect("error slot poisoned") = Some(format!("{error}"));
+        }
     });
-    wait_until_ready(&base_url, health_path).await;
+    let url = ready_url(&base_url, health_path);
+    if !poll_ready(&url, &server_error).await {
+        let detail = server_error
+            .lock()
+            .expect("error slot poisoned")
+            .clone()
+            .unwrap_or_else(|| "no server error; health endpoint never answered".to_string());
+        panic!("server failed to become ready at {url}: {detail}");
+    }
     TestServer {
         base_url,
         handle,

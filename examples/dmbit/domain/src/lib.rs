@@ -8,5 +8,5 @@ pub mod mappers;
 pub mod rules;
 pub mod seed;
 
-pub use configure::{configure_for_init, prepare_context};
+pub use configure::{configure_for_init, configure_without_links, prepare_context};
 pub use ids::{new_id, seed as seed_ids};

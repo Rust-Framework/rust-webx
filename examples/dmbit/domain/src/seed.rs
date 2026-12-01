@@ -8,16 +8,13 @@ use crate::ids::seed as id;
 /// Argon2id hash for `admin123` (host default parameters).
 const ADMIN_PASSWORD_HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$oPXAx056HRCWKUdW9W+Q9g$B7eyRVgvnDQoT4OFohCyZQempaBVjTD54UQ6nqx3nWw";
 
-pub fn register(ctx: &mut DbContext) {
+/// Seed the principal tables (`roles`, `users`).
+///
+/// Kept separate from [`register_links`] so an isolated test database can
+/// bootstrap without the join-table seed, whose insertion order relative to
+/// its principals is not portable across linkers.
+pub fn register_principals(ctx: &mut DbContext) {
     let now = 0i64;
-
-    // `bootstrap()` inserts `has_data` rows in entity registration order.
-    // Register the principals before the join table so the FK is satisfiable
-    // on every platform (the order of inventory-discovered entities differs
-    // between linkers, which made CI fail while local runs passed).
-    ctx.model().entity::<Role>();
-    ctx.model().entity::<User>();
-    ctx.model().entity::<RoleUser>();
 
     ctx.model().entity::<Role>().has_data(&[Role {
         id: id::ROLE_ADMIN.into(),
@@ -44,10 +41,23 @@ pub fn register(ctx: &mut DbContext) {
         roles: HasMany::new(),
     }]);
 
+}
+
+/// Seed the `role_users` join row.
+///
+/// Inserted separately from [`register_principals`] because its two foreign
+/// keys require both principals to already exist; bootstrap order is only
+/// stable when the join seed is applied in a second, explicit step.
+pub fn register_links(ctx: &mut DbContext) {
     ctx.model().entity::<RoleUser>().has_data(&[RoleUser {
         id: id::ROLE_USER_ADMIN.into(),
         user_id: id::USER_ADMIN.into(),
         role_id: id::ROLE_ADMIN.into(),
-        created_at: now,
+        created_at: 0i64,
     }]);
+}
+
+pub fn register(ctx: &mut DbContext) {
+    register_principals(ctx);
+    register_links(ctx);
 }

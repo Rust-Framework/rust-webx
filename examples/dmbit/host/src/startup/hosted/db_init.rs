@@ -17,7 +17,9 @@ use rust_ef::db_context::DbContext;
 use rust_ef::migration::MigrationEngine;
 use webx::*;
 
-use dmbit_domain::configure_for_init;
+use dmbit_domain::entities::RoleUser;
+use dmbit_domain::ids;
+use dmbit_domain::configure_without_links;
 
 async fn ensure_schema(ctx: &mut DbContext) -> Result<()> {
     let model = ctx.model().build();
@@ -67,8 +69,19 @@ impl IHostedService for DbInitService {
             .get_owned()
             .map_err(|e| Error::internal(format!("DbContext resolution failed: {}", e)))?;
 
-        configure_for_init(&mut ctx);
+        // Bootstrap inserts `has_data` rows in entity-discovery order, which
+        // differs across linkers. Seed only the principals during bootstrap,
+        // then add the join row explicitly once both FKs are satisfied.
+        configure_without_links(&mut ctx);
         ensure_schema(&mut ctx).await?;
+
+        ctx.add(RoleUser {
+            id: ids::seed::ROLE_USER_ADMIN.into(),
+            user_id: ids::seed::USER_ADMIN.into(),
+            role_id: ids::seed::ROLE_ADMIN.into(),
+            created_at: 0,
+        });
+        ctx.save_changes().await?;
 
         tracing::info!("[DbInit] Default admin: admin@dmbit.local / admin123");
         Ok(())

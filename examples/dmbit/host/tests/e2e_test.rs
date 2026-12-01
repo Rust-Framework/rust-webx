@@ -3,7 +3,7 @@
 mod support;
 
 use serial_test::serial;
-use support::build_host;
+use support::build_host_with_db;
 
 use std::sync::Once;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -57,8 +57,9 @@ impl DmbitFixture {
 
 async fn spawn_dmbit() -> DmbitFixture {
     let dir = setup_app_dir();
+    let db_path = dir.path().join(format!("app-{}.db", unique_suffix()));
     let port = webx::free_port();
-    let server = webx::spawn(build_host(), port).await;
+    let server = webx::spawn(build_host_with_db(db_path), port).await;
     DmbitFixture { _dir: dir, server }
 }
 

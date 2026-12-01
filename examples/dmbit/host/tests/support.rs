@@ -9,9 +9,15 @@ use dmbit_contracts::site::SiteConfig;
 use dmbit_host::startup::{HostBuilderExt, ServiceCollectionExt};
 use webx::*;
 
-pub fn build_host() -> Host {
+/// Build a test host with an explicit SQLite path.
+///
+/// `#[serial]` serialises test *functions*, but a host's schema bootstrap runs
+/// in a background task and the next test can start before that task has
+/// released its connections. A per-test database path removes that shared-state
+/// race instead of relying on timing.
+pub fn build_host_with_db(db_path: std::path::PathBuf) -> Host {
     let mut builder = Host::builder()
-        .register(|svc| svc.add_dmbit_db())
+        .register(move |svc| svc.add_dmbit_db_at(&db_path))
         .register(|svc| svc.add_mediator())
         .add_options::<SiteConfig>("Site")
         .use_authentication();

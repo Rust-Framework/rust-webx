@@ -68,34 +68,7 @@ impl IHostedService for DbInitService {
             .map_err(|e| Error::internal(format!("DbContext resolution failed: {}", e)))?;
 
         configure_for_init(&mut ctx);
-
-        // A fresh temp database can briefly be locked by another test host
-        // bootstrapping at the same time on CI. Retry the schema install with
-        // bounded backoff; a persistent lock still fails startup (fail-closed).
-        let mut last_error = None;
-        for attempt in 0..5 {
-            match ensure_schema(&mut ctx).await {
-                Ok(()) => {
-                    last_error = None;
-                    break;
-                }
-                Err(error) => {
-                    let locked = format!("{error}").to_ascii_lowercase().contains("locked");
-                    if !locked || attempt == 4 {
-                        last_error = Some(error);
-                        break;
-                    }
-                    tracing::warn!(
-                        attempt = attempt + 1,
-                        "database is locked during schema init; retrying"
-                    );
-                    tokio::time::sleep(std::time::Duration::from_millis(200 * (attempt + 1))).await;
-                }
-            }
-        }
-        if let Some(error) = last_error {
-            return Err(error);
-        }
+        ensure_schema(&mut ctx).await?;
 
         tracing::info!("[DbInit] Default admin: admin@dmbit.local / admin123");
         Ok(())

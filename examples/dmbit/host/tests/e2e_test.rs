@@ -2,7 +2,10 @@
 
 mod support;
 
-use serial_test::serial;
+// `file_serial` uses a file lock rather than an in-process mutex: CI runs
+// several test binaries in parallel and an in-process `serial` cannot keep
+// one binary's schema bootstrap from racing another's.
+use serial_test::file_serial;
 use support::build_host_with_db;
 
 use std::sync::Once;
@@ -85,7 +88,7 @@ fn header(token: &str) -> String {
 }
 
 #[tokio::test]
-#[serial]
+#[file_serial]
 async fn e2e_admin_login_and_me() {
     let fx = spawn_dmbit().await;
     let base = fx.base();
@@ -113,7 +116,7 @@ async fn e2e_admin_login_and_me() {
 }
 
 #[tokio::test]
-#[serial]
+#[file_serial]
 async fn e2e_product_spec_device_flow() {
     let fx = spawn_dmbit().await;
     let base = fx.base();
@@ -210,7 +213,7 @@ async fn e2e_product_spec_device_flow() {
 }
 
 #[tokio::test]
-#[serial]
+#[file_serial]
 async fn e2e_inventory_csv_import() {
     let fx = spawn_dmbit().await;
     let base = fx.base();

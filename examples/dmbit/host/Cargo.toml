@@ -37,4 +37,4 @@ tempfile = "3"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 tracing-subscriber = { version = "0.3", features = ["fmt"] }
 serde_json.workspace = true
-serial_test = "3"
+serial_test = { version = "3", features = ["file_locks"] }

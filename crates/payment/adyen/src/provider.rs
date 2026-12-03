@@ -626,9 +626,7 @@ impl AdyenHostBuilderExt for HostBuilder {
             services
                 .add_payment_provider_factory_lazy(|resolver| {
                     let monitor = resolver
-                        .resolve::<
-                            dyn webx_core::options_monitor::IOptionsMonitor<AdyenOptions>,
-                        >()
+                        .resolve::<dyn webx_core::options_monitor::IOptionsMonitor<AdyenOptions>>()
                         .expect("add_adyen() registers the Adyen options monitor");
                     Arc::new(AdyenProviderFactory::new(monitor))
                 })

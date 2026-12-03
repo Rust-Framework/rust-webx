@@ -959,8 +959,9 @@ impl HostBuilder {
             let node_id = presence_node_id();
             svc.instance::<dyn webx_core::realtime::IOnlinePresence>(store)
                 .try_add_singleton::<crate::presence::PresenceBridge>(move |resolver| {
-                    let clock = IServiceResolverExt::resolve::<dyn webx_core::time::IClock>(resolver)
-                        .expect("the host registers a clock before service configs run");
+                    let clock =
+                        IServiceResolverExt::resolve::<dyn webx_core::time::IClock>(resolver)
+                            .expect("the host registers a clock before service configs run");
                     Arc::new(crate::presence::PresenceBridge::new(
                         Arc::clone(&store_for_bridge),
                         ttl,
@@ -974,8 +975,9 @@ impl HostBuilder {
                         as Arc<dyn webx_core::realtime::IPresenceObserver>
                 })
                 .add_background_service(BackgroundServiceSpec::with_factory(|resolver| {
-                    let bridge = IServiceResolverExt::resolve::<crate::presence::PresenceBridge>(resolver)
-                        .expect("the presence bridge is registered above");
+                    let bridge =
+                        IServiceResolverExt::resolve::<crate::presence::PresenceBridge>(resolver)
+                            .expect("the presence bridge is registered above");
                     Arc::new(crate::presence::PresenceHeartbeat::new(bridge))
                 }))
         }));

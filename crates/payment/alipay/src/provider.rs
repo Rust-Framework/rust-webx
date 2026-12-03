@@ -847,8 +847,7 @@ impl AlipayHostBuilderExt for HostBuilder {
             services
                 .add_payment_provider_factory_lazy(|resolver| {
                     let monitor = resolver
-                        .resolve::<dyn webx_core::options_monitor::IOptionsMonitor<AlipayOptions>>(
-                        )
+                        .resolve::<dyn webx_core::options_monitor::IOptionsMonitor<AlipayOptions>>()
                         .expect("add_alipay() registers the Alipay options monitor");
                     Arc::new(AlipayProviderFactory::new(monitor))
                 })

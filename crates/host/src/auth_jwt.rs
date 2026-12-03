@@ -46,7 +46,7 @@
 //!   final [`AppOptions`]; build the issuer from `options.jwt.secret`.
 //! * `HostBuilder::register(|svc| ...)` plus the [`JwtSecret`] singleton — the
 //!   host registers the resolved secret in DI before user registrations, so a
-//!   lazily-invoked factory can call `resolve_arc::<JwtSecret>()`.
+//!   lazily-invoked factory can call `resolve::<JwtSecret>()`.
 //!
 //! Both keep the `SecretFile`-only deployment working: the file is read before
 //! the issuer is built, so an issuer never sees an empty key.
@@ -1918,7 +1918,7 @@ pub const MIN_JWT_SECRET_LEN: usize = 32;
 ///
 /// ```ignore
 /// svc.try_add_singleton::<dyn ITokenIssuer>(|resolver| {
-///     let secret = resolver.resolve_arc::<JwtSecret>()?;
+///     let secret = resolver.resolve::<JwtSecret>()?;
 ///     Arc::new(JwtTokenIssuer::from_secret(secret.as_str(), lifetime))
 /// });
 /// ```

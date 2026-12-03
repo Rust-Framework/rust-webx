@@ -94,7 +94,7 @@ async fn custom_issuer_resolving_jwt_secret_produces_tokens_the_host_verifies() 
             // service configurations).
             svc.try_add_singleton::<dyn ITokenIssuer>(|resolver| {
                 let secret = resolver
-                    .resolve_arc::<JwtSecret>()
+                    .resolve::<JwtSecret>()
                     .expect("the host registers JwtSecret before user factories run");
                 Arc::new(JwtTokenIssuer::from_secret(
                     secret.as_str(),

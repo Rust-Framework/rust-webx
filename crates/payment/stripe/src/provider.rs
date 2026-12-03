@@ -890,7 +890,7 @@ impl StripeHostBuilderExt for HostBuilder {
             services
                 .add_payment_provider_factory_lazy(|resolver| {
                     let monitor = resolver
-                        .resolve_arc::<dyn webx_core::options_monitor::IOptionsMonitor<StripeOptions>>()
+                        .resolve::<dyn webx_core::options_monitor::IOptionsMonitor<StripeOptions>>()
                         .expect("add_stripe() registers the Stripe options monitor");
                     Arc::new(StripeProviderFactory::new(monitor))
                 })

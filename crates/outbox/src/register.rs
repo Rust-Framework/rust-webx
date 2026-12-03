@@ -87,7 +87,7 @@ impl OutboxHostBuilderExt for HostBuilder {
 /// The rust-dix built-in `ScopeFactory` is always resolvable from a built
 /// provider; a failure here means the provider was built by hand without it.
 fn resolve_scope_factory(resolver: &dyn IServiceResolver) -> Arc<dyn ScopeFactory> {
-    rust_dix::IServiceResolverExt::resolve_arc::<dyn ScopeFactory>(resolver).expect(
+    rust_dix::IServiceResolverExt::resolve::<dyn ScopeFactory>(resolver).expect(
         "rust-dix always provides the built-in Arc<dyn ScopeFactory>; \
          outbox registration requires a provider built by rust-dix",
     )

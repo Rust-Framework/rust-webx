@@ -91,7 +91,7 @@ struct_marked_non_exhaustive = "allow"
 enum_marked_non_exhaustive = "allow"
 
 [workspace.package]
-version = "2.9.5"
+version = "2.10.0"
 edition = "2021"
 rust-version = "1.95"
 license = "MIT"
@@ -103,66 +103,68 @@ description = "rust-webx - A Rust WebApi framework inspired by ASP.NET Core, bui
 
 [workspace.dependencies]
 # Internal crates
-rust-webx-core = { version = "=2.9.5", path = "crates/core" }
-rust-webx-host = { version = "=2.9.5", path = "crates/host" }
-rust-webx-engine = { version = "=2.9.5", path = "crates/engine" }
-rust-webx-macros = { version = "=2.9.5", path = "crates/macros" }
-rust-webx = { version = "=2.9.5", path = "crates/webx" }
-rust-webx-spa = { version = "=2.9.5", path = "crates/spa" }
-rust-webx-build = { version = "=2.9.5", path = "crates/build" }
-rust-webx-openapi = { version = "=2.9.5", path = "crates/openapi" }
-rust-webx-outbox = { version = "=2.9.5", path = "crates/outbox" }
-rust-webx-ai = { version = "=2.9.5", path = "crates/ai/core" }
-rust-webx-oidc = { version = "=2.9.5", path = "crates/auth/oidc" }
-rust-webx-oauth2 = { version = "=2.9.5", path = "crates/auth/oauth2" }
-rust-webx-mfa = { version = "=2.9.5", path = "crates/auth/mfa" }
-rust-webx-webauthn = { version = "=2.9.5", path = "crates/auth/webauthn" }
-rust-webx-client = { version = "=2.9.5", path = "crates/client" }
-rust-webx-redis = { version = "=2.9.5", path = "crates/cache/redis" }
-rust-webx-nats = { version = "=2.9.5", path = "crates/queue/nats" }
-rust-webx-rabbitmq = { version = "=2.9.5", path = "crates/queue/rabbitmq" }
-rust-webx-kafka = { version = "=2.9.5", path = "crates/queue/kafka" }
-rust-webx-ai-gateway = { version = "=2.9.5", path = "crates/ai/gateway" }
+rust-webx-core = { version = "=2.10.0", path = "crates/core" }
+rust-webx-host = { version = "=2.10.0", path = "crates/host" }
+rust-webx-engine = { version = "=2.10.0", path = "crates/engine" }
+rust-webx-macros = { version = "=2.10.0", path = "crates/macros" }
+rust-webx = { version = "=2.10.0", path = "crates/webx" }
+rust-webx-spa = { version = "=2.10.0", path = "crates/spa" }
+rust-webx-build = { version = "=2.10.0", path = "crates/build" }
+rust-webx-openapi = { version = "=2.10.0", path = "crates/openapi" }
+rust-webx-outbox = { version = "=2.10.0", path = "crates/outbox" }
+rust-webx-ai = { version = "=2.10.0", path = "crates/ai/core" }
+rust-webx-oidc = { version = "=2.10.0", path = "crates/auth/oidc" }
+rust-webx-oauth2 = { version = "=2.10.0", path = "crates/auth/oauth2" }
+rust-webx-mfa = { version = "=2.10.0", path = "crates/auth/mfa" }
+rust-webx-webauthn = { version = "=2.10.0", path = "crates/auth/webauthn" }
+rust-webx-client = { version = "=2.10.0", path = "crates/client" }
+rust-webx-redis = { version = "=2.10.0", path = "crates/cache/redis" }
+rust-webx-nats = { version = "=2.10.0", path = "crates/queue/nats" }
+rust-webx-rabbitmq = { version = "=2.10.0", path = "crates/queue/rabbitmq" }
+rust-webx-kafka = { version = "=2.10.0", path = "crates/queue/kafka" }
+rust-webx-ai-gateway = { version = "=2.10.0", path = "crates/ai/gateway" }
 # Payment domain group (opt-in; the umbrella never links these).
-rust-webx-pay = { version = "=2.9.5", path = "crates/payment/core" }
-rust-webx-pay-stripe = { version = "=2.9.5", path = "crates/payment/stripe" }
-rust-webx-pay-alipay = { version = "=2.9.5", path = "crates/payment/alipay" }
-rust-webx-pay-wechatpay = { version = "=2.9.5", path = "crates/payment/wechatpay" }
-rust-webx-pay-paypal = { version = "=2.9.5", path = "crates/payment/paypal" }
-rust-webx-pay-adyen = { version = "=2.9.5", path = "crates/payment/adyen" }
-rust-webx-pay-square = { version = "=2.9.5", path = "crates/payment/square" }
+rust-webx-pay = { version = "=2.10.0", path = "crates/payment/core" }
+rust-webx-pay-stripe = { version = "=2.10.0", path = "crates/payment/stripe" }
+rust-webx-pay-alipay = { version = "=2.10.0", path = "crates/payment/alipay" }
+rust-webx-pay-wechatpay = { version = "=2.10.0", path = "crates/payment/wechatpay" }
+rust-webx-pay-paypal = { version = "=2.10.0", path = "crates/payment/paypal" }
+rust-webx-pay-adyen = { version = "=2.10.0", path = "crates/payment/adyen" }
+rust-webx-pay-square = { version = "=2.10.0", path = "crates/payment/square" }
 
 # ORM boundary (opt-in; core/umbrella never link rust-ef).
 # Transactional outbox starter (opt-in; own crate group).
 # Optional non-hyper listener backends (opt-in; core/umbrella never link quinn/h3).
-rust-webx-h3 = { version = "=2.9.5", path = "crates/transport/h3" }
+rust-webx-h3 = { version = "=2.10.0", path = "crates/transport/h3" }
 # Push provider adapters (opt-in; core/host/umbrella never link a provider SDK).
-rust-webx-apns = { version = "=2.9.5", path = "crates/push/apns" }
-rust-webx-fcm = { version = "=2.9.5", path = "crates/push/fcm" }
+rust-webx-apns = { version = "=2.10.0", path = "crates/push/apns" }
+rust-webx-fcm = { version = "=2.10.0", path = "crates/push/fcm" }
 
 
 
 # DI framework (crates.io — no local path required)
-# Baseline is rust-dix 1.1 (`From<RdiError> for AppError`); the 1.0 range admits it.
-rust-dix = "1.0"
+# 2.10 pins rust-dix 1.2: `IServiceResolverExt::resolve_arc` was renamed to
+# `resolve` in 1.2, and webx 2.10 calls the new name. Older webx 2.9.x uses
+# `"1.0"` and resolves to 1.1 — do not loosen this back to "1.0" or a user's
+# `cargo update` will pair old webx calls with the new DI API and fail to build.
+rust-dix = "1.2"
 # Shared contract layer (error carrier, pagination/cursor/OperationResult).
 # 2.9.1 re-exports these types; the 2.9.x definitions were deleted.
 rust-core = "0.1"
 rust-dix-macros = "1.0"
 
-# rust-ef ORM (rust-ef 2.6+, paired/verified with rust-ef 2.9.1 in this release;
-# rust-dix 1.1 integration via add_dbcontext + owned resolution).
-# Keep the `"2.6"` semver range: it admits 2.9.x, and the release order is
-# rust-ef 2.9.1 first, then rust-webx 2.9.x. Do not tighten it to `=2.9`, which
-# would make the lockfile unresolvable before the ORM release is on crates.io.
+# rust-ef ORM (paired/verified with rust-ef 2.10 in this release).
+# 2.10 pins the 2.10 line: rust-ef renamed `order_by_field*` to `order_by*` in
+# 2.10, and the reference adapters use the new names. Release order is
+# rust-ef 2.10 first, then rust-webx 2.10.
 # rust-ef is Web-agnostic (no `webx` feature and no dependency on rust-webx);
 # applications map EFError at their boundary (reference adapters: examples/adapters/*/ef).
-rust-ef = "2.6"
-rust-ef-sqlite = "2.6"
+rust-ef = "2.10"
+rust-ef-sqlite = "2.10"
 # Optional providers for rust-webx-idempotency-ef's env-driven real-database idempotency
 # tests (`--features postgres,mysql`); never pulled into a default build.
-rust-ef-postgres = "2.6"
-rust-ef-mysql = "2.6"
+rust-ef-postgres = "2.10"
+rust-ef-mysql = "2.10"
 
 # External dependencies
 arc-swap = "1"
@@ -273,3 +275,4 @@ incremental = false
 
 [profile.bench]
 incremental = false
+

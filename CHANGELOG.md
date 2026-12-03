@@ -3,6 +3,22 @@
 All notable changes to **rust-webx** are documented in this file.
 
 
+## [2.10.0] — 2026-12-03 — DI 依赖对齐 rust-dix 1.2（resolve 改名）
+
+> 本次为依赖对齐版本：rust-dix 1.2 将 `IServiceResolverExt::resolve_arc` 改名为 `resolve`，
+> webx 2.10 同步全部 20 处调用。内部 workspace 的 28 个 crate 版本统一升到 2.10.0。
+
+### Changed (BREAKING via dependency)
+- 全部 `IServiceResolverExt::resolve_arc::<T>()` 调用改为 `resolve::<T>()`；有同名 trait
+  方法歧义的 5 处使用完全限定语法。
+- `Cargo.toml` 依赖收紧：`rust-dix = "1.2"`（避免旧 webx 调用配新 DI API 的错配）、
+  `rust-ef = "2.10"`（与 rust-ef 2.10 的 `order_by*` 改名对齐）。
+- `rust-dix-macros` 保持 `"1.0"`：宏 crate 未参与改名，1.1.0 的 `module`/`Inject` 足够。
+
+### Migration
+- 从 webx 2.9.x 升级时，用户代码里若直接调用 `resolve_arc`，需改为 `resolve`。
+- 建议同时升级 rust-dix 到 1.2、rust-ef 到 2.10，保持三者版本一致。
+
 ## [2.9.5] — 2026-11-30 — 声明式校验成熟（别名 · 规则全集 · 消息与本地化 · 嵌套）
 
 > 设计权威：[docs/rust-webx/05-request-pattern/validation.md](docs/rust-webx/05-request-pattern/validation.md)

@@ -67,7 +67,7 @@ Host::builder()
 ```rust
 .register(|svc| {
     svc.try_add_singleton::<dyn ITokenIssuer>(|resolver| {
-        let secret = resolver.resolve_arc::<JwtSecret>()?;
+        let secret = resolver.resolve::<JwtSecret>()?;
         Arc::new(JwtTokenIssuer::from_secret(secret.as_str(), lifetime))
     })
 })

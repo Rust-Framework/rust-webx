@@ -169,7 +169,7 @@ Host::builder()
             // 2. 工厂：不要求 Default，构造时从 DI 拿配置/依赖
             .add_hosted_service(HostedServiceSpec::with_factory(|resolver| {
                 let options = resolver
-                    .resolve_arc::<CacheOptions>()
+                    .resolve::<CacheOptions>()
                     .expect("CacheOptions registered by add_options");
                 Arc::new(CacheWarmupService::new(options))
             }))
@@ -178,7 +178,7 @@ Host::builder()
             .add_hosted_service(
                 HostedServiceSpec::with_factory(|resolver| {
                     let options = resolver
-                        .resolve_arc::<QueueOptions>()
+                        .resolve::<QueueOptions>()
                         .expect("QueueOptions registered by add_options");
                     Arc::new(QueueConsumer::new(options))
                 })
@@ -191,7 +191,7 @@ Host::builder()
             .add_hosted_service(
                 HostedServiceSpec::with_factory(|resolver| {
                     let options = resolver
-                        .resolve_arc::<OutboxOptions>()
+                        .resolve::<OutboxOptions>()
                         .expect("OutboxOptions registered by add_options");
                     Arc::new(OutboxConsumer::new(options))
                 })
@@ -208,7 +208,7 @@ Host::builder()
 ```
 
 - `add_hosted_service` 只接受 `HostedServiceSpec`：`new::<T>()` 要求 `Default`，构造参数或 DI 依赖用 `with_factory(..)`；
-- `with_factory` 的工厂在 singleton 构造时调用一次，可以 `resolver.resolve_arc::<T>()`（`IServiceResolverExt`）拿配置或依赖；
+- `with_factory` 的工厂在 singleton 构造时调用一次，可以 `resolver.resolve::<T>()`（`IServiceResolverExt`）拿配置或依赖；
 - `.enabled(false)` 只是把条件判断移进框架：服务不注册，也不会进入启动列表；
 - `BackgroundService` 用 `BackgroundServiceSpec::new::<W>()`（`Default` 构造）或 `with_factory(..)`，同样支持 `.enabled(bool)`；
 - `#[inject] impl IHostedService` 仍然可用（rust-dix 注册为 `dyn IHostedService`，order 默认 0）。

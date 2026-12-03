@@ -291,9 +291,9 @@ Host::builder()
         // 原生 DI 注册；框架默认工厂是 try_add，后注册即覆盖（MEDI last wins）
         services.singleton::<dyn IPaymentServiceFactory>(|resolver| {
             Arc::new(DbPaymentServiceFactory {
-                scopes: resolver.resolve_arc::<dyn ScopeFactory>().expect("scopes"),
+                scopes: resolver.resolve::<dyn ScopeFactory>().expect("scopes"),
                 builders: resolver
-                    .resolve_arc::<PaymentProviderBuilders>()
+                    .resolve::<PaymentProviderBuilders>()
                     .expect("builders"),
             })
         })
@@ -307,7 +307,7 @@ Host::builder()
 - 自定义工厂若要支持前端目录，覆写 `payment_options(&self, tenant, currency)`，返回当前租户启用的
   `PaymentOption` 列表；默认实现返回空列表（结算页只看到内置工厂的目录）。
 - 工厂依赖（`ScopeFactory`、`PaymentProviderBuilders`、`ISecretStore` 等）由 DI 闭包
-  `resolve_arc` 注入；工厂本身无需关心容器。
+  `resolve` 注入；工厂本身无需关心容器。
 - 缓存策略同样是原生 DI：注册 `PaymentRuntimeOptions` 即可覆盖默认的 60s/1024，
   ```rust
   services.instance::<PaymentRuntimeOptions>(Arc::new(

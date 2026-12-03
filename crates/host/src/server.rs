@@ -848,8 +848,7 @@ impl HostBuilder {
             .try_add_singleton::<
                 dyn webx_core::handler::IEventHandler<webx_core::realtime::RealtimeFanoutEvent>,
             >(|resolver| {
-                let registry = resolver
-                    .resolve_arc::<dyn webx_core::realtime::IConnectionRegistry>()
+                let registry = IServiceResolverExt::resolve::<dyn webx_core::realtime::IConnectionRegistry>(resolver)
                     .expect(
                         "the realtime registry is registered before the fan-out handler",
                     );
@@ -867,8 +866,7 @@ impl HostBuilder {
                     webx_core::realtime::RealtimeUserFanoutEvent,
                 >,
             >(|resolver| {
-                let registry = resolver
-                    .resolve_arc::<dyn webx_core::realtime::IConnectionRegistry>()
+                let registry = IServiceResolverExt::resolve::<dyn webx_core::realtime::IConnectionRegistry>(resolver)
                     .expect(
                         "the realtime registry is registered before the user fan-out handler",
                     );
@@ -961,8 +959,7 @@ impl HostBuilder {
             let node_id = presence_node_id();
             svc.instance::<dyn webx_core::realtime::IOnlinePresence>(store)
                 .try_add_singleton::<crate::presence::PresenceBridge>(move |resolver| {
-                    let clock = resolver
-                        .resolve_arc::<dyn webx_core::time::IClock>()
+                    let clock = IServiceResolverExt::resolve::<dyn webx_core::time::IClock>(resolver)
                         .expect("the host registers a clock before service configs run");
                     Arc::new(crate::presence::PresenceBridge::new(
                         Arc::clone(&store_for_bridge),
@@ -972,14 +969,12 @@ impl HostBuilder {
                     ))
                 })
                 .try_add_singleton::<dyn webx_core::realtime::IPresenceObserver>(|resolver| {
-                    resolver
-                        .resolve_arc::<crate::presence::PresenceBridge>()
+                    IServiceResolverExt::resolve::<crate::presence::PresenceBridge>(resolver)
                         .expect("the presence bridge is registered above")
                         as Arc<dyn webx_core::realtime::IPresenceObserver>
                 })
                 .add_background_service(BackgroundServiceSpec::with_factory(|resolver| {
-                    let bridge = resolver
-                        .resolve_arc::<crate::presence::PresenceBridge>()
+                    let bridge = IServiceResolverExt::resolve::<crate::presence::PresenceBridge>(resolver)
                         .expect("the presence bridge is registered above");
                     Arc::new(crate::presence::PresenceHeartbeat::new(bridge))
                 }))

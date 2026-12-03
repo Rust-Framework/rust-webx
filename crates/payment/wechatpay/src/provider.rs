@@ -876,7 +876,7 @@ impl WechatPayHostBuilderExt for HostBuilder {
                 services
                     .add_payment_provider_factory_lazy(|resolver| {
                         let monitor = resolver
-                            .resolve_arc::<dyn webx_core::options_monitor::IOptionsMonitor<WechatPayOptions>>()
+                            .resolve::<dyn webx_core::options_monitor::IOptionsMonitor<WechatPayOptions>>()
                             .expect("add_wechat_pay() registers the WeChatPay options monitor");
                         Arc::new(WechatPayProviderFactory::new(monitor))
                     })

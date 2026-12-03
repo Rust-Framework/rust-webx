@@ -131,9 +131,9 @@ pub trait IPaymentProviderFactory: Send + Sync {
 ///     .register(|services| {
 ///         services.singleton::<dyn IPaymentServiceFactory>(|resolver| {
 ///             Arc::new(DbPaymentServiceFactory {
-///                 scopes: resolver.resolve_arc::<dyn ScopeFactory>().expect("scopes"),
+///                 scopes: resolver.resolve::<dyn ScopeFactory>().expect("scopes"),
 ///                 builders: resolver
-///                     .resolve_arc::<PaymentProviderBuilders>()
+///                     .resolve::<PaymentProviderBuilders>()
 ///                     .expect("builders"),
 ///             })
 ///         })

@@ -595,7 +595,7 @@ impl PayPalHostBuilderExt for HostBuilder {
             services
                 .add_payment_provider_factory_lazy(|resolver| {
                     let monitor = resolver
-                        .resolve_arc::<dyn webx_core::options_monitor::IOptionsMonitor<PayPalOptions>>()
+                        .resolve::<dyn webx_core::options_monitor::IOptionsMonitor<PayPalOptions>>()
                         .expect("add_paypal() registers the PayPal options monitor");
                     Arc::new(PayPalProviderFactory::new(monitor))
                 })

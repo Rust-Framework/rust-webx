@@ -122,10 +122,10 @@ impl PaymentsServiceCollectionExt for ServiceCollection {
             });
         services.try_add_singleton::<Payments>(|resolver| {
             let factory = resolver
-                .resolve_arc::<dyn IPaymentServiceFactory>()
+                .resolve::<dyn IPaymentServiceFactory>()
                 .expect("default payment service factory is registered");
             let options = resolver
-                .resolve_arc::<PaymentRuntimeOptions>()
+                .resolve::<PaymentRuntimeOptions>()
                 .map(|options| (*options).clone())
                 .unwrap_or_default();
             Arc::new(Payments::new(factory, options))

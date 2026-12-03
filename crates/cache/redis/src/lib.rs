@@ -137,7 +137,7 @@ impl RedisServiceCollectionExt for ServiceCollection {
                     })
                     .add_background_service(BackgroundServiceSpec::with_factory(|resolver| {
                         resolver
-                            .resolve_arc::<RedisEventConsumer>()
+                            .resolve::<RedisEventConsumer>()
                             .expect("the Redis event consumer is registered above")
                     }));
             }

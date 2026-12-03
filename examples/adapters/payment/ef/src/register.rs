@@ -110,7 +110,7 @@ impl PaymentInboxHostBuilderExt for HostBuilder {
 /// The rust-dix built-in `ScopeFactory` is always resolvable from a built
 /// provider; a failure here means the provider was built by hand without it.
 fn resolve_scope_factory(resolver: &dyn rust_dix::IServiceResolver) -> Arc<dyn ScopeFactory> {
-    resolver.resolve_arc::<dyn ScopeFactory>().expect(
+    resolver.resolve::<dyn ScopeFactory>().expect(
         "rust-dix always provides the built-in Arc<dyn ScopeFactory>; \
          payment inbox registration requires a provider built by rust-dix",
     )

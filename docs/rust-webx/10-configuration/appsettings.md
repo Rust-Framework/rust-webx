@@ -260,7 +260,7 @@ token 生命周期仍由 `Jwt.ExpirationMinutes` 决定。
 自定义 `ITokenIssuer` 因此有两种拿最终密钥的方式：
 
 - `HostBuilder::register_with_options(|svc, options| ...)`：闭包里的 `options.jwt.secret` 已是最终值；
-- `HostBuilder::register(|svc| ...)` + DI 工厂内 `resolve_arc::<JwtSecret>()`。
+- `HostBuilder::register(|svc| ...)` + DI 工厂内 `resolve::<JwtSecret>()`。
 
 不要自行读取 `SecretFile`：那会在 `APP__Jwt__Secret`/`JWT_SECRET` 或 `Jwt.Secret` 已设置时读到错误
 （或空的）密钥。只配置 `SecretFile` 时上述顺序保证 issuer 与 `JwtAuth` 使用同一把密钥；未配置任何

@@ -801,7 +801,7 @@ impl SquareHostBuilderExt for HostBuilder {
             services
                 .add_payment_provider_factory_lazy(|resolver| {
                     let monitor = resolver
-                        .resolve_arc::<dyn webx_core::options_monitor::IOptionsMonitor<SquareOptions>>()
+                        .resolve::<dyn webx_core::options_monitor::IOptionsMonitor<SquareOptions>>()
                         .expect("add_square() registers the Square options monitor");
                     Arc::new(SquareProviderFactory::new(monitor))
                 })

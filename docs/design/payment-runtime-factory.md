@@ -327,9 +327,9 @@ Host::builder()
     .register(|services| {
         services.singleton::<dyn IPaymentServiceFactory>(|resolver| {
             Arc::new(DbPaymentServiceFactory {
-                scopes: resolver.resolve_arc::<dyn ScopeFactory>().expect("scopes"),
+                scopes: resolver.resolve::<dyn ScopeFactory>().expect("scopes"),
                 builders: resolver
-                    .resolve_arc::<PaymentProviderBuilders>()
+                    .resolve::<PaymentProviderBuilders>()
                     .expect("builders"),
             })
         })
@@ -345,7 +345,7 @@ Host::builder()
   `add_payment_provider`。
 - **`IPaymentServiceFactory` 没有专用注册 API**：框架用 `try_add_singleton` 注册默认工厂，
   应用用 normal DI `singleton`/`instance` 注册实现；dix 的 MEDI 语义保证后注册覆盖先注册，
-  因此 `add_*` 之前或之后注册都可。`Payments` 用 `resolve_arc::<dyn IPaymentServiceFactory>()`
+  因此 `add_*` 之前或之后注册都可。`Payments` 用 `resolve::<dyn IPaymentServiceFactory>()`
   解析最终实现，不需要 `get_all` 手工挑选。
 - 缓存策略也是原生 DI：注册 `PaymentRuntimeOptions` 覆盖默认 TTL/容量；未注册用默认值。
 

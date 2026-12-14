@@ -1,7 +1,6 @@
 # 兼容性政策（SemVer、N-2 升级、锁步版本）
 
-> 当前发布 rust-webx 2.11.0；SemVer 门禁基线为 2.10.0 发布提交 `a2eb750`（该版本发布时未推送
-> `v2.10.0` tag）。门禁在 `.github/workflows/ci.yml` 的
+> 当前发布 rust-webx 2.11.1；SemVer 门禁基线 v2.11.0。门禁在 `.github/workflows/ci.yml` 的
 > `semver`、`upgrade`、`lint`（内部版本钉）三个 job。
 
 ## 1. 三条承诺
@@ -35,36 +34,38 @@
    （`examples/adapters/*` 全部 `publish = false`）：它们是参考实现，可复制不可依赖
    （见 [端口与适配器归属](integrations.md)）。
 3. **N-2 源码兼容**：同一份只使用 N-2 稳定 API 的应用源码，必须能同时编译
-   针对 N-2 发布 `rust-webx = "=2.9.5"`（2.11.0 的 N-2）与当前工作区路径。
+   针对 N-2 发布 `rust-webx = "=2.9.5"`（2.11.x 的 N-2）与当前工作区路径。
 
 **补丁政策**：补丁版本（`x.y.z`）原则上只修 bug/安全问题——不删除或改名公开 API、不改默认值
 与语义。任何例外必须同批在 CHANGELOG 标注 `behavior change`、给出迁移说明，并登记到 §3 与 §7
 检查单。2.9.1 是已登记的破坏性补丁；**2.9.3 是已登记的行为变更补丁**（见 §3 第 7 条）；
 **2.9.4 是加性能力 + 安全硬化补丁**（见 §3 第 8 条）；**2.9.5 是加性补丁**（见 §3 第 9 条）；
-**2.10.0 是依赖对齐版本**（见 §3 第 10 条）；**2.11.0 是加性版本**（见 §3 第 11 条）。
+**2.10.0 是依赖对齐版本**（见 §3 第 10 条）；**2.11.0 是加性版本**（见 §3 第 11 条）；
+**2.11.1 是 Fuzz 加固补丁**（见 §3 第 12 条）。
 
 ## 2. 门禁
 
 ### semver（对上一发布）
 
 ```text
-cargo semver-checks --package rust-webx-core   --baseline-rev a2eb750
-cargo semver-checks --package rust-webx-engine --baseline-rev a2eb750
-cargo semver-checks --package rust-webx-host   --baseline-rev a2eb750
-cargo semver-checks --package rust-webx        --baseline-rev a2eb750
-cargo semver-checks --package rust-webx-oauth2 --baseline-rev a2eb750
+cargo semver-checks --package rust-webx-core   --baseline-rev v2.11.0
+cargo semver-checks --package rust-webx-engine --baseline-rev v2.11.0
+cargo semver-checks --package rust-webx-host   --baseline-rev v2.11.0
+cargo semver-checks --package rust-webx        --baseline-rev v2.11.0
+cargo semver-checks --package rust-webx-oauth2 --baseline-rev v2.11.0
 ```
 
 例外：`constructible_struct_adds_field = "allow"`（见 §3），以及 2.8.0 幂等值类型的
 `struct_marked_non_exhaustive` / `enum_marked_non_exhaustive = "allow"`（同见 §3），
 2.9.1 限流枚举/通知端口改名的两条 `allow` 已在 2.9.2 删除：semver baseline 当时前移到
 v2.9.1（2.9.3 起为 v2.9.2，2.9.4 起为 v2.9.3），这些 2.9.1 例外不再参与门禁，只在 §3 留档。
-2.11.0 起 baseline 前移到 2.10.0 发布提交 `a2eb750`，并把 `rust-webx-oauth2` 纳入公开 API 门禁。
+2.11.0 曾以 2.10.0 发布提交 `a2eb750` 作为 baseline；2.11.1 起 baseline 为 `v2.11.0` tag，
+并继续把 `rust-webx-oauth2` 纳入公开 API 门禁。
 
 ### upgrade（N-2 源码兼容）
 
 `testing/upgrade-smoke/src/main.rs` 只用 N-2 稳定 API，分别在两个独立 workspace 编译。
-N-2 基线随当前版本滚动：2.11.0 的 N-2 是 **rust-webx 2.9.5**。
+N-2 基线随当前版本滚动：2.11.x 的 N-2 是 **rust-webx 2.9.5**。
 
 ```text
 testing/upgrade-smoke/stable/Cargo.toml   → rust-webx = "=2.9.5"（固定 2.9.5 全套）
@@ -234,6 +235,11 @@ testing/upgrade-smoke/current/Cargo.toml  → rust-webx = { path = "../../../cra
     不进入通用 `ERROR_CODES`（见 [error-codes.md](error-codes.md) §4）。无删除、无默认行为
     变更、无迁移。
 
+12. **2.11.1 Fuzz 加固补丁**：`sanitize_file_name` 在截断后的保留名规范化阶段可能追加 `_`，
+    使 200 字节上限被突破且结果不幂等；现重新截断并归一化，保证结果 ≤200 字节且幂等。
+    无公开 API 变更、无迁移。同步刷新独立 `fuzz/Cargo.lock`，CI lint 与 `publish.sh` 以
+    `--locked` 校验它；新增稳定回归测试与 fuzz 语料种子。
+
 ## 4. 边界约定：rust-ef 错误映射
 
 `rust-ef` 是 Web 无关的 ORM：2.6 起它不再提供 `webx` feature，也不依赖 `rust-webx`。
@@ -257,8 +263,8 @@ let blogs = ctx.set::<Blog>().query().to_list().await?;
 | 持久层错误 → `AppError` | 不需要额外 crate；用 `rust-ef` 的 `From<EFError> for AppError`（2.9.1 起） |
 | 持久化 `Idempotency-Key` store | 框架端口 `IIdempotencyStore`；持久化实现由下游提供，参考适配器 `examples/adapters/idempotency/ef`（非发布，可复制） |
 
-配对发布：2.9.1 时是 **rust-ef 2.9.1 → rust-webx 2.9.1**（历史顺序）；当前 2.11.0 按
-`rust-ef` 2.10 配对验证，发布顺序为 **rust-ef 2.10 → rust-webx 2.11.0**。workspace 依赖写
+配对发布：2.9.1 时是 **rust-ef 2.9.1 → rust-webx 2.9.1**（历史顺序）；当前 2.11.1 按
+`rust-ef` 2.10 配对验证，发布顺序为 **rust-ef 2.10 → rust-webx 2.11.1**。workspace 依赖写
 `rust-ef = "2.10"`（semver 范围，已含 2.10.x，本版按 2.10 验证），不收紧为精确 pin——
 否则在 ORM 发布前 `Cargo.lock` 不可解析。
 
@@ -302,8 +308,8 @@ host 写入日志。新增 rust-ef 变体走同一隐藏 500 分支，升级依�
 
 ### 配对验证（pairing verified）的证据边界
 
-发布顺序：2.9.1 时为 **rust-ef 2.9.1 → rust-webx 2.9.1**；当前 2.11.0 为
-**rust-ef 2.10 → rust-webx 2.11.0**（见上）。发布前用本地 rust-ef
+发布顺序：2.9.1 时为 **rust-ef 2.9.1 → rust-webx 2.9.1**；当前 2.11.1 为
+**rust-ef 2.10 → rust-webx 2.11.1**（见上）。发布前用本地 rust-ef
 checkout 做编译级配对验证：
 
 ```bash
@@ -373,7 +379,8 @@ rust-ef 发布后、给 rust-webx 打 tag 前，执行 `cargo update -p rust-ef 
   安全硬化补丁**（§3 第 8 条：`extra` 不能注入 `iss`/`aud`/`nbf`、多 issuer 配置收紧、
   JWKS 重复 `kid` 拒绝）；**2.9.5 是加性补丁**（§3 第 9 条：校验规则与文案扩展，无迁移）；
   **2.10.0 是依赖对齐版本**（§3 第 10 条：rust-dix 1.2 / rust-ef 2.10，无 webx 公开 API 变更）；
-  **2.11.0 是加性版本**（§3 第 11 条：微信小程序客户端，无迁移）。
+  **2.11.0 是加性版本**（§3 第 11 条：微信小程序客户端，无迁移）；
+  **2.11.1 是 Fuzz 加固补丁**（§3 第 12 条：文件名清洗边界修复，无迁移）。
 - 跨 minor 升级零代码改动（N-2 冒烟门禁）；跨 major 提供迁移指南与弃用窗口。
 
 ```text
@@ -384,10 +391,10 @@ rust-ef 发布后、给 rust-webx 打 tag 前，执行 `cargo update -p rust-ef 
   2.9.4 的 `extra` 保留 claim 剥离、多 issuer 启动收紧、JWKS 重复 `kid` 拒绝（§3 第 8 条）
 □ 启动校验只对不可工作配置硬失败：2.9.2 可运行的 clamp 数值（`max_len`/`read_count`/`block_ms`/
   `claim_idle_ms`/`max_deliveries = 0`）保持可用（仅 warn），`dead_letter_stream == stream` 仅 warn
-□ 配对 ORM 已先行发布（rust-ef x.y.z → rust-webx x.y.z；当前 rust-ef 2.10 → rust-webx 2.11.0；`rust-ef = "2.10"` 范围覆盖 2.10.x，不收紧为精确 pin）
+□ 配对 ORM 已先行发布（rust-ef x.y.z → rust-webx x.y.z；当前 rust-ef 2.10 → rust-webx 2.11.1；`rust-ef = "2.10"` 范围覆盖 2.10.x，不收紧为精确 pin）
 □ 配对验证已跑：`RUST_EF_PATH=… bash scripts/check-pairing-rust-ef.sh`（或 CI `pairing` job）通过，证据边界见 §4
 □ semver-checks 对上一发布通过（例外仅 §3）
-□ N-2 冒烟通过（testing/upgrade-smoke；2.11.0 的 N-2 = rust-webx 2.9.5）
+□ N-2 冒烟通过（testing/upgrade-smoke；2.11.x 的 N-2 = rust-webx 2.9.5）
 □ cargo audit 0 漏洞（根 + `examples/adapters/Cargo.lock` 两个 lockfile）+ 依赖重复基线通过 + 内部版本钉一致
 □ LTS backport 只含安全/关键缺陷修复
 ```
@@ -398,7 +405,7 @@ rust-ef 发布后、给 rust-webx 打 tag 前，执行 `cargo update -p rust-ef 
 `api_stability_test` 锁定文档化构造路径；指定负责人与移除检查项。
 
 ```text
-cargo semver-checks --package rust-webx-host --baseline-rev a2eb750
+cargo semver-checks --package rust-webx-host --baseline-rev v2.11.0
 cargo build --manifest-path testing/upgrade-smoke/stable/Cargo.toml
 cargo build --manifest-path testing/upgrade-smoke/current/Cargo.toml
 ```

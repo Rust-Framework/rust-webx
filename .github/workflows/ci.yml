@@ -297,7 +297,7 @@ jobs:
         run: cargo run -p alloc-probe --release --locked -- compare 500 13
 
   semver:
-    name: SemVer (vs v2.10.0)
+    name: SemVer (vs v2.11.0)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -310,10 +310,8 @@ jobs:
           tool: cargo-semver-checks
       - name: Check the public API against the previous release
         run: |
-          # 2.10.0 was published without a pushed v2.10.0 tag; its release
-          # commit is the SemVer baseline.
           for package in rust-webx-core rust-webx-engine rust-webx-host rust-webx rust-webx-oauth2; do
-            cargo semver-checks --package "$package" --baseline-rev a2eb750
+            cargo semver-checks --package "$package" --baseline-rev v2.11.0
           done
 
   realdb:
@@ -398,7 +396,7 @@ jobs:
         run: bash scripts/test-brokers.sh
 
   # N-2 source-compatibility gate: the same smoke app is compiled against the
-  # previous-but-one published release (for 2.11.0 that is rust-webx 2.9.5) and
+  # previous-but-one published release (for 2.11.x that is rust-webx 2.9.5) and
   # against the current workspace path. See docs/design/compatibility.md.
   upgrade:
     name: Upgrade smoke (N-2 = 2.9.5)

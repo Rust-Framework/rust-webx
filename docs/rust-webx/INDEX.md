@@ -1,6 +1,6 @@
 # rust-webx 开发者手册 · 目录
 
-> 面向使用 rust-webx 框架的开发者 · 渐进式披露 · 深入浅出 · 当前发布 **2.11.0**
+> 面向使用 rust-webx 框架的开发者 · 渐进式披露 · 深入浅出 · 当前发布 **2.11.1**
 >
 > 本页与 `INDEX.json` 的 103 节一一对应；mdBook 侧边栏由
 > `scripts/gen-mdbook-summary.py` 从同一份 `INDEX.json` 生成，不在这里重复维护。
@@ -206,7 +206,7 @@
 
 ### [第十六章 迁移指南](./16-migration/INDEX.md)
 
-> 版本升级（当前 2.11.0）、ASP.NET Core 与 Axum / Actix 迁移
+> 版本升级（当前 2.11.1）、ASP.NET Core 与 Axum / Actix 迁移
 
 - [升级到 2.5（2.x 加性演进）](./16-migration/upgrade-to-2.5.md)
 - [升级到 2.9.1（破坏性补丁）](./16-migration/upgrade-to-2.9.1.md)

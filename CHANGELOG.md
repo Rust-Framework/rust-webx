@@ -3,7 +3,7 @@
 All notable changes to **rust-webx** are documented in this file.
 
 
-## [Unreleased]
+## [2.11.1] — 2026-12-15 — Fuzz 加固与文件名清洗边界修复
 
 ### English
 

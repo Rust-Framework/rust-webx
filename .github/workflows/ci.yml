@@ -120,6 +120,12 @@ jobs:
             exit 1
           fi
 
+      - name: Fuzz workspace lockfile is current
+        # fuzz/ is a standalone workspace whose lockfile embeds the path
+        # crates' versions. A workspace version bump must refresh it, or the
+        # nightly Fuzz smoke job fails under --locked.
+        run: cargo metadata --manifest-path fuzz/Cargo.toml --locked --format-version 1 > /dev/null
+
   msrv:
     name: MSRV (1.95)
     runs-on: ubuntu-latest

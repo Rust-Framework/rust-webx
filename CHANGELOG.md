@@ -3,6 +3,25 @@
 All notable changes to **rust-webx** are documented in this file.
 
 
+## [Unreleased]
+
+### English
+
+**Fuzz hardening.** `sanitize_file_name` re-bounds its result after the post-truncation reserved-name
+normalization, so a Windows-reserved stem exposed by truncation can no longer exceed the documented
+200-byte limit (the previous result could be 201 bytes and was not idempotent). Added a stable
+regression test and committed fuzz seed for the minimized input. Refreshed the standalone `fuzz/`
+lockfile (it embeds the path crate versions); the CI lint job and `publish.sh` now verify that
+lockfile with `--locked` so a workspace version bump cannot leave the nightly Fuzz smoke job stale.
+
+### 简体中文
+
+**Fuzz 加固。** `sanitize_file_name` 在截断后的保留名规范化之后重新应用长度上限：截断暴露出的
+Windows 保留名（如 `NUL`）不再让结果超过文档承诺的 200 字节（此前可能产出 201 字节且不满足
+幂等）。同时加入稳定复现测试与最小化 fuzz 种子，并刷新独立 `fuzz/` 的 `Cargo.lock`（其锁定
+包含 path crate 版本）；CI lint 与 `publish.sh` 现在用 `--locked` 校验该锁文件，避免 workspace
+版本升级后 nightly Fuzz smoke 再次失效。
+
 ## [2.11.0] — 2026-12-14 — 微信小程序 `code2session` 客户端
 
 ### English

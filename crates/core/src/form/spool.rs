@@ -62,7 +62,19 @@ pub fn sanitize_file_name(raw: &str) -> String {
     // Truncation can expose a trailing dot/space (or Unicode whitespace that
     // `trim_end_matches(['.', ' '])` does not cover) at the cut boundary.
     // Normalising again keeps the result stable under a second sanitisation.
-    normalize_candidate(&truncated)
+    let normalized = normalize_candidate(&truncated);
+    if normalized.len() <= MAX_FILE_NAME_LEN {
+        return normalized;
+    }
+    // A cut can expose a Windows-reserved stem (`NUL` + spaces before the
+    // preserved extension), so the second normalisation prepends `_`. That
+    // must not exceed the documented byte bound: reserve one byte and
+    // normalise again (the prefixed result starts with `_` and cannot grow
+    // again).
+    normalize_candidate(&truncate_preserving_extension(
+        &normalized,
+        MAX_FILE_NAME_LEN - 1,
+    ))
 }
 
 /// Apply the basename rules that must hold before *and* after truncation.

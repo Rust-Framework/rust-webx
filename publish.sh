@@ -278,6 +278,9 @@ cargo clippy --workspace --all-targets -- -D warnings 2>&1 | tail -3
 echo ">> Verifying workspace..."
 cargo check --workspace 2>&1 | tail -1
 
+echo ">> Checking fuzz workspace lockfile..."
+cargo metadata --manifest-path fuzz/Cargo.toml --locked --format-version 1 > /dev/null
+
 echo ">> Running tests..."
 cargo test --workspace --quiet 2>&1 | tail -1
 

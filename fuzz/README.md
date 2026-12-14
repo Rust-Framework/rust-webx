@@ -30,7 +30,11 @@ Consequences, by design:
 - fuzz builds may use nightly, sanitizers and third-party `unsafe` code
   (libFuzzer) without changing how the published crates are built;
 - path dependencies point at `../crates/core`; framework crates stay pinned by
-  the main workspace's own `=2.9.3` version policy.
+  the main workspace's own `=x.y.z` lockstep version policy. Because this
+  standalone workspace's `Cargo.lock` embeds the path crate versions, refresh
+  it after a workspace version bump (`cargo metadata --manifest-path
+  fuzz/Cargo.toml --format-version 1`); CI's lint job and `publish.sh` verify
+  it with `--locked`.
 
 ## Targets
 

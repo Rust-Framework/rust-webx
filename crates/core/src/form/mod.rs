@@ -609,6 +609,18 @@ mod tests {
         assert!(out.ends_with(".txt"));
     }
 
+    #[test]
+    fn sanitize_caps_length_after_truncation_exposes_a_reserved_stem() {
+        // Truncating the long first segment leaves `NUL` + spaces before the
+        // preserved `.p` extension; the Windows-reserved prefix added by the
+        // second normalisation must not push the result past 200 bytes.
+        let input = format!("NUL{}X.p", " ".repeat(195));
+        let out = sanitize_file_name(&input);
+        assert!(out.len() <= 200, "got {} bytes", out.len());
+        assert_eq!(sanitize_file_name(&out), out, "must stay idempotent");
+        assert!(!out.contains(['/', '\\']));
+    }
+
     #[tokio::test]
     async fn builder_keeps_small_files_in_memory() {
         let mut builder = FormFileBuilder::new("avatar", "a.png", Some("image/png".into()))

@@ -426,7 +426,7 @@ $env:CARGO_PROFILE_DEV_INCREMENTAL = 'true'    # 重新开启增量编译
   [compatibility.md](docs/design/compatibility.md) §3，升级窗口见
   [known-boundaries.md](docs/design/known-boundaries.md) C4。2.x 加性演进线见
   [2.5 升级指南](docs/rust-webx/16-migration/upgrade-to-2.5.md)；2.9.1 逐条改动见
-  [2.9.1 升级指南](docs/rust-webx/16-migration/upgrade-to-2.9.1.md)。2.9.5 是加性补丁（声明式校验规则、逐条文案与本地化、嵌套对象校验），无需迁移；2.10.0 对齐 rust-dix 1.2（`resolve`）与 rust-ef 2.10，不改变 webx 公开 API；2.11.0 新增 `rust-webx-oauth2::wechat::mini` 微信小程序 `code2session` 客户端，并重导出 `ErrorKind`（加性，无需迁移）；2.11.1 修复 fuzz 发现的 `sanitize_file_name` 长度/幂等边界缺陷（无需迁移）。
+  [2.9.1 升级指南](docs/rust-webx/16-migration/upgrade-to-2.9.1.md)。2.9.5 是加性补丁（声明式校验规则、逐条文案与本地化、嵌套对象校验），无需迁移；2.10.0 对齐 rust-dix 1.2（`resolve`）与 rust-ef 2.10，不改变 webx 公开 API；2.11.0 新增 `rust-webx-oauth2::wechat::mini` 微信小程序 `code2session` 客户端，并重导出 `ErrorKind`（加性，无需迁移）；2.11.1/2.11.2 为 fuzz 加固补丁，修复 `sanitize_file_name` 长度/幂等边界缺陷（无需迁移）。
 - **rust-ef 参考** — ORM 手册随 [`rust-ef`](https://crates.io/crates/rust-ef) crate 维护（见其 [docs.rs](https://docs.rs/rust-ef) 文档），`docbit` 示例使用。
 - `docbit` 参考应用也把这些文档作为实时网站提供（`GET /api/docs/rust-webx/...`）。Monorepo 开发时 `DocService` 按 slug 实时解析 sibling 仓库文档，无需将 sibling 文档复制到 `rust-webx/docs/`；standalone 发布时 `examples/docbit/publish.*` 在打包时从源仓库复制文档进 bundle。可通过 `RUST_FRAMEWORK_ROOT` 显式指定 monorepo 根目录。
 

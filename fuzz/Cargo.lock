@@ -481,7 +481,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-core"
-version = "2.11.1"
+version = "2.11.2"
 dependencies = [
  "async-trait",
  "bytes",

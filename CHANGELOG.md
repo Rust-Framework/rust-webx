@@ -3,6 +3,24 @@
 All notable changes to **rust-webx** are documented in this file.
 
 
+## [2.11.2] — 2026-12-15 — Fuzz 幂等性与依赖安全补丁
+
+### English
+
+**Fuzz follow-up and dependency security.** `sanitize_file_name` now trims trailing Unicode
+whitespace and dots together during normalization, so a name such as `"_\u{a0}.\u{a0}."` reaches
+the same fixed point on every pass (the previous two-pass trim still changed `"_"` to
+`"_\u{a0}"`, violating idempotence). Added the minimized crash seed and a stable regression
+test. Also advanced the `ecdsa` lockfile entry to 0.17.1 (transitive via `p256` 0.14) to cover
+RUSTSEC-2026-0675; no public API change and no migration.
+
+### 简体中文
+
+**Fuzz 后续与依赖安全补丁。** `sanitize_file_name` 在归一化时同时裁剪尾部 Unicode 空白与点，
+使 `"_\u{a0}.\u{a0}."` 这类输入每次清洗都收敛到同一结果（此前两段式裁剪在第二次清洗时仍会
+由 `"_"` 变成 `"_\u{a0}"`，破坏幂等性）。新增最小化崩溃种子与稳定回归测试。同时把 `p256` 0.14
+传递依赖的 `ecdsa` 锁文件版本推进到 0.17.1，覆盖 RUSTSEC-2026-0675；无公开 API 变更、无迁移。
+
 ## [2.11.1] — 2026-12-15 — Fuzz 加固与文件名清洗边界修复
 
 ### English

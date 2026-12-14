@@ -80,7 +80,14 @@ pub fn sanitize_file_name(raw: &str) -> String {
 /// Apply the basename rules that must hold before *and* after truncation.
 fn normalize_candidate(value: &str) -> String {
     // Windows rejects trailing dots and spaces; "." and ".." are traversal.
-    let trimmed = value.trim().trim_end_matches(['.', ' ']);
+    // Trim trailing Unicode whitespace and trailing dots/spaces together:
+    // removing a trailing dot can expose a whitespace character, and
+    // `String::trim` removing whitespace can expose a dot. Trimming only
+    // whitespace then only dots is not idempotent (for example
+    // `"_\u{a0}.\u{a0}."`).
+    let trimmed = value
+        .trim()
+        .trim_end_matches(|ch: char| ch.is_whitespace() || ch == '.');
     if trimmed.is_empty() {
         return "file".to_string();
     }

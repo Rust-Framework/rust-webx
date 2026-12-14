@@ -621,6 +621,14 @@ mod tests {
         assert!(!out.contains(['/', '\\']));
     }
 
+    #[test]
+    fn sanitize_trims_trailing_dots_and_whitespace_idempotently() {
+        let input = "_\u{a0}.\u{a0}.";
+        let once = sanitize_file_name(input);
+        assert_eq!(once, "_");
+        assert_eq!(sanitize_file_name(&once), once);
+    }
+
     #[tokio::test]
     async fn builder_keeps_small_files_in_memory() {
         let mut builder = FormFileBuilder::new("avatar", "a.png", Some("image/png".into()))

@@ -2,7 +2,7 @@
 
 > rust-webx 的 `application/problem+json` 中 `code` 扩展成员的权威契约：
 > 有哪些稳定码、HTTP 状态与 `retryable` 的对应关系、problem `type` URI 的约定，
-> 以及新增码必须同步哪些位置。当前 2.9.5，N-2 = 2.9.3（版本政策见
+> 以及新增码必须同步哪些位置。当前 2.11.0，N-2 = 2.9.5（版本政策见
 > [compatibility.md](compatibility.md)）；长连接关闭码见 [close-codes.md](close-codes.md)。
 
 ---
@@ -95,6 +95,10 @@ RFC 9457 problem 响应的扩展成员（不是“另一种信封”，客户端
   `ProblemDetails::with_code("...")` 定义自己的 `code`（例如
   `rate_limited`），host 原样写出；它属于应用契约，**不要**登记到
   `ERROR_CODES`。
+- **不覆盖**：适配器/协议自有码。例如 `rust-webx-oauth2` 的
+  `wechat::mini::ERROR_INVALID_CODE = "invalid_code"`（401、不可重试）由所属 crate
+  以公开常量 + rustdoc 作为契约，经 `AppError::new(ErrorKind::Unauthorized, ...)`
+  返回；它不进入核心通用码表。若将来成为跨 crate 的通用语义，再按 §5 迁入 rust-core。
 - **不覆盖**：WebSocket 帧级错误 `{"error":{"code","message","retryable"}}`
   （如 `rate_limited`、`frame_too_large`、`invalid_message`）。那是帧协议而非
   HTTP problem；关闭原因与 wire code 见 [close-codes.md](close-codes.md)。
@@ -103,9 +107,12 @@ RFC 9457 problem 响应的扩展成员（不是“另一种信封”，客户端
 - 运行期（非 HTTP）边界 —— 事件传输投递语义、续传保留、presence 计数口径、broker 适配范围 ——
   见 [known-boundaries.md](known-boundaries.md)；本文只覆盖 HTTP `problem+json`。
 
-## 5. 新增一个稳定码
+## 5. 新增一个通用稳定码
 
 同一批必须完成（缺一项 CI 或评审即拒绝）：
+
+> 适配器/协议自有码按 §4 归所属 crate（公开常量 + rustdoc），不进入 `ERROR_CODES`；
+> 只有成为跨 crate 的通用语义时才走本节流程。
 
 1. **rust-core（权威）**：在 `rust_core::error_codes::ERROR_CODES` 登记 `code`/`status`/`retryable`，
    并在 `AppError` 构造器或 kind→code 映射里使用它；`code` 一经发布**永不更改**；

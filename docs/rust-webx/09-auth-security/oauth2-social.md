@@ -29,6 +29,7 @@
 | `dingtalk()` | 钉钉 OAuth 2.0 |
 | `feishu()` | 飞书/Lark OAuth 2.0 |
 | `wechat()` | 微信开放平台扫码登录 |
+| `WechatMiniClient` | 微信小程序 `code2session` |
 | `weibo()` | 微博 OAuth 2.0 |
 | `qq()` | QQ 互联 |
 | `douyin()` | 抖音开放平台 |
@@ -149,6 +150,33 @@ let provider = OAuth2Provider::douyin();
 
 token 使用 JSON POST，响应字段在 `/data/*`；userinfo 以 JSON body 发送
 `access_token + open_id`。
+
+### 微信小程序（`code2session`）
+
+小程序登录不是 OAuth 2.0 授权码流程（没有浏览器回调、`state`、PKCE），使用独立客户端；
+网页扫码继续用 `OAuth2Provider::wechat()`。设计权威见 [wechat.md](../../design/wechat.md)。
+
+```rust
+use std::sync::Arc;
+use std::time::Duration;
+use webx_oauth2::wechat::mini::{WechatMiniClient, WechatMiniConfig};
+
+let config = WechatMiniConfig::new(appid, secret)
+    .with_timeout(Duration::from_secs(10));
+let client = Arc::new(WechatMiniClient::new(config)?);
+// 组合根注册 Arc<WechatMiniClient>；handler 注入后：
+let identity = client.code2session(&code).await?;
+// identity.openid / identity.unionid
+```
+
+- 构造 `WechatMiniClient::new` 要求 `appid` 与 `secret` 都非空；任何缺失、非法端点或 0 超时
+  都在启动期报错。可选部署用 `WechatMiniClient::disabled()`：`code2session` 返回 503，
+  不构建 HTTP 客户端、不发请求。
+- 默认要求 `https://`；本地 mock 用 loopback `http://` + `allow_private_networks(true)`。
+- 空白 code → 400 `validation_failed`；无效/过期 code、上游失败、非 2xx、缺 `openid` →
+  401 `invalid_code`（`ERROR_INVALID_CODE`），不回显上游 `errmsg`。
+- `session_key` 在反序列化阶段丢弃，不进入返回值/Debug/日志；`secret` 的 `Debug` 已脱敏。
+- 账号绑定/建号/租户/会话由应用完成；客户端不持久化、不重试。
 
 ## 7. 直接挂到 Host
 

@@ -23,6 +23,7 @@ OAuth 2.0 social-login client for rust-webx.
 | `OAuth2Provider::qq()` | QQ Connect |
 | `OAuth2Provider::douyin()` | Douyin |
 | `AlipayClient` | Alipay signed gateway |
+| `WechatMiniClient` | WeChat Mini Program `code2session` |
 
 Any other provider:
 
@@ -34,8 +35,31 @@ let provider = OAuth2Provider::custom(
     "https://id.example.com/oauth/userinfo",
 )
 .with_scopes(["profile", "email"])
-.with_mapping("/sub", Some("/name"), Some("/email"), Some("/picture"));
+    .with_mapping("/sub", Some("/name"), Some("/email"), Some("/picture"));
 ```
+
+## WeChat Mini Program
+
+The Mini Program login path is not OAuth 2.0 and lives under `wechat::mini`
+(the types are also re-exported at the crate root):
+
+```rust
+use webx_oauth2::wechat::mini::{WechatMiniClient, WechatMiniConfig};
+
+let config = WechatMiniConfig::new(appid, secret);
+let client = WechatMiniClient::new(config)?;
+let identity = client.code2session(code.trim()).await?;
+// MiniIdentity { openid, unionid }
+```
+
+- Construction fails closed for missing credentials, insecure endpoints and a zero timeout;
+  an explicitly disabled client (`WechatMiniClient::disabled()`) answers `503` without
+  building an HTTP client or sending a request.
+- `session_key` is dropped at deserialization; the secret is redacted in `Debug` and never
+  logged; upstream `errmsg` is never echoed. Rejections map to `401 invalid_code`
+  (`ERROR_INVALID_CODE`).
+- The web QR login remains `OAuth2Provider::wechat()`.
+- Design authority: [docs/design/wechat.md](../../../docs/design/wechat.md).
 
 ## Host integration
 

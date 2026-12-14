@@ -23,6 +23,11 @@
 //! and WeChat. Any other provider can be described with
 //! [`OAuth2Provider::custom`] plus the builder methods.
 //!
+//! WeChat has two login protocols with different shapes. The web QR flow
+//! stays [`OAuth2Provider::wechat`]. The Mini Program flow has no redirect,
+//! state or PKCE: [`wechat::mini::WechatMiniClient`] exchanges a
+//! `wx.login()` code for an `openid` over the `code2session` endpoint.
+//!
 //! Service-to-service calls do not use a user token: [`client_credentials`]
 //! implements the OAuth 2.0 `client_credentials` grant (RFC 6749 §4.4) with a
 //! keyed token cache, early refresh and single-flight, and fails closed.
@@ -31,6 +36,7 @@ pub mod alipay;
 pub mod client;
 pub mod client_credentials;
 pub mod provider;
+pub mod wechat;
 
 pub use alipay::{AlipayClient, AlipayConfig, AlipayToken};
 
@@ -42,3 +48,4 @@ pub use provider::{
     ClientAuth, OAuth2Provider, TokenFields, TokenFormat, TokenRequest, UserInfoAuth,
     UserInfoRequest,
 };
+pub use wechat::mini::{MiniIdentity, WechatMiniClient, WechatMiniConfig, ERROR_INVALID_CODE};

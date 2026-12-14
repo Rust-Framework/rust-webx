@@ -153,8 +153,8 @@ bump_version() {
         for manifest in examples/*/Cargo.toml; do
             [ -f "$manifest" ] || continue
             sed -i -E \
-                -e "s/^version = \"2\\.9\\.[0-9]+\"/version = \"$NEW_VERSION\"/" \
-                -e "s/(rust-webx[a-z0-9-]* = \{ version = )\"=2\\.9\\.[0-9]+\"/\\1\"=$NEW_VERSION\"/" \
+                -e "s/^version = \"2\\.[0-9]+\\.[0-9]+\"/version = \"$NEW_VERSION\"/" \
+                -e "s/(rust-webx[a-z0-9-]* = \{ version = )\"=2\\.[0-9]+\\.[0-9]+\"/\\1\"=$NEW_VERSION\"/" \
                 "$manifest"
         done
     fi

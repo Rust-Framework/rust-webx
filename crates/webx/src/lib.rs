@@ -45,7 +45,7 @@ pub use webx_core::config::{
     DEFAULT_JWT_SCOPE_SEPARATOR, MAX_JWT_TRUST_VALUES,
 };
 pub use webx_core::dispatch_runtime::DispatchRuntime;
-pub use webx_core::error::{ActionResult, Error, IErrorResponseWriter, Result};
+pub use webx_core::error::{ActionResult, Error, ErrorKind, IErrorResponseWriter, Result};
 pub use webx_core::error_codes::{ErrorCodeSpec, ERROR_CODES, FALLBACK_STATUS};
 pub use webx_core::form::{
     sanitize_file_name, set_spool_root, spool_root, FormField, FormFile, FormFileBuilder,

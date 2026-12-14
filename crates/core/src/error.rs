@@ -15,6 +15,7 @@ use async_trait::async_trait;
 
 pub use rust_core::error_codes::{default_code_for_status, status_is_retryable};
 pub use rust_core::AppError as Error;
+pub use rust_core::ErrorKind;
 
 /// Shorthand for `Result<T, Error>` — the general fallible type used by
 /// infrastructure code, helpers and middleware.

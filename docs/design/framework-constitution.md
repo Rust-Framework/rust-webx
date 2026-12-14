@@ -58,7 +58,7 @@
 | 路由注册 | 编译期 inventory + 启动期确定性排序；重复/冲突启动失败 | 路由冲突测试、trybuild |
 | 生命周期作用域 | 请求 scope + 连接 scope（实时）；root 不解析 Scoped | 严格作用域测试 |
 | 执行引擎 | 每 worker current-thread runtime + 全局准入；阻塞代码必须出 runtime | 准入/排空/过载测试 |
-| 错误模型 | 统一 `Error` + RFC 9457 `problem+json`（`code`/`retryable`/`traceId`）；`code` 必须登记进 `ERROR_CODES` | 错误映射/注册表测试 |
+| 错误模型 | 统一 `Error` + RFC 9457 `problem+json`（`code`/`retryable`/`traceId`）；核心/通用 `code` 必须登记进 `ERROR_CODES`，适配器协议码按 [error-codes.md](error-codes.md) §4 由所属 crate 公开常量声明 | 错误映射/注册表测试 |
 | 长连接 | 一个容器两种生命周期：HTTP 请求 + WebSocket 连接；SSE 仍是一等响应；关闭原因统一为 `CloseReason` | WS/SSE 端到端与关闭语义测试 |
 | 传输后端 | engine 定义监听级 `IHttpTransport` 与每请求入口 `serve_transport_request`；非 hyper 后端（HTTP/3）是独立可选 crate，默认构建不链接 | [transport-port.md](transport-port.md)、发布顺序/布局门禁 |
 | 观测 | 框架自带 RED 指标（按路由标签计数/直方图/inflight/连接 gauge，默认 noop）；`webx.http` DEBUG span 树与 `webx.connection` 事件是兼容契约，默认路径零分配 | `/metrics` 契约测试、`observability_test`、alloc 门禁 |

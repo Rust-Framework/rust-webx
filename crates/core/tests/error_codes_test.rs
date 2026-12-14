@@ -1,10 +1,12 @@
 //! Contract test for the stable `problem+json` error-code registry.
 //!
 //! The registry in `webx_core::error_codes` is only useful if it stays in sync
-//! with the runtime functions that produce codes. These tests derive the
-//! expected code set from every `Error` variant and from
+//! with the generic runtime functions that produce codes. These tests derive
+//! the expected code set from every `Error` constructor/kind mapping and from
 //! `default_code_for_status`, then require the registry to match exactly — a
-//! new code without an entry fails, and a stale entry fails too.
+//! new generic code without an entry fails, and a stale entry fails too.
+//! Adapter-owned protocol codes (declared by their crate with a public
+//! constant) are intentionally outside this generic table.
 
 use std::collections::BTreeSet;
 
@@ -223,8 +225,8 @@ fn registry_covers_exactly_the_runtime_reachable_codes() {
 #[test]
 fn application_defined_problem_codes_are_not_framework_entries() {
     // Applications may override `code` for their own contract; those codes are
-    // not part of ERROR_CODES (the registry documents only what the framework
-    // itself emits).
+    // not part of ERROR_CODES (the registry documents only generic core codes;
+    // adapter-owned protocol codes likewise live with their crate).
     let error = ProblemDetails::new(429, "Too Many Requests")
         .with_code("rate_limited")
         .with_retryable(true)

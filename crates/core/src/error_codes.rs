@@ -8,16 +8,20 @@
 //! [`ProblemDetails::with_code`](crate::problem::ProblemDetails::with_code).
 //! Clients branch on `code`, never on the human-readable `detail`.
 //!
-//! [`ERROR_CODES`] is the registry of the codes the framework itself emits. It
-//! exists so the contract can be documented, generated and tested:
+//! [`ERROR_CODES`] is the registry of the generic codes the core/engine
+//! runtime emits. Protocol adapters may own a stable code of their own (for
+//! example `rust-webx-oauth2`'s `invalid_code`) through
+//! [`Error::new`](crate::error::Error::new) and a public constant; those
+//! adapter-owned codes do not enter this table. The registry exists so the
+//! generic contract can be documented, generated and tested:
 //! `crates/core/tests/error_codes_test.rs` asserts that every code reachable
 //! through the runtime functions above appears here exactly once with the same
-//! status/retryability, so a new code cannot be added to
+//! status/retryability, so a new generic code cannot be added to
 //! [`Error::code`](crate::error::Error::code) or
 //! [`default_code_for_status`](crate::error::default_code_for_status) without
 //! registering it.
 //!
-//! Rules for new entries (see `docs/design/error-codes.md`):
+//! Rules for new generic entries (see `docs/design/error-codes.md`):
 //!
 //! * lowercase `snake_case`; stable once released — 2.x adds entries, never
 //!   renames or removes them;
@@ -26,8 +30,9 @@
 //!   status, except for a documented condition-specific code
 //!   (`conflict_retryable`: a `409` whose conflict is transient);
 //! * application-defined codes (carried through
-//!   [`ProblemDetails`](crate::problem::ProblemDetails)) are **not** registered
-//!   here: they belong to the application's own contract.
+//!   [`ProblemDetails`](crate::problem::ProblemDetails)) and adapter-owned
+//!   protocol codes are **not** registered here: they belong to their own
+//!   contracts.
 
 /// One entry of the stable error-code registry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

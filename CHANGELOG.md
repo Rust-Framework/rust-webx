@@ -3,6 +3,48 @@
 All notable changes to **rust-webx** are documented in this file.
 
 
+## [2.11.0] — 2026-12-14 — 微信小程序 `code2session` 客户端
+
+### English
+
+**WeChat Mini Program sign-in (`code2session`).** Additive: new `rust-webx-oauth2::wechat`
+vendor namespace containing `wechat::mini::{WechatMiniConfig, WechatMiniClient, MiniIdentity,
+ERROR_INVALID_CODE}` (also re-exported at the crate root). `OAuth2Provider::wechat()` (web QR
+login) is unchanged. The client validates configuration at construction — a missing
+credential, insecure endpoint or zero timeout fails closed — while an explicitly disabled
+client (`WechatMiniClient::disabled()`) answers `503` without building an HTTP client or
+sending a request. It reuses
+`webx_client::HttpClient` (timeouts, pooling, SSRF guard), RFC 3986-encodes all query values,
+drops `session_key` during deserialization, never echoes upstream `errmsg`, and maps code or
+upstream failures to `401 invalid_code`. `invalid_code` is an adapter-owned protocol code
+(not a generic core registry entry). Further hardening: `webx_core::error` and `webx` re-export
+`ErrorKind` for custom problem codes. JWT/`TokenClaims` is intentionally unchanged: `openid` is
+provider-scoped and is not a standard claim; map it to a local `sub` and, if a token-level
+identity is needed, use a namespaced `TokenClaims::extra` claim. Release metadata (workspace and
+example pins, docs version, SemVer baseline v2.10.0, N-2 smoke 2.9.5) advances in lockstep.
+Security: workspace lockfiles advance `serde_json` to 1.0.157 (RUSTSEC-2026-0649 / -0650 / -0659)
+and serde/serde_core/serde_derive to 1.0.230; the root workspace minimums reflect the patched
+versions.
+Authority: [docs/design/wechat.md](docs/design/wechat.md).
+
+### 简体中文
+
+**微信小程序登录（`code2session`）。** 加性变更：`rust-webx-oauth2` 新增 `wechat` vendor
+命名空间及 `wechat::mini::{WechatMiniConfig, WechatMiniClient, MiniIdentity, ERROR_INVALID_CODE}`
+（同时从 crate 根重导出）；`OAuth2Provider::wechat()`（网页扫码）不变。客户端在构造期校验配置：
+凭据缺失、非安全端点或零超时启动失败；`WechatMiniClient::disabled()` 显式未配置客户端每次调用
+返回 503，且不构建 HTTP 客户端、不发请求。复用 `webx_client::HttpClient`（超时、连接池、SSRF 守卫），对 query 做 RFC 3986
+编码，反序列化阶段丢弃 `session_key`，绝不回显上游 `errmsg`，登录失败统一映射为
+`401 invalid_code`。`invalid_code` 属于协议适配器自有码（不进入通用核心码表）。
+另将 `ErrorKind` 从 `webx_core::error` 与 `webx` 重导出，便于自定义 problem code。
+安全：workspace 锁文件将 `serde_json` 升级到 1.0.157（覆盖 RUSTSEC-2026-0649 / -0650 / -0659），
+并将 serde/serde_core/serde_derive 升级到 1.0.230；根 workspace 的最低版本要求同步收紧到已修复版本。
+JWT/`TokenClaims` 有意保持不变：`openid` 是 provider-scoped 标识，不是标准声明；应用应把它
+映射到本地 `sub`，确需在令牌中携带时使用带命名空间的 `TokenClaims::extra` 声明。
+发布元数据（workspace 与 example 版本钉、文档版本、SemVer 基线 v2.10.0、N-2 冒烟 2.9.5）
+同步推进。
+设计权威：[docs/design/wechat.md](docs/design/wechat.md)。
+
 ## [2.10.0] — 2026-12-03 — DI 依赖对齐 rust-dix 1.2（resolve 改名）
 
 > 本次为依赖对齐版本：rust-dix 1.2 将 `IServiceResolverExt::resolve_arc` 改名为 `resolve`，

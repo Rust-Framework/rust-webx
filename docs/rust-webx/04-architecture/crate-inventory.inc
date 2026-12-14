@@ -16,7 +16,7 @@
 | AI 领域 | `rust-webx-ai` | `webx_ai` | AI gateway domain kit for rust-webx: usage metering, token accounting and provider ports |
 | AI 领域 | `rust-webx-ai-gateway` | `webx_ai_gateway` | OpenAI-compatible HTTP surface for rust-webx-ai model gateways |
 | 认证 | `rust-webx-mfa` | `webx_mfa` | TOTP and recovery-code multi-factor authentication for rust-webx |
-| 认证 | `rust-webx-oauth2` | `webx_oauth2` | OAuth 2.0 social-login client for rust-webx with provider presets (GitHub, Google, Microsoft, GitLab, Gitee, DingTalk, Feishu) |
+| 认证 | `rust-webx-oauth2` | `webx_oauth2` | OAuth 2.0 social-login client for rust-webx with provider presets and a WeChat Mini Program code2session client |
 | 认证 | `rust-webx-oidc` | `webx_oidc` | OpenID Connect client for rust-webx: discovery, PKCE, id_token validation and session bridge |
 | 认证 | `rust-webx-webauthn` | `webx_webauthn` | WebAuthn/Passkey relying-party verification for rust-webx services |
 | 缓存/实时 | `rust-webx-redis` | `webx_redis` | Redis distributed cache and event transport for rust-webx (ASP.NET Core style add_redis) |

@@ -75,8 +75,10 @@ operator-only 构造器为 `None`）；渲染层是否向 5xx 客户端透出由
 
 - 一个 code 只对应一个状态；`retryable` 必须与 `status_is_retryable(status)` 一致，
   唯一例外是 `conflict_retryable`（可重试的 409，条件特定）。
-- code 一经发布只增不删、不改名；新增必须同时进 `ERROR_CODES` 与 `default_code_for_status`。
-- 应用自定义 code 走 `AppError::new(kind, code)`，**不**进框架表。
+- 通用 code 一经发布只增不删、不改名；新增通用码必须同时进 `ERROR_CODES` 与 `default_code_for_status`。
+- 应用自定义 code 与适配器协议码走 `AppError::new(kind, code)`（或
+  `ProblemDetails::with_code`），**不**进通用框架表；适配器需以公开常量 + rustdoc
+  声明其状态/可重试性（见 [error-codes.md](error-codes.md) §4）。
 
 ## 4. Wire 与清洗
 

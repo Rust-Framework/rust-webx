@@ -559,6 +559,9 @@ impl OAuth2Provider {
     }
 
     /// WeChat Open Platform QR login (`snsapi_login`).
+    ///
+    /// For Mini Program `wx.login()` codes use the separate, non-OAuth
+    /// [`wechat::mini`](crate::wechat::mini) client.
     pub fn wechat() -> Self {
         let fields = TokenFields {
             client_id_key: "appid".into(),

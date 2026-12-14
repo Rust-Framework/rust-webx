@@ -1901,6 +1901,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "regex"
+version = "1.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9807af0e638c12e753aa1b4e601791bf2a8f71274023c8bbeec12fc149950857"
+dependencies = [
+ "aho-corasick",
+ "memchr",
+ "regex-automata",
+ "regex-syntax",
+]
+
+[[package]]
 name = "regex-automata"
 version = "0.4.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2038,9 +2050,9 @@ dependencies = [
 
 [[package]]
 name = "rust-dix"
-version = "1.1.0"
+version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "48694ea97d0d5bbe0f04df8927e8f077c38f06a1e97983ab85fe49bc2789a0c2"
+checksum = "4e05593a5b361ad2790f888c4f14ab380babd1293e631996704f1a8d0c3f1f56"
 dependencies = [
  "futures",
  "inventory",
@@ -2110,7 +2122,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx"
-version = "2.9.5"
+version = "2.11.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2133,7 +2145,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-build"
-version = "2.9.5"
+version = "2.11.0"
 dependencies = [
  "brotli",
  "mime_guess",
@@ -2142,7 +2154,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-client"
-version = "2.9.5"
+version = "2.11.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2165,7 +2177,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-core"
-version = "2.9.5"
+version = "2.11.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2174,6 +2186,7 @@ dependencies = [
  "hmac 0.12.1",
  "inventory",
  "libc",
+ "regex",
  "rust-core",
  "rust-dix",
  "serde",
@@ -2190,7 +2203,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-engine"
-version = "2.9.5"
+version = "2.11.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2218,7 +2231,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-host"
-version = "2.9.5"
+version = "2.11.0"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -2266,16 +2279,17 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-macros"
-version = "2.9.5"
+version = "2.11.0"
 dependencies = [
  "proc-macro2",
  "quote",
+ "regex",
  "syn 2.0.119",
 ]
 
 [[package]]
 name = "rust-webx-openapi"
-version = "2.9.5"
+version = "2.11.0"
 dependencies = [
  "inventory",
  "rust-webx-core",
@@ -2284,7 +2298,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-outbox"
-version = "2.9.5"
+version = "2.11.0"
 dependencies = [
  "async-trait",
  "rust-dix",
@@ -2296,7 +2310,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-spa"
-version = "2.9.5"
+version = "2.11.0"
 dependencies = [
  "async-trait",
  "brotli-decompressor",
@@ -2419,9 +2433,9 @@ dependencies = [
 
 [[package]]
 name = "serde"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
  "serde_derive",
@@ -2429,18 +2443,18 @@ dependencies = [
 
 [[package]]
 name = "serde_core"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
+checksum = "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28"
 dependencies = [
  "serde_derive",
 ]
 
 [[package]]
 name = "serde_derive"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2459,9 +2473,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",

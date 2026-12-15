@@ -3,6 +3,31 @@
 All notable changes to **rust-webx** are documented in this file.
 
 
+## [Unreleased] — rust-ef 2.11 依赖对齐
+
+### English
+
+**Pairing moved from `rust-ef` 2.10 to 2.11.** rust-ef 2.11.0 quotes every runtime identifier
+(`FROM` / `JOIN` / `WHERE` / `GROUP BY` / `ORDER BY` / projection and the batch DML path), so
+generated SQL *text* changes while execution semantics do not. Declared ranges moved to
+`rust-ef = "2.11"` (workspace table plus `examples/adapters`, `examples/dmbit`,
+`examples/docbit`), and those three example lockfiles now pin the published 2.11.0 artifacts
+instead of 2.9.1. No public API change in rust-webx and no migration: webx table names are not
+reserved words, and `docs/design/compatibility.md` §4 records the new pairing order. Also fixed
+`examples/dmbit`'s device list query, which still called the pre-2.10 `order_by_field` /
+`then_by_field` names and therefore failed to compile against any 2.10+ rust-ef.
+
+### 简体中文
+
+**配对版本从 `rust-ef` 2.10 抬到 2.11。** rust-ef 2.11.0 让所有运行期标识符统一加引号
+（`FROM` / `JOIN` / `WHERE` / `GROUP BY` / `ORDER BY` / 投影列以及批量 DML 路径），因此生成的
+SQL **文本**变化、执行语义不变。依赖范围改为 `rust-ef = "2.11"`（workspace 表 +
+`examples/adapters`、`examples/dmbit`、`examples/docbit`），这三个示例锁文件也从 2.9.1 抬到
+已发布的 2.11.0 制品。webx 无公开 API 变更、无迁移：webx 的表名都不是保留字，
+`docs/design/compatibility.md` §4 已记录新的配对顺序。顺带修掉 `examples/dmbit` 设备列表查询
+仍在调用 2.10 前的 `order_by_field` / `then_by_field`（导致它在任何 2.10+ 的 rust-ef 上都编译
+不过）。
+
 ## [2.11.2] — 2026-12-15 — Fuzz 幂等性与依赖安全补丁
 
 ### English

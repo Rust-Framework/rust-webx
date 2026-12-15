@@ -2193,9 +2193,9 @@ dependencies = [
 
 [[package]]
 name = "rust-ef"
-version = "2.9.1"
+version = "2.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9ae9102a295df19a171b0e0c8248bed7842347f609cbc211b83a0ae6cf7947e3"
+checksum = "7e035cddab2d7542392c13b8e3b2a63e925b6af824c8ba09e526c9c97939ecac"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2212,9 +2212,9 @@ dependencies = [
 
 [[package]]
 name = "rust-ef-macros"
-version = "2.9.1"
+version = "2.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c2c717d90f5dfcb6a241f932c8caebfa84cd91398a9e71f525ee789b719046cc"
+checksum = "11eae67660e56bb6909308503e6d50a1430c1128f603a2af7ee421415cfba1ae"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -2224,9 +2224,9 @@ dependencies = [
 
 [[package]]
 name = "rust-ef-mysql"
-version = "2.9.1"
+version = "2.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d008c18045bf546f6c2b246c08288da0c6dad88e320d77ae3ab5f50256fb236"
+checksum = "f67acf1c23e778e783c32c613352c66374ea0217a266d8c5ad57eb779a4790f6"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2240,9 +2240,9 @@ dependencies = [
 
 [[package]]
 name = "rust-ef-postgres"
-version = "2.9.1"
+version = "2.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f3fc212a9af07a66fedb6394502d4adea9d9834716db2e989c8b81e47c5cf123"
+checksum = "82ea8f8affa80eab1b21cb3feb0f427bf58ffbf1b0dd7564b8aa96173155128a"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2259,9 +2259,9 @@ dependencies = [
 
 [[package]]
 name = "rust-ef-sqlite"
-version = "2.9.1"
+version = "2.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "68fcd1b139cf65f5fbe61171e9b18925799da048d66b1b27bd5e43b6fef28de0"
+checksum = "b0ab3b21e702f773aa845b60276e81d71e87c0748aa1323714897b999806c431"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3103,7 +3103,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

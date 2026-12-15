@@ -78,19 +78,19 @@ rust-dix = "1.0"
 rust-core = "0.1"
 rust-dix-macros = "1.0"
 
-# rust-ef ORM (rust-ef 2.6+, paired/verified with rust-ef 2.9.0 in this release;
+# rust-ef ORM (paired/verified with rust-ef 2.11.0 in this release;
 # rust-dix 1.0 integration via add_dbcontext + owned resolution).
-# Keep the `"2.6"` semver range: it admits 2.9.x, and the release order is
-# rust-ef 2.9.0 first, then rust-webx 2.9.x. Do not tighten it to `=2.9`, which
-# would make the lockfile unresolvable before the ORM release is on crates.io.
+# The range is `"2.11"` because the lockfile is pinned to 2.11.0 and CI runs
+# `--locked`; do not tighten it to `=2.11`, which would make the lockfile
+# unresolvable before the ORM release is on crates.io.
 # rust-ef is Web-agnostic (no `webx` feature and no dependency on rust-webx);
 # applications map EFError at their boundary (reference apps: handlers/src/db.rs).
-rust-ef = "2.6"
-rust-ef-sqlite = "2.6"
+rust-ef = "2.11"
+rust-ef-sqlite = "2.11"
 # Optional providers for rust-webx-idempotency-ef's env-driven real-database
 # idempotency tests (`--features postgres,mysql`); never pulled into a default build.
-rust-ef-postgres = "2.6"
-rust-ef-mysql = "2.6"
+rust-ef-postgres = "2.11"
+rust-ef-mysql = "2.11"
 
 # External dependencies
 arc-swap = "1"

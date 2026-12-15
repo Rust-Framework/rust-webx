@@ -26,9 +26,9 @@ impl IRequestHandler<ListDevicesRequest, PagedResult<DeviceModel>> for ListDevic
         // Stable order: the last column is the unique key, so rows cannot shift
         // between pages.
         let page = linq!(self.ctx.set::<Device>();)
-            .order_by_field(Device::sort_order)
-            .then_by_field(Device::asset_code)
-            .then_by_field(Device::id)
+            .order_by(Device::sort_order)
+            .then_by(Device::asset_code)
+            .then_by(Device::id)
             .to_page(&req.paging)
             .await?;
 

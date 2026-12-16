@@ -2193,9 +2193,9 @@ dependencies = [
 
 [[package]]
 name = "rust-ef"
-version = "2.11.0"
+version = "2.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7e035cddab2d7542392c13b8e3b2a63e925b6af824c8ba09e526c9c97939ecac"
+checksum = "509dd884261561ff6a8258e1e351608000b2316ae8b2eac64a6aa77e5fa0dac1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2212,9 +2212,9 @@ dependencies = [
 
 [[package]]
 name = "rust-ef-macros"
-version = "2.11.0"
+version = "2.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "11eae67660e56bb6909308503e6d50a1430c1128f603a2af7ee421415cfba1ae"
+checksum = "d584b5f73ff57c8f2b082f4bd803759cc327989cbc616fedd1e0f5e2b9df02e7"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -2224,9 +2224,9 @@ dependencies = [
 
 [[package]]
 name = "rust-ef-mysql"
-version = "2.11.0"
+version = "2.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f67acf1c23e778e783c32c613352c66374ea0217a266d8c5ad57eb779a4790f6"
+checksum = "d5ac702ee10c258e8f22e78f53c9e5c923bb91a761200a5d669a7b0db6c84692"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2240,9 +2240,9 @@ dependencies = [
 
 [[package]]
 name = "rust-ef-postgres"
-version = "2.11.0"
+version = "2.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "82ea8f8affa80eab1b21cb3feb0f427bf58ffbf1b0dd7564b8aa96173155128a"
+checksum = "f8ccec3fbf42162b91bf3d368f568d16efd275bf5c0927cc064b7cc8d03205db"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2259,9 +2259,9 @@ dependencies = [
 
 [[package]]
 name = "rust-ef-sqlite"
-version = "2.11.0"
+version = "2.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b0ab3b21e702f773aa845b60276e81d71e87c0748aa1323714897b999806c431"
+checksum = "31da5713c7459e50607d39a5904d6a48d433a53a155c253e5fac0b852dcfd1f0"
 dependencies = [
  "async-trait",
  "chrono",

@@ -42,9 +42,9 @@ rust-dix = "1.0"
 rust-core = "0.1"
 rust-dix-macros = "1.0"
 
-# rust-ef ORM (paired with rust-ef 2.11.0; `"2.11"` admits 2.11.x).
-rust-ef = "2.11"
-rust-ef-sqlite = "2.11"
+# rust-ef ORM (paired with rust-ef 2.12.0; `"2.12"` admits 2.12.x).
+rust-ef = "2.12"
+rust-ef-sqlite = "2.12"
 
 # External dependencies.
 async-trait = "0.1"

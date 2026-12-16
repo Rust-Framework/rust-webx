@@ -15,7 +15,7 @@ pub fn register_seed(ctx: &mut DbContext) {
     seed::register(ctx);
 }
 
-/// Startup-only: filters plus seed before `ensure_created`.
+/// Startup-only: filters plus seed before `bootstrap` / `migrate`.
 pub fn configure_for_init(ctx: &mut DbContext) {
     prepare_context(ctx);
     register_seed(ctx);

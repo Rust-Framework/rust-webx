@@ -153,20 +153,19 @@ rust-dix = "1.2"
 rust-core = "0.1"
 rust-dix-macros = "1.0"
 
-# rust-ef ORM (paired/verified with rust-ef 2.11 in this release).
-# 2.11 quotes every runtime identifier (FROM/JOIN/WHERE/GROUP BY/ORDER BY and
-# the write path). SQL *text* changes; execution semantics do not, and webx's
-# table names are not reserved words, so no schema change is needed. 2.10 had
-# already renamed `order_by_field*` to `order_by*`. Release order is rust-ef
-# 2.11 first, then rust-webx. See docs/design/compatibility.md §4.
+# rust-ef ORM (paired/verified with rust-ef 2.12 in this release).
+# 2.12 makes `bootstrap()` idempotent: it creates whatever tables/indexes/FKs
+# are missing and leaves existing objects untouched; no webx API or schema
+# change is needed. Release order is rust-ef 2.12 first, then rust-webx.
+# See docs/design/compatibility.md §4.
 # rust-ef is Web-agnostic (no `webx` feature and no dependency on rust-webx);
 # applications map EFError at their boundary (reference adapters: examples/adapters/*/ef).
-rust-ef = "2.11"
-rust-ef-sqlite = "2.11"
+rust-ef = "2.12"
+rust-ef-sqlite = "2.12"
 # Optional providers for rust-webx-idempotency-ef's env-driven real-database idempotency
 # tests (`--features postgres,mysql`); never pulled into a default build.
-rust-ef-postgres = "2.11"
-rust-ef-mysql = "2.11"
+rust-ef-postgres = "2.12"
+rust-ef-mysql = "2.12"
 
 # External dependencies
 arc-swap = "1"

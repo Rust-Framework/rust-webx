@@ -69,7 +69,7 @@ use my_service_outbox::register_outbox_model;
 
 let mut ctx = DbContext::from_options(&options)?;
 register_outbox_model(&mut ctx); // 自己的实体也在这里 set
-// 生产：ctx.migrate("Migrations")；测试：ctx.bootstrap()
+// 生产：ctx.migrate("Migrations")，或 ctx.bootstrap()（2.12 起幂等）；测试：ensure_created
 ```
 
 2. 生产者在**同一事务**里入队（`enqueue_outbox` 只 `add` 到当前 Unit of Work，由调用方保存）：
@@ -135,7 +135,7 @@ Host::builder()
 ## 5. 迁移与表
 
 `webx_outbox` 表由参考适配器的实体声明（`id` 主键、`event_name`/`next_attempt_at` 索引），
-用官方 rust-ef 迁移工具生成 DDL；`bootstrap`/`ensure_created` 只用于测试。
+用官方 rust-ef 迁移工具生成 DDL；生产安装走 `bootstrap`（2.12 起幂等）或迁移脚本，`ensure_created` 仅用于测试。
 框架 crate 不声明任何表，也不在运行期建表。
 
 ## 6. 测试

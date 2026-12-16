@@ -70,7 +70,7 @@ async fn main() {
 
 `DbInitService` 注入 `Arc<dyn IDocumentService>`，在 `start()` 中：
 
-1. `ctx.bootstrap()` 做空库首装（无迁移历史；已有库走 `ctx.migrate("Migrations")`，`ensure_created` 仅测试用）
+1. `ctx.bootstrap()` 幂等安装（无迁移历史；已有表结构升级走 `ctx.migrate("Migrations")`，`ensure_created` 仅测试用）
 2. seed 默认 admin 账户
 3. 生成缺失的文档 `INDEX.json`、同步作品 logo 到 `wwwroot`
 

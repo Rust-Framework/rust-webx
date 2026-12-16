@@ -126,7 +126,7 @@ rust-webx 是刻意「有主见」的：它不追求做最小的路由库。如�
 | **性能不以正确性为代价** | allocation 计数、wire-level 正确性和稳定性套件都是发布门禁。见[分配预算](docs/design/alloc-budget.md)与[稳定性门禁](docs/design/stability-gates.md)。 |
 | **生产级准入与生命周期** | 所有 listener 共享一个全局连接 governor、首请求超时、HTTP/2 keepalive、优雅/立即关闭 guard、Host 单次运行状态、per-worker SSE drain。 |
 | **错误语义可信** | 错误响应在逆序 after hooks 之前写入，metrics/tracing/compression 看到真实状态；失败的成功路径不会残留 `cache-control`/`etag`/`content-encoding` 等表示头。 |
-| **原生优先的集成** | `rust-dix` 1.1 DI scope、`rust-ef` 2.6+ ORM（已按 2.9.1 配对验证）、JWT/session/password 端口、`rust-webx-client` 都是框架能力，而非应用层临时胶水。 |
+| **原生优先的集成** | `rust-dix` 1.1 DI scope、`rust-ef` 2.12+ ORM（rust-ef 2.12.0 配对验证）、JWT/session/password 端口、`rust-webx-client` 都是框架能力，而非应用层临时胶水。 |
 | **HTTP 与进程内能力边界清晰** | 无路由的 `#[handler]` 自动是 mediator-only；有路由才增加响应 encoder。没有 `#[handler(in_process)]` 模式开关，也不会把 command handler 意外暴露成 HTTP 端点。 |
 
 以上性能数字是同一台主机同窗口的本地对比，不构成绝对容量承诺；allocation 计数和 wire-level 正确性测试才是发布回归信号。方法与预算见[分配预算](docs/design/alloc-budget.md)。
@@ -426,7 +426,7 @@ $env:CARGO_PROFILE_DEV_INCREMENTAL = 'true'    # 重新开启增量编译
   [compatibility.md](docs/design/compatibility.md) §3，升级窗口见
   [known-boundaries.md](docs/design/known-boundaries.md) C4。2.x 加性演进线见
   [2.5 升级指南](docs/rust-webx/16-migration/upgrade-to-2.5.md)；2.9.1 逐条改动见
-  [2.9.1 升级指南](docs/rust-webx/16-migration/upgrade-to-2.9.1.md)。2.9.5 是加性补丁（声明式校验规则、逐条文案与本地化、嵌套对象校验），无需迁移；2.10.0 对齐 rust-dix 1.2（`resolve`）与 rust-ef 2.10，不改变 webx 公开 API；2.11.0 新增 `rust-webx-oauth2::wechat::mini` 微信小程序 `code2session` 客户端，并重导出 `ErrorKind`（加性，无需迁移）；2.11.1/2.11.2 为 fuzz 加固补丁，修复 `sanitize_file_name` 长度/幂等边界缺陷（无需迁移）。当前 workspace 按 rust-ef 2.11 配对：该版本让运行期标识符统一加引号，只改变生成的 SQL 文本，不改变 webx 公开 API，也无需迁移。
+  [2.9.1 升级指南](docs/rust-webx/16-migration/upgrade-to-2.9.1.md)。2.9.5 是加性补丁（声明式校验规则、逐条文案与本地化、嵌套对象校验），无需迁移；2.10.0 对齐 rust-dix 1.2（`resolve`）与 rust-ef 2.10，不改变 webx 公开 API；2.11.0 新增 `rust-webx-oauth2::wechat::mini` 微信小程序 `code2session` 客户端，并重导出 `ErrorKind`（加性，无需迁移）；2.11.1/2.11.2 为 fuzz 加固补丁，修复 `sanitize_file_name` 长度/幂等边界缺陷（无需迁移）。当前 workspace 按 rust-ef 2.12 配对：该版本让 `bootstrap()` 幂等（只创建缺失对象、已有表与数据不动），启动建表可重复调用，不改变 webx 公开 API，也无需迁移。
 - **rust-ef 参考** — ORM 手册随 [`rust-ef`](https://crates.io/crates/rust-ef) crate 维护（见其 [docs.rs](https://docs.rs/rust-ef) 文档），`docbit` 示例使用。
 - `docbit` 参考应用也把这些文档作为实时网站提供（`GET /api/docs/rust-webx/...`）。Monorepo 开发时 `DocService` 按 slug 实时解析 sibling 仓库文档，无需将 sibling 文档复制到 `rust-webx/docs/`；standalone 发布时 `examples/docbit/publish.*` 在打包时从源仓库复制文档进 bundle。可通过 `RUST_FRAMEWORK_ROOT` 显式指定 monorepo 根目录。
 

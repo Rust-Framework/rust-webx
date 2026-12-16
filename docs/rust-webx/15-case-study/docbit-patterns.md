@@ -59,7 +59,7 @@ pub struct DbInitService {
 #[async_trait]
 impl IHostedService for DbInitService {
     async fn start(&self) -> Result<()> {
-        // ctx.bootstrap() 空库首装 → seed → 索引/资源同步
+        // ctx.bootstrap() 幂等安装（缺什么建什么）→ seed → 索引/资源同步
         Ok(())
     }
 }

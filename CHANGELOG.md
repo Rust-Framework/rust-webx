@@ -3,6 +3,16 @@
 All notable changes to **rust-webx** are documented in this file.
 
 
+## [Unreleased] — rust-ef 2.12 依赖对齐
+
+### English
+
+**Pairing moved from `rust-ef` 2.11 to 2.12.** rust-ef 2.12.0 makes `bootstrap()` idempotent: it introspects the live schema and creates only missing tables/indexes/foreign keys, leaving existing tables and data untouched; a restart becomes a no-op and model additions are picked up on the next run. Declared ranges moved to `rust-ef = "2.12"` (workspace table plus `examples/adapters`, `examples/dmbit`, `examples/docbit`), and those three lockfiles now pin the published 2.12.0 artifacts. `examples/dmbit`'s startup service no longer branches on an empty database before calling `bootstrap()`; `examples/docbit`'s unconditional bootstrap is restart-safe. No public API change in rust-webx and no migration.
+
+### 简体中文
+
+**配对版本从 `rust-ef` 2.11 抬到 2.12。** rust-ef 2.12.0 让 `bootstrap()` 幂等：先内省当前库，只创建缺失的表/索引/外键，已有表与数据保持不动；重启为 no-op，模型后续新增的实体/索引下次启动补齐。依赖范围改为 `rust-ef = "2.12"`（workspace 表 + `examples/adapters`、`examples/dmbit`、`examples/docbit`），三个示例锁文件抬到已发布的 2.12.0 制品。`examples/dmbit` 启动服务不再先判断空库再 bootstrap；`examples/docbit` 的无条件 bootstrap 重启安全。webx 无公开 API 变更、无迁移。
+
 ## [Unreleased] — rust-ef 2.11 依赖对齐
 
 ### English

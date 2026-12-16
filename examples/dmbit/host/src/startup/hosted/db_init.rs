@@ -1,13 +1,13 @@
 //! Schema install on host start.
 //!
-//! Two paths, both official:
-//!
-//! * **empty database** → [`DbContext::bootstrap`]: create the model (tables,
-//!   indexes, foreign keys) and insert the `has_data` seeds, without writing a
-//!   migration history;
-//! * **existing database** → runtime diff: introspect the live schema, diff it
-//!   against the model and apply the additive upgrade. Removal-type changes are
-//!   reported, never executed silently.
+//! * [`DbContext::bootstrap`] creates the model (tables, indexes, foreign
+//!   keys) and inserts the `has_data` seeds without writing a migration
+//!   history. Since rust-ef 2.12 it is idempotent: the live schema is
+//!   introspected and only missing objects are created, so it is safe to call
+//!   on every restart.
+//! * Remaining live-schema drift (e.g. column changes on existing tables) is
+//!   detected with runtime diff and applied as an additive upgrade;
+//!   removal-type changes are reported, never executed silently.
 //!
 //! `ensure_created` / `ensure_deleted` are test-only and are not used here.
 
@@ -17,24 +17,19 @@ use rust_ef::db_context::DbContext;
 use rust_ef::migration::MigrationEngine;
 use webx::*;
 
+use dmbit_domain::configure_without_links;
 use dmbit_domain::entities::RoleUser;
 use dmbit_domain::ids;
-use dmbit_domain::configure_without_links;
 
 async fn ensure_schema(ctx: &mut DbContext) -> Result<()> {
+    // Idempotent since rust-ef 2.12: a fresh DB installs the whole model; an
+    // existing DB keeps its data and only gains whatever is missing.
+    ctx.bootstrap().await?;
+
     let model = ctx.model().build();
     let provider = ctx.provider();
     let dialect = provider.migration_dialect();
     let live = provider.introspect().await?;
-
-    if live.is_empty() {
-        tracing::info!("[DbInit] empty database — installing the model (bootstrap + seed)");
-        ctx.bootstrap().await?;
-        tracing::info!(
-            "[DbInit] schema created; default admin seeded (inventory comes from CSV import)"
-        );
-        return Ok(());
-    }
 
     let diff = MigrationEngine::new(dialect).diff_metas(&model, &live);
     if diff.is_empty() {

@@ -270,19 +270,17 @@ let blogs = ctx.set::<Blog>().query().to_list().await?;
 | 持久化 `Idempotency-Key` store | 框架端口 `IIdempotencyStore`；持久化实现由下游提供，参考适配器 `examples/adapters/idempotency/ef`（非发布，可复制） |
 
 配对发布：2.9.1 时是 **rust-ef 2.9.1 → rust-webx 2.9.1**（历史顺序）；当前 2.11.2 按
-`rust-ef` 2.11 配对验证（最初按 2.10 验证，2.11.0 发布后重跑配对），发布顺序为
-**rust-ef 2.11 → rust-webx 2.11.2**。workspace 依赖写
-`rust-ef = "2.11"`（semver 范围，已含 2.11.x，本版按 2.11.0 验证），不收紧为精确 pin——
+`rust-ef` 2.12 配对验证（最初按 2.10、2.11 验证，2.12.0 发布后重跑配对），发布顺序为
+**rust-ef 2.12 → rust-webx 2.11.2**。workspace 依赖写
+`rust-ef = "2.12"`（semver 范围，已含 2.12.x，本版按 2.12.0 验证），不收紧为精确 pin——
 否则在 ORM 发布前 `Cargo.lock` 不可解析。
 
-> **2.11.0 的影响（"运行期标识符一律加引号"）**：rust-ef 2.11 让 `FROM` / `JOIN` /
-> `WHERE` / `GROUP BY` / `ORDER BY` / 投影列与批量 DML 的标识符统一加引号（2.10 只有
-> DDL 与写路径加）。对 webx 的实际影响是 **`to_sql()` 文本变化，执行语义不变**：
-> 持久层表名均为 `ai_api_keys` / `auth_sessions` / `webx_outbox` / `webx_idempotency`
-> 这类非保留字，无需改物理表名；`examples/adapters` 无 SQL 文本断言。适配器示例的
-> `Cargo.lock` 已从 2.9.1 抬到 2.11.0 并 `--locked` 跑通。
-> 若下游为绕过旧缺陷给标识符手工加过引号（`#[table("\"user\"")]`），2.11 会再包一层，
-> 需按 rust-ef 的 `docs/v2.11-migration-guide.md` 拆掉。
+> **2.12.0 的影响（"bootstrap 幂等"）**：rust-ef 2.12 让 `bootstrap()` 先内省当前库、
+> 只创建缺失的表/索引/外键，重复调用为 no-op，已有表与数据保持不变；模型后续新增的实体/
+> 索引会在下次启动补齐。对 webx 的实际影响是**启动初始化更简单**：`examples/dmbit` 的
+> 启动服务不再需要自己判断"空库才 bootstrap"，`examples/docbit` 的无条件 bootstrap 重启
+> 也安全；webx 持久层表名/结构无变更，适配器示例无 SQL 文本断言。已有表的列结构升级仍走
+> `ctx.migrate(..)` / 运行时 diff，bootstrap 不会改已有表。
 
 - 不在 `rust-webx-core` / umbrella 增加 `ef` feature 或可选 `rust-ef` 依赖。即使
   默认关闭，也会把 ORM 概念带进 core 的 feature 图与发布清单，破坏“小核心”边界。
@@ -293,7 +291,7 @@ let blogs = ctx.set::<Blog>().query().to_list().await?;
 
 `From<EFError> for AppError` 的分类契约（推导权威见
 [`app-error-migration.md`](app-error-migration.md) §5，唯一分类源是
-`rust_ef::database_error_is_transient`；本版按 rust-ef 2.11 配对验证）：
+`rust_ef::database_error_is_transient`；本版按 rust-ef 2.12 配对验证）：
 
 | `EFError` | HTTP | `AppError`（构造器） | 客户端可见 detail |
 |---|---|---|---|
@@ -325,7 +323,7 @@ host 写入日志。新增 rust-ef 变体走同一隐藏 500 分支，升级依�
 ### 配对验证（pairing verified）的证据边界
 
 发布顺序：2.9.1 时为 **rust-ef 2.9.1 → rust-webx 2.9.1**；当前 2.11.2 为
-**rust-ef 2.11 → rust-webx 2.11.2**（见上）。发布前用本地 rust-ef
+**rust-ef 2.12 → rust-webx 2.11.2**（见上）。发布前用本地 rust-ef
 checkout 做编译级配对验证：
 
 ```bash
@@ -349,9 +347,9 @@ checkout）时运行；未配置时打印 notice 并跳过，不阻塞普通 PR�
 （由 CI 真库 job 覆盖）。发布记录里写证据时应同时记录 rust-ef 的 commit/tag 与
 rust-webx 的 commit，例如 "pairing verified: rust-ef@<sha> × rust-webx@<sha>"。
 
-在 rust-ef 2.9.1 上线 crates.io 之前，`Cargo.lock` 允许继续解析到已发布的旧版本（保持可构建）；
-rust-ef 发布后、给 rust-webx 打 tag 前，执行 `cargo update -p rust-ef --precise 2.9.1`
-（`rust-ef-sqlite` / providers 同步），确认 `cargo tree -i rust-ef` 只有 2.9.1，再提交锁文件。
+在 rust-ef 2.12.0 上线 crates.io 之前，`Cargo.lock` 允许继续解析到已发布的旧版本（保持可构建）；
+rust-ef 发布后、给 rust-webx 打 tag 前，执行 `cargo update -p rust-ef --precise 2.12.0`
+（`rust-ef-sqlite` / providers 同步），确认 `cargo tree -i rust-ef` 只有 2.12.0，再提交锁文件。
 
 ## 5. 弃用政策
 
@@ -409,7 +407,7 @@ rust-ef 发布后、给 rust-webx 打 tag 前，执行 `cargo update -p rust-ef 
   2.9.4 的 `extra` 保留 claim 剥离、多 issuer 启动收紧、JWKS 重复 `kid` 拒绝（§3 第 8 条）
 □ 启动校验只对不可工作配置硬失败：2.9.2 可运行的 clamp 数值（`max_len`/`read_count`/`block_ms`/
   `claim_idle_ms`/`max_deliveries = 0`）保持可用（仅 warn），`dead_letter_stream == stream` 仅 warn
-□ 配对 ORM 已先行发布（rust-ef x.y.z → rust-webx x.y.z；当前 rust-ef 2.11 → rust-webx 2.11.2；`rust-ef = "2.11"` 范围覆盖 2.11.x，不收紧为精确 pin）
+□ 配对 ORM 已先行发布（rust-ef x.y.z → rust-webx x.y.z；当前 rust-ef 2.12 → rust-webx 2.11.2；`rust-ef = "2.12"` 范围覆盖 2.12.x，不收紧为精确 pin）
 □ 配对验证已跑：`RUST_EF_PATH=… bash scripts/check-pairing-rust-ef.sh`（或 CI `pairing` job）通过，证据边界见 §4
 □ semver-checks 对上一发布通过（例外仅 §3）
 □ N-2 冒烟通过（testing/upgrade-smoke；2.11.x 的 N-2 = rust-webx 2.9.5）

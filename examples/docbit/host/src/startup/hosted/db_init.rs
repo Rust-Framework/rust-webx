@@ -1,11 +1,13 @@
-//! First-boot schema install + seed — runs once when the host starts.
+//! First-boot schema install + seed — runs when the host starts.
 //!
-//! `bootstrap()` is the official history-free code-first install: on an **empty**
-//! database it creates tables, indexes and foreign keys plus every `has_data`
-//! seed row, and never writes `__ef_migrations_history`. It fails loudly on a
-//! non-empty schema, which is the intended behaviour — an existing database is
-//! upgraded with migrations (`ctx.migrate(..)`), never re-created behind the
-//! operator's back. `ensure_created`/`ensure_deleted` stay test-only.
+//! `bootstrap()` is the official history-free code-first install: it creates
+//! tables, indexes and foreign keys plus every `has_data` seed row, and never
+//! writes `__ef_migrations_history`. Since rust-ef 2.12 it is idempotent —
+//! the live schema is introspected and only missing objects are created, so it
+//! can run on every restart; existing tables and data are left untouched.
+//! Existing-table column upgrades go through migrations (`ctx.migrate(..)`),
+//! never behind the operator's back. `ensure_created`/`ensure_deleted` stay
+//! test-only.
 //!
 //! Catalog synchronisation is delegated to `docbit_handlers::catalog`, the same
 //! routine the documentation upload endpoint runs, so a boot and an upload can
@@ -22,7 +24,7 @@ use docbit_handlers::catalog;
 
 use crate::startup::seed::admin_user;
 
-/// Install the schema on an empty database (or report why it cannot).
+/// Create whatever schema objects are missing (idempotent).
 async fn ensure_schema(ctx: &mut DbContext) -> Result<()> {
     ctx.bootstrap()
         .await

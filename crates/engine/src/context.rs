@@ -61,6 +61,8 @@ pub struct EngineContext {
     trace_id: Option<String>,
     /// Client information resolved by the host's `ClientInfo` middleware.
     client_info: Option<webx_core::client_info::ClientInfo>,
+    /// End-to-end budget for outbound calls made while handling this request.
+    request_budget: webx_core::time::RequestBudget,
     /// Pending protocol upgrade (WebSocket), when the client asked for one.
     ///
     /// Hyper `OnUpgrade` values are wrapped into this neutral future by
@@ -180,6 +182,7 @@ impl EngineContext {
             dispatch_runtime: None,
             trace_id: None,
             client_info: None,
+            request_budget: webx_core::time::RequestBudget::unlimited(),
             upgrade: None,
             upgrade_session: None,
             upgrade_shared: None,
@@ -503,6 +506,14 @@ impl IHttpContext for EngineContext {
 
     fn trace_id(&self) -> Option<&str> {
         self.trace_id.as_deref()
+    }
+
+    fn budget(&self) -> webx_core::time::RequestBudget {
+        self.request_budget
+    }
+
+    fn set_budget(&mut self, budget: webx_core::time::RequestBudget) {
+        self.request_budget = budget;
     }
 
     fn set_trace_id(&mut self, trace_id: &str) {
@@ -1123,6 +1134,15 @@ mod tests {
             .await
             .expect("response body collects")
             .to_bytes()
+    }
+
+    #[test]
+    fn request_budget_defaults_unlimited_and_round_trips_through_the_context() {
+        let mut ctx = context("GET", "/", &[], b"");
+        assert_eq!(ctx.budget(), webx_core::time::RequestBudget::unlimited());
+        let budget = webx_core::time::RequestBudget::after(std::time::Duration::from_millis(250));
+        ctx.set_budget(budget);
+        assert_eq!(ctx.budget(), budget);
     }
 
     #[tokio::test]

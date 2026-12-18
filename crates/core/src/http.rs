@@ -494,6 +494,20 @@ pub trait IHttpContext: IClaimsExt + Send {
         self.set_trace_id(&trace_id);
     }
 
+    /// End-to-end remaining time budget for outbound calls made while handling
+    /// this request.
+    ///
+    /// Hosts derive it from the request timeout (and, on trusted internal
+    /// loopback hops only, from a propagated `X-Webx-Deadline-Ms`). The default
+    /// is [`RequestBudget::unlimited`] so alternative hosts and test contexts
+    /// keep compiling and behave as before.
+    fn budget(&self) -> crate::time::RequestBudget {
+        crate::time::RequestBudget::unlimited()
+    }
+
+    /// Record the end-to-end budget for this request.
+    fn set_budget(&mut self, _budget: crate::time::RequestBudget) {}
+
     /// Time elapsed since the transport accepted the request.
     ///
     /// Observability middleware uses this to record latency without keeping

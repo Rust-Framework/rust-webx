@@ -17,6 +17,10 @@ tokio.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true }
+rust-webx = { path = "../../crates/webx", features = ["testing"] }
+http.workspace = true
+rcgen = "0.13"
+tempfile.workspace = true
 
 [lints]
 workspace = true

@@ -168,8 +168,10 @@ pub use webx_core::route::scan::{
 
 // --- HTTP layer ---
 pub use webx_client::{
-    BodySource, HttpClient, HttpClientError, HttpClientOptions, HttpClientRegistry, IHttpClient,
-    IHttpClientFactory, OutboundRequest, OutboundResponse, ResponseStream, SseStream,
+    BodySource, BulkheadPolicy, CallError, CallPolicy, HttpClient, HttpClientError,
+    HttpClientOptions, HttpClientRegistry, IHttpClient, IHttpClientFactory, Idempotency,
+    OutboundRequest, OutboundResponse, PolicyHttpClient, ResponseStream, SseStream,
+    TransportErrorKind,
 };
 pub use webx_host::advisory_lock::InMemoryAdvisoryLock;
 pub use webx_host::alt_svc::AltSvcMiddleware;

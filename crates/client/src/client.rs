@@ -1,5 +1,6 @@
 //! Pooled HTTP client, request builder and streaming response body.
 
+use crate::call::Idempotency;
 use crate::error::HttpClientError;
 use crate::sse::SseStream;
 use async_trait::async_trait;
@@ -29,6 +30,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::time::timeout;
 use tower_service::Service;
+use webx_core::time::{RequestBudget, X_WEBX_ATTEMPT, X_WEBX_DEADLINE_MS};
 
 static SPAN_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -321,6 +323,8 @@ pub struct OutboundRequest {
     headers: Vec<(String, String)>,
     body: BodySource,
     timeout: Option<Duration>,
+    budget: Option<RequestBudget>,
+    idempotency: Idempotency,
 }
 
 impl OutboundRequest {
@@ -332,6 +336,8 @@ impl OutboundRequest {
             headers: Vec::new(),
             body: BodySource::Bytes(Bytes::new()),
             timeout: None,
+            budget: None,
+            idempotency: Idempotency::Unsafe,
         }
     }
 
@@ -427,6 +433,62 @@ impl OutboundRequest {
         self.timeout = Some(timeout);
         self
     }
+
+    /// Attach an end-to-end [`RequestBudget`].
+    ///
+    /// The effective request deadline is capped by the remaining budget, the
+    /// response body/stream stays bounded by the same deadline, and
+    /// `X-Webx-Deadline-Ms` is propagated to trusted internal hops.
+    pub fn budget(mut self, budget: RequestBudget) -> Self {
+        self.budget = Some(budget);
+        self
+    }
+
+    /// The attached end-to-end budget, if any.
+    pub fn budget_remaining(&self) -> Option<Duration> {
+        self.budget.and_then(|budget| budget.remaining())
+    }
+
+    /// The attached end-to-end budget value.
+    pub fn request_budget(&self) -> Option<RequestBudget> {
+        self.budget
+    }
+
+    /// Declare the idempotency class of this request.
+    ///
+    /// Defaults to [`Idempotency::Unsafe`]: retries (and future 401 refresh
+    /// retries) only apply to `Safe` or `Key(k)` requests.
+    pub fn idempotency(mut self, idempotency: Idempotency) -> Self {
+        self.idempotency = idempotency;
+        self
+    }
+
+    /// The declared idempotency class.
+    pub fn idempotency_class(&self) -> &Idempotency {
+        &self.idempotency
+    }
+
+    /// Clone a request whose body is buffered (needed for retries). Streaming
+    /// bodies are single-use and return `None`.
+    pub(crate) fn clone_with_body(&self) -> Option<Self> {
+        match &self.body {
+            BodySource::Bytes(bytes) => Some(Self {
+                method: self.method.clone(),
+                path: self.path.clone(),
+                headers: self.headers.clone(),
+                body: BodySource::Bytes(bytes.clone()),
+                timeout: self.timeout,
+                budget: self.budget,
+                idempotency: self.idempotency.clone(),
+            }),
+            BodySource::Stream(_) => None,
+        }
+    }
+
+    /// Whether the request body is a single-use stream.
+    pub fn is_streaming_body(&self) -> bool {
+        matches!(self.body, BodySource::Stream(_))
+    }
 }
 
 /// The port applications depend on; tests can register a mock implementation.
@@ -521,6 +583,7 @@ enum ResponseBody {
 pub struct ResponseStream {
     inner: ResponseBody,
     read_timeout: Option<Duration>,
+    deadline: Option<std::time::Instant>,
 }
 
 impl ResponseStream {
@@ -533,6 +596,7 @@ impl ResponseStream {
         Self {
             inner: ResponseBody::Buffered(bytes.into()),
             read_timeout: None,
+            deadline: None,
         }
     }
 
@@ -590,16 +654,28 @@ impl ResponseStream {
 
     async fn next_data(&mut self) -> Result<Option<Bytes>, HttpClientError> {
         let read_timeout = self.read_timeout;
+        let deadline = self.deadline;
         match &mut self.inner {
             ResponseBody::Buffered(buffer) => {
                 let chunk = std::mem::take(buffer);
                 Ok(if chunk.is_empty() { None } else { Some(chunk) })
             }
             ResponseBody::Http(incoming) => loop {
-                let frame = match read_timeout {
-                    Some(deadline) => timeout(deadline, incoming.frame())
+                let budget_left =
+                    deadline.map(|at| at.saturating_duration_since(std::time::Instant::now()));
+                if budget_left.is_some_and(|left| left.is_zero()) {
+                    return Err(HttpClientError::Timeout(Duration::ZERO));
+                }
+                let wait = match (read_timeout, budget_left) {
+                    (Some(read), Some(left)) => Some(read.min(left)),
+                    (Some(read), None) => Some(read),
+                    (None, Some(left)) => Some(left),
+                    (None, None) => None,
+                };
+                let frame = match wait {
+                    Some(limit) => timeout(limit, incoming.frame())
                         .await
-                        .map_err(|_| HttpClientError::Timeout(deadline))?,
+                        .map_err(|_| HttpClientError::Timeout(limit))?,
                     None => incoming.frame().await,
                 };
 
@@ -741,6 +817,8 @@ impl IHttpClient for HttpClient {
             headers,
             body,
             timeout: request_timeout,
+            budget,
+            idempotency,
         } = request;
 
         let uri = self.resolve(&path)?;
@@ -786,13 +864,53 @@ impl IHttpClient for HttpClient {
                 }
             }
         }
+        if let Idempotency::Key(key) = &idempotency {
+            if !merged.contains_key("idempotency-key") {
+                if let Ok(value) = HeaderValue::from_str(key) {
+                    merged.insert(HeaderName::from_static("idempotency-key"), value);
+                }
+            }
+        }
+
+        // End-to-end budget: cap the request deadline by the remaining budget
+        // and propagate the trusted internal deadline / attempt headers.
+        let mut deadline = request_timeout.or(self.options.request_timeout);
+        let mut budget_deadline = None;
+        if let Some(budget) = budget {
+            match budget.remaining() {
+                Some(remaining) => {
+                    if remaining.is_zero() {
+                        return Err(HttpClientError::Timeout(Duration::ZERO));
+                    }
+                    deadline = Some(match deadline {
+                        Some(configured) => configured.min(remaining),
+                        None => remaining,
+                    });
+                    budget_deadline = budget.deadline();
+                    let millis = remaining.as_millis().min(u128::from(u64::MAX)) as u64;
+                    if !merged.contains_key(X_WEBX_DEADLINE_MS) {
+                        if let Ok(value) = HeaderValue::from_str(&millis.to_string()) {
+                            merged.insert(HeaderName::from_static(X_WEBX_DEADLINE_MS), value);
+                        }
+                    }
+                }
+                None => {
+                    budget_deadline = None;
+                }
+            }
+            if !merged.contains_key(X_WEBX_ATTEMPT) {
+                merged.insert(
+                    HeaderName::from_static(X_WEBX_ATTEMPT),
+                    HeaderValue::from_static("1"),
+                );
+            }
+        }
 
         let mut request = Request::new(into_client_body(body));
         *request.method_mut() = method;
         *request.uri_mut() = uri;
         *request.headers_mut() = merged;
 
-        let deadline = request_timeout.or(self.options.request_timeout);
         let response = match &self.inner {
             InnerClient::Direct(client) => send(client, request, deadline).await?,
             InnerClient::Proxied(client) => send(client, request, deadline).await?,
@@ -806,6 +924,7 @@ impl IHttpClient for HttpClient {
             body: ResponseStream {
                 inner: ResponseBody::Http(body),
                 read_timeout: self.options.read_timeout,
+                deadline: budget_deadline,
             },
         })
     }

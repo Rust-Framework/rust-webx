@@ -33,12 +33,16 @@
 //! }
 //! ```
 
+pub mod call;
 mod client;
 mod error;
 mod registry;
 mod sse;
 pub mod testing;
 
+pub use call::{
+    BulkheadPolicy, CallError, CallPolicy, Idempotency, PolicyHttpClient, TransportErrorKind,
+};
 pub use client::{
     BodySource, HttpClient, HttpClientOptions, IHttpClient, OutboundRequest, OutboundResponse,
     ResponseStream,

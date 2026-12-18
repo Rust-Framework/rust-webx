@@ -25,6 +25,7 @@
 //!   raw body (no routing, no binding, no serde), so the `echo` delta includes
 //!   binding/serialization by construction. It is the worst-case tax, not a bug.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -186,7 +187,11 @@ fn echo_payload() -> Bytes {
         label: "load-probe".to_string(),
         items: (0..128u64).collect(),
     };
-    Bytes::from(serde_json::to_vec(&model).expect("serialize payload"))
+    // The request model binds `#[frombody] body: EchoModel`, whose JSON key is
+    // the field name (`body`), so the wire body wraps the model under it.
+    Bytes::from(
+        serde_json::to_vec(&serde_json::json!({ "body": model })).expect("serialize payload"),
+    )
 }
 
 /// Per-request latencies in microseconds plus the measured window.
@@ -302,25 +307,164 @@ fn print_table(scenario: Scenario, framework: &Stats, baseline: &Stats) {
     );
 }
 
+// ---------------------------------------------------------------------------
+// outbound baseline: rust-webx HttpClient -> rust-webx engine (loopback)
+// ---------------------------------------------------------------------------
+
+fn outbound_client(base_url: &str, h2c: bool) -> HttpClient {
+    let name = if h2c { "engine-h2c" } else { "engine-h1" };
+    HttpClient::new(
+        name,
+        HttpClientOptions {
+            base_url: base_url.to_string(),
+            http2_only: h2c,
+            ..HttpClientOptions::default()
+        },
+    )
+    .expect("outbound client builds")
+}
+
+/// Drive the existing pooled outbound client (HTTP/1.1 keep-alive or h2c)
+/// against the framework `/api/echo` route and collect per-call latencies.
+async fn drive_outbound(
+    client: Arc<HttpClient>,
+    payload: Bytes,
+    connections: usize,
+    duration: Duration,
+) -> Stats {
+    let deadline = Instant::now() + duration;
+    let mut tasks = Vec::with_capacity(connections);
+    for _ in 0..connections {
+        let client = Arc::clone(&client);
+        let payload = payload.clone();
+        tasks.push(tokio::spawn(async move {
+            let mut latencies = Vec::with_capacity(16 * 1024);
+            while Instant::now() < deadline {
+                let request = OutboundRequest::post("/api/echo")
+                    .header("content-type", "application/json")
+                    .header("accept", "application/json")
+                    .body(payload.clone());
+                let started = Instant::now();
+                match client.execute(request).await {
+                    Ok(response) => {
+                        let status = response.status;
+                        if !(200..300).contains(&status) {
+                            let body = response.body.collect(1024).await.unwrap_or_default();
+                            eprintln!(
+                                "outbound request failed: status {status}: {}",
+                                String::from_utf8_lossy(&body)
+                            );
+                            break;
+                        }
+                        if response.body.collect(64 * 1024).await.is_err() {
+                            break;
+                        }
+                        latencies.push(started.elapsed().as_micros() as u64);
+                    }
+                    Err(error) => {
+                        eprintln!("outbound request failed: {error}");
+                        break;
+                    }
+                }
+            }
+            latencies
+        }));
+    }
+    let mut latencies = Vec::new();
+    for task in tasks {
+        if let Ok(mut latencies_of_task) = task.await {
+            latencies.append(&mut latencies_of_task);
+        }
+    }
+    Stats {
+        latencies,
+        elapsed: duration,
+    }
+}
+
+async fn run_outbound_baseline(base_url: String, connections: Vec<usize>, seconds: u64) {
+    let payload = echo_payload();
+    println!();
+    println!("outbound baseline: HttpClient -> engine /api/echo (1 KiB JSON body, keep-alive)");
+    println!(
+        "{:<10} {:>6} {:>10} {:>8} {:>8} {:>8} {:>9}",
+        "protocol", "conns", "req/s", "p50(us)", "p90(us)", "p99(us)", "max(us)"
+    );
+    println!("{}", "-".repeat(72));
+    for &conns in &connections {
+        for h2c in [false, true] {
+            let label = if h2c { "h2c" } else { "HTTP/1.1" };
+            let client = Arc::new(outbound_client(&base_url, h2c));
+            // Warm the pool before the measured window.
+            let _ = drive_outbound(
+                Arc::clone(&client),
+                payload.clone(),
+                conns,
+                Duration::from_millis(500),
+            )
+            .await;
+            let stats =
+                drive_outbound(client, payload.clone(), conns, Duration::from_secs(seconds)).await;
+            println!(
+                "{:<10} {:>6} {:>10.0} {:>8} {:>8} {:>8} {:>9}",
+                label,
+                conns,
+                stats.rps(),
+                stats.percentile(0.50),
+                stats.percentile(0.90),
+                stats.percentile(0.99),
+                stats.latencies.iter().copied().max().unwrap_or(0),
+            );
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() {
     let mut connections = 8usize;
     let mut seconds = 5u64;
+    let mut outbound_connections = vec![8usize, 32usize];
+    let mut outbound_only = false;
     let args: Vec<String> = std::env::args().collect();
     let mut index = 1;
-    while index + 1 < args.len() {
+    while index < args.len() {
         match args[index].as_str() {
             "--connections" => {
-                connections = args[index + 1].parse().expect("--connections <usize>")
+                connections = args
+                    .get(index + 1)
+                    .expect("--connections <usize>")
+                    .parse()
+                    .expect("--connections <usize>");
+                index += 1;
             }
-            "--seconds" => seconds = args[index + 1].parse().expect("--seconds <u64>"),
+            "--seconds" => {
+                seconds = args
+                    .get(index + 1)
+                    .expect("--seconds <u64>")
+                    .parse()
+                    .expect("--seconds <u64>");
+                index += 1;
+            }
+            "--outbound-connections" => {
+                outbound_connections = args
+                    .get(index + 1)
+                    .expect("--outbound-connections 8,32")
+                    .split(',')
+                    .map(|value| value.trim().parse().expect("connection count"))
+                    .collect();
+                index += 1;
+            }
+            "--outbound-only" => outbound_only = true,
             "--help" | "-h" => {
-                println!("usage: load-probe [--connections N] [--seconds N]");
+                println!(
+                    "usage: load-probe [--connections N] [--seconds N] \
+                     [--outbound-connections 8,32] [--outbound-only]"
+                );
                 return;
             }
             other => panic!("unknown argument {other}"),
         }
-        index += 2;
+        index += 1;
     }
 
     let threads = std::thread::available_parallelism()
@@ -333,50 +477,56 @@ async fn main() {
     let framework_port = free_port();
     let baseline_port = free_port();
     let framework = spawn(build_host(), framework_port).await;
-    start_hyper_baseline(baseline_port).await;
-    let baseline_base = format!("http://127.0.0.1:{baseline_port}");
+    let framework_base = framework.base_url.clone();
 
-    let client: Client<HttpConnector, Full<Bytes>> =
-        Client::builder(TokioExecutor::new()).build_http();
+    if !outbound_only {
+        start_hyper_baseline(baseline_port).await;
+        let baseline_base = format!("http://127.0.0.1:{baseline_port}");
 
-    for scenario in [Scenario::Hello, Scenario::Echo] {
-        // Warm both sides up: keep-alive setup and lazy initialisation must not
-        // land inside the measured window.
-        let _ = drive(
-            client.clone(),
-            framework.base_url.clone(),
-            scenario,
-            connections,
-            Duration::from_millis(500),
-        )
-        .await;
-        let _ = drive(
-            client.clone(),
-            baseline_base.clone(),
-            scenario,
-            connections,
-            Duration::from_millis(500),
-        )
-        .await;
+        let client: Client<HttpConnector, Full<Bytes>> =
+            Client::builder(TokioExecutor::new()).build_http();
 
-        let framework_stats = drive(
-            client.clone(),
-            framework.base_url.clone(),
-            scenario,
-            connections,
-            Duration::from_secs(seconds),
-        )
-        .await;
-        let baseline_stats = drive(
-            client.clone(),
-            baseline_base.clone(),
-            scenario,
-            connections,
-            Duration::from_secs(seconds),
-        )
-        .await;
-        print_table(scenario, &framework_stats, &baseline_stats);
+        for scenario in [Scenario::Hello, Scenario::Echo] {
+            // Warm both sides up: keep-alive setup and lazy initialisation must not
+            // land inside the measured window.
+            let _ = drive(
+                client.clone(),
+                framework.base_url.clone(),
+                scenario,
+                connections,
+                Duration::from_millis(500),
+            )
+            .await;
+            let _ = drive(
+                client.clone(),
+                baseline_base.clone(),
+                scenario,
+                connections,
+                Duration::from_millis(500),
+            )
+            .await;
+
+            let framework_stats = drive(
+                client.clone(),
+                framework.base_url.clone(),
+                scenario,
+                connections,
+                Duration::from_secs(seconds),
+            )
+            .await;
+            let baseline_stats = drive(
+                client.clone(),
+                baseline_base.clone(),
+                scenario,
+                connections,
+                Duration::from_secs(seconds),
+            )
+            .await;
+            print_table(scenario, &framework_stats, &baseline_stats);
+        }
     }
+
+    run_outbound_baseline(framework_base, outbound_connections, seconds).await;
 
     framework.teardown().await;
 }

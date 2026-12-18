@@ -680,6 +680,7 @@ pub(crate) mod connection {
     use std::net::SocketAddr;
     use std::pin::Pin;
     use std::sync::Arc;
+    use std::time::Duration;
 
     use futures_util::FutureExt;
     use hyper::body::Incoming;
@@ -687,12 +688,35 @@ pub(crate) mod connection {
     use webx_core::error::{Error, Result};
     use webx_core::http::IHttpContext;
     use webx_core::problem::{retry_after_of, ProblemDetails, X_WEBX_TITLE};
+    use webx_core::time::{RequestBudget, X_WEBX_DEADLINE_MS};
 
     use crate::context::EngineContext;
     use crate::pipeline::FinalHandler;
     use crate::response::RespBody;
     use crate::router::RouteTarget;
     use crate::shared::{ActiveStreamGuard, Shared};
+
+    /// Compute one request's end-to-end budget.
+    ///
+    /// The configured server timeout is the ceiling. A propagated
+    /// `X-Webx-Deadline-Ms` may only shrink it when the peer is loopback, i.e.
+    /// a trusted internal hop; public ingress never trusts the header.
+    pub(super) fn compute_request_budget(
+        configured: Option<Duration>,
+        peer_is_loopback: bool,
+        deadline_header: Option<&str>,
+    ) -> RequestBudget {
+        let mut budget = match configured {
+            Some(limit) => RequestBudget::after(limit),
+            None => RequestBudget::unlimited(),
+        };
+        if peer_is_loopback {
+            if let Some(ms) = deadline_header.and_then(|value| value.trim().parse::<u64>().ok()) {
+                budget = budget.min(RequestBudget::after(Duration::from_millis(ms)));
+            }
+        }
+        budget
+    }
 
     /// Serve one request on an existing connection.
     ///
@@ -844,6 +868,18 @@ pub(crate) mod connection {
                 return Err(error);
             }
 
+            // End-to-end budget: the configured server timeout, tightened by a
+            // propagated `X-Webx-Deadline-Ms` only when the peer is loopback
+            // (trusted internal hop; public ingress never trusts the header).
+            let budget = compute_request_budget(
+                shared.config.request_timeout,
+                ctx.request()
+                    .remote_addr()
+                    .is_some_and(|addr| addr.ip().is_loopback()),
+                ctx.request().header(X_WEBX_DEADLINE_MS),
+            );
+            ctx.set_budget(budget);
+
             // Own the match result before touching `ctx` mutably again.
             let matched = {
                 let request = ctx.request();
@@ -857,7 +893,7 @@ pub(crate) mod connection {
                     // and validates the declared length itself, so a route may
                     // raise the global default. Unmatched requests have no
                     // route limit and validate against the global cap below.
-                    match shared.config.request_timeout {
+                    match budget.remaining() {
                         Some(limit) => {
                             match tokio::time::timeout(limit, dispatch_target(&*hit.target, ctx))
                                 .await
@@ -1098,10 +1134,39 @@ pub(crate) mod connection {
 
 #[cfg(test)]
 mod tests {
+    use super::connection::compute_request_budget;
     use super::{acquire_admission, join_budget_for, Admission, JOIN_GRACE};
     use std::sync::Arc;
     use std::time::Duration;
     use tokio::sync::Semaphore;
+    use webx_core::time::RequestBudget;
+
+    #[test]
+    fn inbound_deadline_header_is_trusted_only_from_loopback_and_only_shrinks() {
+        let configured = Some(Duration::from_secs(10));
+
+        // Loopback internal hop: the tighter propagated deadline wins.
+        let tightened = compute_request_budget(configured, true, Some("250"));
+        let remaining = tightened.remaining().expect("configured timeout bounds it");
+        assert!(remaining <= Duration::from_millis(250));
+
+        // A looser propagated deadline cannot extend the server timeout.
+        let not_extended =
+            compute_request_budget(Some(Duration::from_millis(100)), true, Some("60000"));
+        let remaining = not_extended.remaining().expect("deadline");
+        assert!(remaining <= Duration::from_millis(100));
+
+        // Public ingress: the header is ignored entirely.
+        let ignored = compute_request_budget(configured, false, Some("1"));
+        let remaining = ignored.remaining().expect("deadline");
+        assert!(remaining > Duration::from_millis(1_000));
+
+        // Garbage or absent header leaves the configured budget untouched.
+        let invalid = compute_request_budget(configured, true, Some("not-a-number"));
+        assert!(invalid.remaining().expect("deadline") > Duration::from_millis(1_000));
+        let absent = compute_request_budget(None, true, None);
+        assert_eq!(absent, RequestBudget::unlimited());
+    }
 
     #[test]
     fn join_budget_covers_the_longest_drain_plus_grace() {

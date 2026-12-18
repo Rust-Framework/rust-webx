@@ -3076,8 +3076,6 @@ dependencies = [
 [[package]]
 name = "rust-core"
 version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0fe3be606f23660735036bd4486167999ba0c90284aa26ea832cdc8dd148964b"
 dependencies = [
  "serde",
  "serde_json",
@@ -3085,9 +3083,7 @@ dependencies = [
 
 [[package]]
 name = "rust-dix"
-version = "1.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4e05593a5b361ad2790f888c4f14ab380babd1293e631996704f1a8d0c3f1f56"
+version = "1.3.0"
 dependencies = [
  "futures",
  "inventory",
@@ -3098,9 +3094,7 @@ dependencies = [
 
 [[package]]
 name = "rust-dix-macros"
-version = "1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5ffe474e316a318483e9b7cb1698b00c63f17894214a6c00c30007939dae647f"
+version = "1.3.0"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -3234,8 +3228,12 @@ name = "rust-webx-contract-tests"
 version = "0.0.0"
 dependencies = [
  "async-trait",
+ "http",
+ "rcgen",
  "rust-dix",
+ "rust-webx",
  "rust-webx-core",
+ "tempfile",
  "tokio",
 ]
 

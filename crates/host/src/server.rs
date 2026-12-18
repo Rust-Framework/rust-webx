@@ -501,6 +501,58 @@ impl HostBuilder {
         self
     }
 
+    /// Register a business-domain module ([`rust_dix::IModule`]) on this host.
+    ///
+    /// Builder-style, no `add_` prefix. The module's `register` runs in the same
+    /// `register` slot as [`Self::register`], preserving builder call order; its
+    /// declared `requires` / `forbids` capabilities and any `provide(...)`
+    /// registrations participate in rust-dix's startup capability validation
+    /// (`build` / `build_async`), which reports every missing, forbidden or
+    /// duplicate capability in one error.
+    ///
+    /// A host that never calls `module(...)` keeps the existing `register`
+    /// behavior exactly.
+    ///
+    /// ```ignore
+    /// const CAP_REDIS: rust_dix::Capability = rust_dix::Capability::of("redis");
+    ///
+    /// struct ImModule;
+    /// impl rust_dix::IModule for ImModule {
+    ///     fn name(&self) -> &'static str { "im" }
+    ///     fn register(&self, services: &mut ServiceCollection) {
+    ///         services.provide(CAP_REDIS);
+    ///     }
+    /// }
+    ///
+    /// Host::builder().module(ImModule).build();
+    /// ```
+    pub fn module<M>(mut self, module: M) -> Self
+    where
+        M: rust_dix::IModule + 'static,
+    {
+        self.service_configs
+            .push(Box::new(move |mut svc, _options| {
+                svc.module(module);
+                svc
+            }));
+        self
+    }
+
+    /// Attach the host-process assembly profile ([`rust_dix::HostProfile`]):
+    /// its `name` plus required/forbidden capability lists.
+    ///
+    /// Plain data; validated together with module capabilities at provider
+    /// build time. Missing required, forbidden-provided and duplicate-provide
+    /// problems are reported together in one startup error.
+    pub fn profile(mut self, profile: rust_dix::HostProfile) -> Self {
+        self.service_configs
+            .push(Box::new(move |mut svc, _options| {
+                svc.profile(profile);
+                svc
+            }));
+        self
+    }
+
     /// Replace the default in-memory event transport.
     ///
     /// `IMediator::publish` only hands an encoded
@@ -733,6 +785,30 @@ impl HostBuilder {
         self.http_clients.push((
             name.into(),
             Arc::new(client) as Arc<dyn webx_client::IHttpClient>,
+        ));
+        self
+    }
+
+    /// Register a named outbound client wrapped with a [`CallPolicy`]
+    /// (`webx_client::PolicyHttpClient`): budget gate, bulkhead, circuit
+    /// breaker, bounded retry with idempotency gate, `CallError` mapping and
+    /// optional metrics (attach a meter with `PolicyHttpClient::with_meter`
+    /// before registering, or use this method for the unmetered path).
+    ///
+    /// `HttpClientOptions` and the unlocked client's default behavior are
+    /// unchanged; the policy only applies to this named client.
+    ///
+    /// [`CallPolicy`]: webx_client::CallPolicy
+    pub fn add_http_client_with_policy(
+        mut self,
+        name: impl Into<String>,
+        client: webx_client::HttpClient,
+        policy: webx_client::CallPolicy,
+    ) -> Self {
+        self.http_clients.push((
+            name.into(),
+            Arc::new(webx_client::PolicyHttpClient::new(client, policy))
+                as Arc<dyn webx_client::IHttpClient>,
         ));
         self
     }

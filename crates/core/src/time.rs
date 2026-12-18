@@ -19,7 +19,8 @@
 //! `#[tokio::test(start_paused = true)]` controls deterministically.
 
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use thiserror::Error;
 
 /// Time source injection point.
 pub trait IClock: Send + Sync {
@@ -111,6 +112,124 @@ impl IClock for TestClock {
     }
 }
 
+/// Outbound header carrying the remaining end-to-end budget in milliseconds.
+pub const X_WEBX_DEADLINE_MS: &str = "x-webx-deadline-ms";
+/// Outbound header carrying the 1-based attempt number for one logical call.
+pub const X_WEBX_ATTEMPT: &str = "x-webx-attempt";
+
+/// Why a derived [`RequestBudget`] could not be granted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum BudgetError {
+    /// The remaining budget is below the configured minimum viable slice.
+    #[error("insufficient request budget: {remaining:?} remaining, {min_viable:?} required")]
+    Insufficient {
+        /// Budget left on the parent deadline.
+        remaining: Duration,
+        /// Minimum slice required to start the call.
+        min_viable: Duration,
+    },
+}
+
+/// End-to-end remaining time budget for one logical call chain.
+///
+/// Monotonic (`std::time::Instant`): wall-clock jumps never extend or shrink a
+/// budget. `None` deadline means unlimited. Values are cheap `Copy` and are
+/// meant to be derived explicitly at each outbound call — never stored in
+/// task-local state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestBudget {
+    deadline: Option<Instant>,
+}
+
+impl RequestBudget {
+    /// A budget with no deadline.
+    pub fn unlimited() -> Self {
+        Self { deadline: None }
+    }
+
+    /// A budget starting now that expires after `timeout`.
+    ///
+    /// A zero timeout yields an already-expired budget.
+    pub fn after(timeout: Duration) -> Self {
+        Self {
+            deadline: Some(Instant::now() + timeout),
+        }
+    }
+
+    /// A budget from an explicit deadline.
+    pub fn at(deadline: Instant) -> Self {
+        Self {
+            deadline: Some(deadline),
+        }
+    }
+
+    /// Time left, or `None` when unlimited. An elapsed budget reports zero.
+    pub fn remaining(&self) -> Option<Duration> {
+        self.deadline
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+    }
+
+    /// The absolute monotonic deadline, if any.
+    pub fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
+    /// Whether the deadline has elapsed (unlimited budgets never expire).
+    pub fn is_expired(&self) -> bool {
+        self.deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+    }
+
+    /// The tighter of two budgets (unlimited loses to any deadline).
+    pub fn min(self, other: Self) -> Self {
+        match (self.deadline, other.deadline) {
+            (Some(a), Some(b)) => Self {
+                deadline: Some(a.min(b)),
+            },
+            (Some(a), None) => Self { deadline: Some(a) },
+            (None, Some(b)) => Self { deadline: Some(b) },
+            (None, None) => Self::unlimited(),
+        }
+    }
+
+    /// Derive a per-call budget:
+    ///
+    /// `cap = min(per_call, remaining - reserve)`; when the usable remainder is
+    /// below `min_viable`, return [`BudgetError::Insufficient`] and do not send
+    /// the request. An unlimited parent yields exactly `after(per_call)`.
+    pub fn derive(
+        &self,
+        per_call: Duration,
+        reserve: Duration,
+        min_viable: Duration,
+    ) -> Result<Self, BudgetError> {
+        let Some(remaining) = self.remaining() else {
+            if per_call < min_viable {
+                return Err(BudgetError::Insufficient {
+                    remaining: per_call,
+                    min_viable,
+                });
+            }
+            return Ok(Self::after(per_call));
+        };
+        let usable = remaining.saturating_sub(reserve);
+        let selected = per_call.min(usable);
+        if selected < min_viable {
+            return Err(BudgetError::Insufficient {
+                remaining: usable,
+                min_viable,
+            });
+        }
+        Ok(Self::after(selected))
+    }
+}
+
+impl Default for RequestBudget {
+    fn default() -> Self {
+        Self::unlimited()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -132,5 +251,60 @@ mod tests {
         let first = clock.now_unix();
         let second = SystemClock.now_unix();
         assert!(second >= first);
+    }
+
+    #[test]
+    fn unlimited_budget_derives_the_per_call_cap() {
+        let budget = RequestBudget::unlimited();
+        assert_eq!(budget.remaining(), None);
+        assert!(!budget.is_expired());
+        let derived = budget
+            .derive(
+                Duration::from_millis(200),
+                Duration::from_millis(50),
+                Duration::from_millis(10),
+            )
+            .expect("unlimited parent allows any call");
+        let remaining = derived.remaining().expect("derived has a deadline");
+        assert!(remaining <= Duration::from_millis(200));
+        assert!(remaining > Duration::from_millis(150));
+    }
+
+    #[test]
+    fn derive_caps_by_remaining_minus_reserve() {
+        let parent = RequestBudget::after(Duration::from_millis(300));
+        let derived = parent
+            .derive(
+                Duration::from_millis(500),
+                Duration::from_millis(50),
+                Duration::from_millis(10),
+            )
+            .expect("viable slice");
+        let remaining = derived.remaining().expect("deadline");
+        assert!(remaining <= Duration::from_millis(250));
+        assert!(remaining > Duration::from_millis(200));
+    }
+
+    #[test]
+    fn derive_rejects_an_insufficient_remaining_budget() {
+        let parent = RequestBudget::after(Duration::ZERO);
+        assert!(parent.is_expired());
+        let error = parent
+            .derive(
+                Duration::from_millis(100),
+                Duration::from_millis(10),
+                Duration::from_millis(5),
+            )
+            .expect_err("expired budget cannot start a call");
+        assert!(matches!(error, BudgetError::Insufficient { .. }));
+    }
+
+    #[test]
+    fn min_keeps_the_tightest_deadline() {
+        let tight = RequestBudget::after(Duration::from_millis(5));
+        let loose = RequestBudget::after(Duration::from_secs(5));
+        assert_eq!(tight.min(loose), tight);
+        assert_eq!(RequestBudget::unlimited().min(tight), tight);
+        assert_eq!(tight.min(RequestBudget::unlimited()), tight);
     }
 }

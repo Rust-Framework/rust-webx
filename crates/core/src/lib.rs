@@ -46,6 +46,7 @@ pub mod push;
 pub mod rate_limit;
 pub mod realtime;
 pub mod request_context;
+pub mod resilience;
 pub mod route;
 pub mod routing;
 pub mod secrets;

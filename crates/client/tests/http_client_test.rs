@@ -93,6 +93,9 @@ async fn echo(req: Request<Incoming>) -> Result<Response<TestBody>, Infallible> 
         "proxy_authorization": header("proxy-authorization"),
         "x_keep": header("x-keep"),
         "x_drop": header("x-drop"),
+        "x_webx_deadline_ms": header("x-webx-deadline-ms"),
+        "x_webx_attempt": header("x-webx-attempt"),
+        "idempotency_key": header("idempotency-key"),
         "body": String::from_utf8_lossy(&body),
     });
     let bytes = serde_json::to_vec(&value).expect("echo serializes");
@@ -655,4 +658,88 @@ async fn custom_root_certificates_are_loaded_and_bad_files_fail_fast() {
     .err()
     .expect("a PEM file without certificates must fail construction");
     assert!(matches!(error, HttpClientError::InvalidRequest(_)));
+}
+
+#[tokio::test]
+async fn request_budget_propagates_headers_and_bounds_the_whole_exchange() {
+    use webx_core::time::RequestBudget;
+
+    let base = spawn_server().await;
+    let client = HttpClient::new("test", options(base)).expect("client builds");
+
+    let budget = RequestBudget::after(Duration::from_secs(5));
+    let response = client
+        .execute(OutboundRequest::get("/echo").budget(budget))
+        .await
+        .expect("request succeeds");
+    let body = response.body.collect(4096).await.expect("body collects");
+    let value: serde_json::Value = serde_json::from_slice(&body).expect("echo is JSON");
+    assert_eq!(value["x_webx_attempt"], "1");
+    let deadline_ms: u64 = value["x_webx_deadline_ms"]
+        .as_str()
+        .expect("deadline header is set")
+        .parse()
+        .expect("deadline header is millis");
+    assert!(
+        (3_000..=5_000).contains(&deadline_ms),
+        "remaining budget must be propagated, got {deadline_ms} ms"
+    );
+
+    let error = client
+        .execute(OutboundRequest::get("/echo").budget(RequestBudget::after(Duration::ZERO)))
+        .await
+        .expect_err("an expired budget must not send a request");
+    assert!(matches!(error, HttpClientError::Timeout(_)));
+
+    // The budget also bounds reading the response body, not only headers.
+    let response = client
+        .execute(
+            OutboundRequest::get("/slow-body")
+                .budget(RequestBudget::after(Duration::from_millis(80))),
+        )
+        .await
+        .expect("headers arrive before the budget expires");
+    let mut events = response.body.sse();
+    let first = events.next().await.expect("first event").expect("decodes");
+    assert_eq!(first.data, Bytes::from_static(b"one"));
+    let error = events
+        .next()
+        .await
+        .expect("second poll")
+        .expect_err("the budget expires while the body is still streaming");
+    assert!(matches!(error, HttpClientError::Timeout(_)));
+}
+
+#[tokio::test]
+async fn keyed_idempotency_sets_the_header_and_streaming_bodies_are_single_use() {
+    use webx_client::Idempotency;
+
+    let base = spawn_server().await;
+    let client = HttpClient::new("test", options(base)).expect("client builds");
+    let response = client
+        .execute(
+            OutboundRequest::post("/echo")
+                .json(&serde_json::json!({"k": 1}))
+                .expect("json serializes")
+                .idempotency(Idempotency::Key("order-42".into())),
+        )
+        .await
+        .expect("request succeeds");
+    let value: serde_json::Value =
+        serde_json::from_slice(&response.body.collect(4096).await.expect("body collects"))
+            .expect("echo is JSON");
+    assert_eq!(value["idempotency_key"], "order-42");
+
+    let chunks = stream::iter(vec![Ok::<Bytes, HttpClientError>(Bytes::from_static(
+        b"once",
+    ))]);
+    let request = OutboundRequest::post("/echo")
+        .body_stream(chunks)
+        .idempotency(Idempotency::Safe);
+    assert!(request.is_streaming_body());
+    let response = client
+        .execute(request)
+        .await
+        .expect("streaming request succeeds");
+    let _ = response.body.collect(4096).await.expect("body collects");
 }

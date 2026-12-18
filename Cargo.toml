@@ -19,6 +19,7 @@ members = [
     # scripts/check-crate-layout.sh.
     "crates/ai/core",
     "crates/ai/gateway",
+    "crates/ai/redis",
     "crates/auth/oidc",
     "crates/auth/oauth2",
     "crates/auth/mfa",
@@ -124,6 +125,7 @@ rust-webx-nats = { version = "=2.11.2", path = "crates/queue/nats" }
 rust-webx-rabbitmq = { version = "=2.11.2", path = "crates/queue/rabbitmq" }
 rust-webx-kafka = { version = "=2.11.2", path = "crates/queue/kafka" }
 rust-webx-ai-gateway = { version = "=2.11.2", path = "crates/ai/gateway" }
+rust-webx-ai-redis = { version = "=2.11.2", path = "crates/ai/redis" }
 # Payment domain group (opt-in; the umbrella never links these).
 rust-webx-pay = { version = "=2.11.2", path = "crates/payment/core" }
 rust-webx-pay-stripe = { version = "=2.11.2", path = "crates/payment/stripe" }

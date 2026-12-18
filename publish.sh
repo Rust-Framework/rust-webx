@@ -42,13 +42,14 @@
 #  18. rust-webx-rabbitmq (event transport; depends on core/host)
 #  19. rust-webx-kafka    (event transport; depends on core/host)
 #  20. rust-webx-ai-gateway (OpenAI-compatible surface; depends on webx + webx-ai)
-#  21. rust-webx-pay      (payment ports/models; depends on core/host/client)
-#  22. rust-webx-pay-stripe
-#  23. rust-webx-pay-alipay
-#  24. rust-webx-pay-wechatpay
-#  25. rust-webx-pay-paypal
-#  26. rust-webx-pay-adyen
-#  27. rust-webx-pay-square
+#  21. rust-webx-ai-redis  (distributed quota/policy/backoff adapters; depends on webx-ai + webx-redis)
+#  22. rust-webx-pay      (payment ports/models; depends on core/host/client)
+#  23. rust-webx-pay-stripe
+#  24. rust-webx-pay-alipay
+#  25. rust-webx-pay-wechatpay
+#  26. rust-webx-pay-paypal
+#  27. rust-webx-pay-adyen
+#  28. rust-webx-pay-square
 #  28. rust-webx-h3      (optional HTTP/3 transport; depends on engine/core; dev-dep on webx)
 # =============================================================================
 
@@ -308,6 +309,7 @@ publish_crate "rust-webx-nats"
 publish_crate "rust-webx-rabbitmq"
 publish_crate "rust-webx-kafka"
 publish_crate "rust-webx-ai-gateway"
+publish_crate "rust-webx-ai-redis"
 publish_crate "rust-webx-pay"
 publish_crate "rust-webx-pay-stripe"
 publish_crate "rust-webx-pay-alipay"

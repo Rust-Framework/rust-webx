@@ -3295,6 +3295,8 @@ dependencies = [
  "inventory",
  "rust-core",
  "rust-dix-macros",
+ "serde",
+ "serde_json",
  "thiserror 1.0.69",
 ]
 
@@ -3424,6 +3426,21 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "rust-webx-ai-redis"
+version = "2.11.2"
+dependencies = [
+ "async-trait",
+ "redis",
+ "rust-webx-ai",
+ "rust-webx-core",
+ "rust-webx-redis",
+ "serde",
+ "serde_json",
+ "tokio",
  "uuid",
 ]
 

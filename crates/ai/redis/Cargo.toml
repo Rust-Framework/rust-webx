@@ -1,0 +1,34 @@
+[package]
+name = "rust-webx-ai-redis"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+documentation.workspace = true
+description = "Redis distributed quota store, policy cache and provider backoff adapters for rust-webx-ai"
+readme = "README.md"
+keywords = ["web", "ai", "gateway", "llm", "redis"]
+categories = ["web-programming", "api-bindings"]
+
+# Library name used by dependents (`use webx_ai_redis::...`); package stays `rust-webx-ai-redis`.
+[lib]
+name = "webx_ai_redis"
+
+[dependencies]
+rust-webx-ai.workspace = true
+rust-webx-redis.workspace = true
+rust-webx-core.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+redis.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+
+[lints]
+workspace = true

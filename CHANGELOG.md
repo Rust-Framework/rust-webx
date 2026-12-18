@@ -3,6 +3,71 @@
 All notable changes to **rust-webx** are documented in this file.
 
 
+## [Unreleased] — AI 聚合域 Redis 配额平面（W-11）
+
+### English
+
+**Distributed quota plane for the AI gateway: new opt-in `rust-webx-ai-redis` crate
+(additive, default-off, no new transport/SHM/RPC/dependency).**
+
+- **`RedisQuotaStore`** implements `webx_ai::IQuotaStore` over the shared
+  `RedisConnection`: one Lua script owns reserve → settle / release atomically.
+  Lease ids make settle/release idempotent; expired leases release concurrency slots
+  lazily on the next operation for that key, or explicitly through the separate
+  `IQuotaAdmin` control plane (`reclaim_expired` / `snapshot`). Keys carry the
+  tenant / API key / model scope in the cluster hash tag. Failure mode is explicit:
+  `FailClosed` (default, 503 on Redis error) or `FailOpen` (opt-in availability
+  escape hatch that bypasses the distributed quota while the backend is down).
+- **Policy cache.** `RedisQuotaPolicy` implements the new async `IAsyncQuotaPolicy`
+  port: versioned, short-TTL cache in Redis with `invalidate` / `invalidate_all`
+  version bumps; no event bus is added. `CachedQuotaPolicy` wraps the sync
+  `IQuotaPolicy` port with a process-local TTL and explicit invalidation.
+- **Provider feedback and backoff.** `ProviderBackoffRegistry` keeps a per
+  `(provider, key, model)` cooldown from 429s, `Retry-After` and `x-ratelimit-*`
+  headers; exponential growth capped to a limit, reset on success, so one throttled
+  endpoint does not drain retries onto healthy ones.
+- **Fairness and priority (additive).** `RequestPriority` (interactive vs. batch) and
+  a pure `FairnessGate`; `DefaultPriorityPolicy` marks every request interactive, so
+  the existing schedule is unchanged.
+- **Streaming lifecycle.** `StreamLifecycleConfig` splits headers / idle / overall
+  timeouts; `StreamHeartbeat` tracks activity; `UsageAccumulator` settles once with
+  actual usage after a disconnect.
+- **Tenant catalog scope.** `TenantCatalogPolicy` holds a per-tenant model allowlist;
+  a tenant without an entry keeps the full catalog.
+- **Compatibility.** No new third-party dependency and no new transport. Existing
+  public structs gained no fields, existing public enums gained no variants, and the
+  default runtime path keeps its previous behavior. Redis is not pulled into
+  `ai-core`. Redis live integration tests are gated behind `WEBX_REDIS_URL` and were
+  not run against a real Redis in this iteration. See `docs/design/ai-redis-quota.md`.
+
+### 简体中文
+
+**AI 网关分布式配额平面：新增可选 crate `rust-webx-ai-redis`（全部加性、默认关闭；
+不新增传输/SHM/RPC/依赖）。**
+
+- **`RedisQuotaStore`** 基于共享 `RedisConnection` 实现 `webx_ai::IQuotaStore`：一份
+  Lua 脚本原子完成 reserve → settle / release。lease_id 使结算/释放幂等；过期租约
+  在同 key 下次操作时惰性归还并发槽位，或经独立的 `IQuotaAdmin` 控制面
+  （`reclaim_expired` / `snapshot`）主动回收。键的集群 hash tag 携带租户 / API key /
+  模型作用域。失败语义显式：`FailClosed`（默认，Redis 故障返回 503）或 `FailOpen`
+  （显式可选逃生门，后端故障期绕过分布式配额）。
+- **策略缓存。** `RedisQuotaPolicy` 实现新的异步 `IAsyncQuotaPolicy` 端口：Redis 内
+  版本化短 TTL 缓存，`invalidate` / `invalidate_all` 版本号失效；未新增事件总线。
+  `CachedQuotaPolicy` 以进程内 TTL 包装同步 `IQuotaPolicy` 端口并支持显式失效。
+- **供应商反馈退避。** `ProviderBackoffRegistry` 按 `(provider, key, model)` 维护
+  冷却，依据 429、`Retry-After`、`x-ratelimit-*` 头；指数递增封顶、成功清零，避免
+  被限流端点拖垮健康端点、防止重试风暴。
+- **公平与优先级（加性）。** `RequestPriority`（交互 / 批量）与纯 `FairnessGate`；
+  `DefaultPriorityPolicy` 默认全部交互型，既有调度行为不变。
+- **流式生命周期。** `StreamLifecycleConfig` 拆分 headers / idle / overall 超时；
+  `StreamHeartbeat` 跟踪活动；`UsageAccumulator` 断开后按实际用量一次性结算。
+- **多租户目录作用域。** `TenantCatalogPolicy` 维护租户模型白名单；无条目的租户保留
+  全量目录。
+- **兼容性。** 未新增第三方依赖、未引入新传输。既有公开 struct 未加字段、既有公开
+  enum 未加变体，默认运行路径行为不变；Redis 未被引入 `ai-core`。Redis 活集成测试由
+  `WEBX_REDIS_URL` 门控，本迭代未连真实 Redis 运行。详见
+  `docs/design/ai-redis-quota.md`。
+
 ## [Unreleased] — 协调平面：限流 / 原子预算 / fencing / 选主 / SingleFlight（W-08 / W-09）
 
 ### English

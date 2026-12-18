@@ -37,30 +37,27 @@
 `IClaims` 增加带默认实现的 `scopes()` / `audiences()`；不建模 scope/audience 的 claims
 类型默认返回空列表，保持旧实现可编译。
 
-### 1.2 按部署模式强制校验受众（additive 独立入口）
+### 1.2 按部署模式强制校验受众
 
-> **协作约束**：`DeploymentSection` 由并行 W-12 工作树在 `core/config.rs` 定义
-> （字段 `{Mode, MultiReplica, PreStopDelayMs, ShutdownTimeoutMs}`）。本工作树**不定义**
-> 同名 `DeploymentSection`，也**不改动** `AppOptions.deployment`，避免集成冲突。
-
-受众强制做成独立纯函数入口：
+`DeploymentSection` 由 W-12 在 `core/config.rs` 定义
+（字段 `{Mode, MultiReplica, PreStopDelayMs, ShutdownTimeoutMs}`）；本处提供受众强制入口，
+并已完成与 W-12 的接线：
 
 - `webx_host::resource_access::{DeploymentMode, enforce_audiences_for_mode}`。
+- `webx_core::config::DeploymentMode` 映射：`Standalone → Standalone`，
+  `Distributed | Kubernetes → Distributed`（`#[non_exhaustive]` 的未知模式按更严格的
+  `Distributed` fail-closed 处理）。
 - `DeploymentMode::Standalone`：保持基线默认，空受众配置通过。
 - `DeploymentMode::Distributed`：多副本部署要求配置了受信受众列表；**缺少配置则启动失败**
   （fail-closed），已配置则通过。
 
-**W-12 合并后的接线点（由最终整合方完成）**：在 Host 构建 / 配置校验阶段，拿到 W-12 的
-`DeploymentSection.mode` 后，调用
-
-```rust
-webx_host::resource_access::enforce_audiences_for_mode(
-    mode,                       // W-12: DeploymentSection.mode
-    &validation.audiences(),   // JwtValidation 已解析的受信受众
-)?;
-```
-
-本工作树只提供入口与测试，不持有 `DeploymentSection` 形态假设。
+**接线位置**：`crates/host/src/server.rs` 的 `HostBuilder::config_violations`，与
+`JwtValidation::from_section(&options.jwt)` 同一校验阶段。仅当 `auth_enabled` 为真且
+JWT 配置解析成功时，取有效 `JwtValidation`（显式 `use_jwt_validation` 覆盖优先，否则
+section 解析结果）的 `audiences()`，连同 `options.deployment.mode` 调用
+`enforce_audiences_for_mode`；失败作为 `Deployment.Mode` 配置违规汇总进启动错误。
+回归测试见 `crates/host/tests/resource_server_test.rs`
+（`distributed_deployment_requires_jwt_audiences_at_host_build`）。
 
 ### 1.3 JWKS 未知 kid 冷却、指标与轮换演练
 
@@ -174,7 +171,7 @@ deadline：
 
 ## 4. 边界与未决
 
-- 本工作树不实现 `DeploymentSection`；与 W-12 的接线见 §1.2。
+- 与 W-12 的受众强制接线已在 §1.2 完成，见 `HostBuilder::config_violations`。
 - 缓存的 Allow 在 TTL 内不再询问 PDP，是 TTL 缓存的固有语义；需要立即生效时调用
   `invalidate()` 或关闭缓存。
 - 框架只提供端口与 HTTP 适配器，不定义角色 / 权限模型；决策逻辑属于 PDP 侧。

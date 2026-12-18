@@ -221,12 +221,12 @@ pub async fn write_insufficient_scope(
 // Deployment-mode audience enforcement (additive entry; W-12 wires the mode).
 // ---------------------------------------------------------------------------
 
-/// Deployment execution mode.
+/// Deployment execution mode for audience enforcement.
 ///
-/// This is an additive local mirror of the `DeploymentSection.mode` value that
-/// W-12 defines in `core/config.rs`. It intentionally does not re-declare the
-/// section; when W-12 merges, map `DeploymentSection.mode` to this enum and
-/// call [`enforce_audiences_for_mode`] at host-build validation.
+/// Maps from the framework's [`webx_core::config::DeploymentMode`] (W-12):
+/// `Standalone` keeps the historical posture; `Distributed` and `Kubernetes`
+/// both require a trusted audience list so the resource server can tell which
+/// audience a token targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeploymentMode {
     /// Single-process deployment: the existing default audience posture holds.
@@ -234,6 +234,19 @@ pub enum DeploymentMode {
     /// Multi-replica / distributed deployment: a trusted audience list is
     /// required so the resource server can tell which audience a token targets.
     Distributed,
+}
+
+impl From<webx_core::config::DeploymentMode> for DeploymentMode {
+    fn from(mode: webx_core::config::DeploymentMode) -> Self {
+        match mode {
+            webx_core::config::DeploymentMode::Standalone => Self::Standalone,
+            webx_core::config::DeploymentMode::Distributed
+            | webx_core::config::DeploymentMode::Kubernetes => Self::Distributed,
+            // `DeploymentMode` is `#[non_exhaustive]`: future modes default to
+            // the stricter distributed posture (fail-closed).
+            _ => Self::Distributed,
+        }
+    }
 }
 
 /// Fail-closed audience enforcement for a deployment mode.

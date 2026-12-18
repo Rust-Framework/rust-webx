@@ -2201,6 +2201,33 @@ impl HostBuilder {
             violations.push(violation);
         }
 
+        // W-04 × W-12: in a distributed / Kubernetes deployment the resource
+        // server must declare at least one trusted JWT audience (fail-closed
+        // start-up). Standalone keeps the historical default. Only evaluated
+        // when authentication is enabled and the JWT settings parsed cleanly
+        // (a parse failure is already reported as its own Jwt violation).
+        if self.auth_enabled {
+            let audiences = match &self.jwt_validation {
+                Some(validation) => Some(validation.audiences().to_vec()),
+                None => JwtValidation::from_section(&options.jwt)
+                    .ok()
+                    .map(|validation| validation.audiences().to_vec()),
+            };
+            if let Some(audiences) = audiences {
+                let deployment_mode: crate::resource_access::DeploymentMode =
+                    options.deployment.mode.into();
+                if let Err(error) =
+                    crate::resource_access::enforce_audiences_for_mode(deployment_mode, &audiences)
+                {
+                    violations.push(crate::config_validation::violation_from_error(
+                        "Deployment",
+                        "Deployment.Mode",
+                        &error,
+                    ));
+                }
+            }
+        }
+
         // CSRF: the configured session cookie name must be the cookie the
         // registered scheme actually reads, otherwise the check never runs.
         if let Some(csrf) = &self.csrf {

@@ -16,10 +16,11 @@ All notable changes to **rust-webx** are documented in this file.
   `Bearer` challenge. Routes with no declared policy keep their exact previous behaviour.
   `IClaims` gains default `scopes()` / `audiences()` accessors.
 - **W-04 mode-driven audience enforcement.** Additive standalone entry
-  `resource_access::enforce_audiences_for_mode(DeploymentMode, audiences)`: `Standalone` keeps the
-  existing default; `Distributed` fails start-up without a trusted audience list. The framework does
-  not define `DeploymentSection` (that is W-12's responsibility); the integration hook is documented
-  in `docs/design/resource-server-pdp.md`.
+  `resource_access::enforce_audiences_for_mode(DeploymentMode, audiences)` is wired into
+  `HostBuilder::config_violations` against W-12's `AppOptions.deployment.mode` and the effective
+  `JwtValidation::audiences()`: `Standalone` keeps the existing default; `Distributed` and
+  `Kubernetes` fail start-up without a trusted audience list. See
+  `docs/design/resource-server-pdp.md` §1.2.
 - **W-04 JWKS unknown-kid hardening.** Unknown-kid forced refreshes are rate-limited by the existing
   minimum refresh interval; a low-cardinality snapshot (`unknown_kid_total`,
   `forced_refresh_total`, `cooldown_rejected_total`) is queryable without raw kid/issuer labels.

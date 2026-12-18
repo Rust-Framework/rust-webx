@@ -15,7 +15,9 @@ use webx_core::error::Result;
 use webx_core::http::IClaimsExt;
 use webx_core::middleware::IMiddleware;
 use webx_host::auth::AuthenticationMiddleware;
-use webx_host::resource_access::{enforce_audiences_for_mode, DeploymentMode, RouteAccessPolicy};
+use webx_host::resource_access::{
+    enforce_audiences_for_mode, DeploymentMode as AccessDeploymentMode, RouteAccessPolicy,
+};
 
 /// Fixed claims returned by a test scheme; scopes/audiences are overridable so
 /// the gate can be evaluated without signing a real JWT.
@@ -232,15 +234,91 @@ async fn unmatched_path_keeps_the_previous_behaviour() {
 #[test]
 fn distributed_mode_requires_a_trusted_audience_list() {
     // Standalone keeps the existing default: no extra requirement.
-    assert!(enforce_audiences_for_mode(DeploymentMode::Standalone, &[]).is_ok());
+    assert!(enforce_audiences_for_mode(AccessDeploymentMode::Standalone, &[]).is_ok());
 
     // Distributed (multi-replica) without an audience list fails closed at start-up.
-    let err = enforce_audiences_for_mode(DeploymentMode::Distributed, &[])
+    let err = enforce_audiences_for_mode(AccessDeploymentMode::Distributed, &[])
         .expect_err("distributed without an audience must fail");
     assert!(err.status_code() == 500, "got {err:?}");
 
     // A configured trusted audience list satisfies the requirement.
     assert!(
-        enforce_audiences_for_mode(DeploymentMode::Distributed, &["api-a".to_string()]).is_ok()
+        enforce_audiences_for_mode(AccessDeploymentMode::Distributed, &["api-a".to_string()])
+            .is_ok()
+    );
+
+    // W-12's DeploymentMode maps standalone to standalone and both distributed
+    // modes to the audience-enforcing variant.
+    assert_eq!(
+        AccessDeploymentMode::from(webx_core::config::DeploymentMode::Standalone),
+        AccessDeploymentMode::Standalone
+    );
+    assert_eq!(
+        AccessDeploymentMode::from(webx_core::config::DeploymentMode::Distributed),
+        AccessDeploymentMode::Distributed
+    );
+    assert_eq!(
+        AccessDeploymentMode::from(webx_core::config::DeploymentMode::Kubernetes),
+        AccessDeploymentMode::Distributed
+    );
+}
+
+/// W-04 × W-12 wiring: the host build validation reads `Deployment.Mode` and
+/// the effective `JwtValidation` audiences. Distributed without audiences
+/// fails closed at start-up, and a configured audience passes the audience
+/// gate (the next distributed startup guard is the shared-adapter probe).
+#[tokio::test]
+async fn distributed_deployment_requires_jwt_audiences_at_host_build() {
+    use webx_core::mode::AppMode;
+    use webx_host::auth_jwt::JwtValidation;
+    use webx_host::server::Host;
+
+    let missing = Host::builder()
+        .mode(AppMode::Development)
+        .no_spa()
+        .use_authentication()
+        .use_jwt_validation(JwtValidation::builder().build().expect("validation"))
+        .configure(|app| {
+            app.options(|o| {
+                o.deployment.mode = webx_core::config::DeploymentMode::Distributed;
+                o.deployment.multi_replica = true;
+            });
+        })
+        .try_build()
+        .err()
+        .expect("distributed deployment without trusted audiences must fail")
+        .to_string();
+    assert!(
+        missing.contains("Jwt.Audience") || missing.contains("trusted audience"),
+        "expected the W-04 audience violation, got: {missing}"
+    );
+
+    let with_audience = Host::builder()
+        .mode(AppMode::Development)
+        .no_spa()
+        .use_authentication()
+        .use_jwt_validation(
+            JwtValidation::builder()
+                .require_audience("api-a")
+                .build()
+                .expect("validation"),
+        )
+        .configure(|app| {
+            app.options(|o| {
+                o.deployment.mode = webx_core::config::DeploymentMode::Distributed;
+                o.deployment.multi_replica = true;
+            });
+        })
+        .try_build()
+        .err()
+        .expect("distributed deployment still needs shared adapters")
+        .to_string();
+    assert!(
+        !with_audience.contains("trusted audience"),
+        "configured audience must pass the W-04 gate, got: {with_audience}"
+    );
+    assert!(
+        with_audience.contains("rate limiter") || with_audience.contains("shared"),
+        "expected the W-12 shared-adapter probe next, got: {with_audience}"
     );
 }

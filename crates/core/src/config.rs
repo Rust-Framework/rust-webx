@@ -1080,6 +1080,215 @@ fn default_turn_ttl_seconds() -> u64 {
     crate::realtime::DEFAULT_TURN_TTL_SECONDS
 }
 
+/// Deployment topology the host runs in.
+///
+/// The mode is a startup-time declaration, not a runtime switch. The default
+/// [`Self::Standalone`] preserves every historical behaviour: one process, one
+/// replica, and in-process defaults are acceptable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+#[non_exhaustive]
+pub enum DeploymentMode {
+    /// Single process, single replica. In-process cache / limiter / publisher
+    /// are valid; no shared adapter is required.
+    #[serde(rename = "Standalone")]
+    #[default]
+    Standalone,
+    /// Multi-process / multi-node deployment. Shared cross-process adapters must
+    /// be wired for the coordination ports the framework exposes.
+    #[serde(rename = "Distributed")]
+    Distributed,
+    /// Distributed on Kubernetes. Carries the same adapter requirements as
+    /// [`Self::Distributed`]; reserved for the platform-specific probe and
+    /// lease wiring in later iterations.
+    #[serde(rename = "Kubernetes")]
+    Kubernetes,
+}
+
+impl DeploymentMode {
+    /// Whether this mode requires shared (cross-process) adapters to be wired.
+    pub fn is_distributed(self) -> bool {
+        matches!(self, Self::Distributed | Self::Kubernetes)
+    }
+
+    /// Stable wire label used in the startup summary and diagnostics.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Standalone => "standalone",
+            Self::Distributed => "distributed",
+            Self::Kubernetes => "kubernetes",
+        }
+    }
+}
+
+/// Upper bound on the pre-stop delay (1 minute).
+pub const MAX_PRE_STOP_DELAY_MS: u64 = 60_000;
+/// Upper bound on the overall shutdown hard ceiling (10 minutes).
+pub const MAX_SHUTDOWN_TIMEOUT_MS: u64 = 600_000;
+
+fn default_pre_stop_delay_ms() -> u64 {
+    0
+}
+
+fn default_shutdown_timeout_ms() -> u64 {
+    0
+}
+
+/// Deployment topology and graceful-shutdown budgets (config section `Deployment`).
+///
+/// Bind from appsettings keys `Deployment.Mode`, `Deployment.MultiReplica`,
+/// `Deployment.PreStopDelayMs`, `Deployment.ShutdownTimeoutMs` (or the
+/// `APP__Deployment__*` environment overrides). The section is entirely
+/// additive: omitting it keeps the legacy standalone single-replica behaviour.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+#[non_exhaustive]
+pub struct DeploymentSection {
+    /// Deployment mode. Default: [`DeploymentMode::Standalone`].
+    #[serde(default)]
+    pub mode: DeploymentMode,
+    /// Explicitly declares more than one replica of this service. Only valid in
+    /// a distributed mode; [`DeploymentMode::Standalone`] is a single replica by
+    /// definition.
+    #[serde(default)]
+    pub multi_replica: bool,
+    /// Delay between receiving the shutdown signal and stopping the listener,
+    /// in milliseconds. Default: 0 (no extra delay; legacy behaviour).
+    #[serde(default = "default_pre_stop_delay_ms")]
+    pub pre_stop_delay_ms: u64,
+    /// Hard ceiling for the whole drain + hosted-service stop sequence. `0`
+    /// keeps the historical behaviour: the existing engine drain / stream
+    /// budgets and the hosted-service stop timeout are the only bounds.
+    #[serde(default = "default_shutdown_timeout_ms")]
+    pub shutdown_timeout_ms: u64,
+}
+
+impl Default for DeploymentSection {
+    fn default() -> Self {
+        Self {
+            mode: DeploymentMode::default(),
+            multi_replica: false,
+            pre_stop_delay_ms: default_pre_stop_delay_ms(),
+            shutdown_timeout_ms: default_shutdown_timeout_ms(),
+        }
+    }
+}
+
+impl DeploymentSection {
+    /// Validate the section against its declared bounds and cross-field rules.
+    ///
+    /// Returns one `(key, message)` pair per violation; an empty list means
+    /// the section is internally consistent. Cross-process adapter presence is
+    /// checked separately against the built DI container (see the host).
+    pub fn violations(&self) -> Vec<(&'static str, String)> {
+        let mut violations = Vec::new();
+
+        if self.mode == DeploymentMode::Standalone && self.multi_replica {
+            violations.push((
+                "Deployment.MultiReplica",
+                "Standalone mode is a single-process, single-replica deployment; \
+                 MultiReplica = true requires Mode = Distributed or Kubernetes."
+                    .to_string(),
+            ));
+        }
+        if self.pre_stop_delay_ms > MAX_PRE_STOP_DELAY_MS {
+            violations.push((
+                "Deployment.PreStopDelayMs",
+                format!(
+                    "PreStopDelayMs must be <= {MAX_PRE_STOP_DELAY_MS} ms, got {}",
+                    self.pre_stop_delay_ms
+                ),
+            ));
+        }
+        if self.shutdown_timeout_ms > MAX_SHUTDOWN_TIMEOUT_MS {
+            violations.push((
+                "Deployment.ShutdownTimeoutMs",
+                format!(
+                    "ShutdownTimeoutMs must be <= {MAX_SHUTDOWN_TIMEOUT_MS} ms, got {}",
+                    self.shutdown_timeout_ms
+                ),
+            ));
+        }
+        if self.shutdown_timeout_ms > 0 && self.pre_stop_delay_ms > self.shutdown_timeout_ms {
+            violations.push((
+                "Deployment.PreStopDelayMs",
+                format!(
+                    "PreStopDelayMs ({}) must be <= ShutdownTimeoutMs ({}).",
+                    self.pre_stop_delay_ms, self.shutdown_timeout_ms
+                ),
+            ));
+        }
+
+        violations
+    }
+
+    /// Whether the deployment declares more than one replica.
+    pub fn is_multi_replica(&self) -> bool {
+        self.multi_replica || self.mode.is_distributed()
+    }
+}
+
+/// Reasonable bounds for the three-process standalone baseline request deadline.
+const BASELINE_REQUEST_TIMEOUT_MIN: u64 = 2;
+const BASELINE_REQUEST_TIMEOUT_MAX: u64 = 300;
+
+/// Validate the documented single-machine three-process baseline (one center,
+/// one IM, one aggregation process; workers ≈ vCPU) against the configured
+/// `Server` and `Deployment` sections.
+///
+/// Returns one `(key, message)` pair per deviation. This is an explicit
+/// profile check: the framework's default standalone configuration may keep
+/// the engine's auto worker count, and this validator is used by the
+/// deployment tests / operators to confirm a three-process build does not
+/// trigger per-process auto-to-core amplification.
+pub fn validate_process_baseline(
+    server: &ServerSection,
+    deployment: &DeploymentSection,
+) -> Vec<(String, String)> {
+    let mut issues = Vec::new();
+
+    if server.workers == 0 {
+        issues.push((
+            "Server.Workers".to_string(),
+            "three-process baseline requires an explicit worker count; auto=0 scales each \
+             process to vCPU, which amplifies concurrency across center/im/agg."
+                .to_string(),
+        ));
+    }
+
+    if server.request_timeout_seconds == 0 {
+        issues.push((
+            "Server.RequestTimeoutSeconds".to_string(),
+            "baseline requires an explicit request deadline; 0 disables it.".to_string(),
+        ));
+    } else if !(BASELINE_REQUEST_TIMEOUT_MIN..=BASELINE_REQUEST_TIMEOUT_MAX)
+        .contains(&server.request_timeout_seconds)
+    {
+        issues.push((
+            "Server.RequestTimeoutSeconds".to_string(),
+            format!(
+                "baseline request deadline should be {BASELINE_REQUEST_TIMEOUT_MIN}..=\
+                 {BASELINE_REQUEST_TIMEOUT_MAX}s, got {}",
+                server.request_timeout_seconds
+            ),
+        ));
+    }
+
+    // A distributed declaration without an explicit replica count is flagged so
+    // the operator confirms the replica topology rather than relying on a
+    // silent default.
+    if deployment.mode.is_distributed() && !deployment.multi_replica {
+        issues.push((
+            "Deployment.MultiReplica".to_string(),
+            "Mode=Distributed/Kubernetes should set MultiReplica=true to declare the replica \
+             topology explicitly."
+                .to_string(),
+        ));
+    }
+
+    issues
+}
+
 /// Standard application options loaded from appsettings.json.
 ///
 /// Bound automatically by the framework.  Access via `host.options()`
@@ -1122,6 +1331,9 @@ pub struct AppOptions {
     /// Default culture for endpoint text and OpenAPI.
     #[serde(default, rename = "Culture")]
     pub culture: CultureSection,
+    /// Deployment topology and graceful-shutdown budgets.
+    #[serde(default, rename = "Deployment")]
+    pub deployment: DeploymentSection,
 }
 
 // ---------------------------------------------------------------------------
@@ -1193,6 +1405,7 @@ const FRAMEWORK_SECTIONS: &[&str] = &[
     "Metrics",
     "Form",
     "Culture",
+    "Deployment",
 ];
 
 /// Where the effective configuration came from.
@@ -1518,6 +1731,129 @@ fn merge_json(base: &mut serde_json::Value, overlay: serde_json::Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deployment_section_defaults_are_standalone_zero_change() {
+        let options: AppOptions = serde_json::from_value(serde_json::json!({}))
+            .expect("empty options parse with defaults");
+        let deployment = options.deployment;
+        assert_eq!(deployment.mode, DeploymentMode::Standalone);
+        assert!(!deployment.multi_replica);
+        assert_eq!(deployment.pre_stop_delay_ms, 0);
+        assert_eq!(deployment.shutdown_timeout_ms, 0);
+        assert!(deployment.violations().is_empty());
+        assert!(!deployment.is_multi_replica());
+    }
+
+    #[test]
+    fn deployment_section_binds_json_and_env_style_keys() {
+        let options: AppOptions = serde_json::from_value(serde_json::json!({
+            "Deployment": {
+                "Mode": "Kubernetes",
+                "MultiReplica": true,
+                "PreStopDelayMs": 1_500,
+                "ShutdownTimeoutMs": 30_000
+            }
+        }))
+        .expect("deployment options parse");
+        let d = options.deployment;
+        assert_eq!(d.mode, DeploymentMode::Kubernetes);
+        assert!(d.multi_replica);
+        assert_eq!(d.pre_stop_delay_ms, 1_500);
+        assert_eq!(d.shutdown_timeout_ms, 30_000);
+        assert!(d.violations().is_empty());
+        assert!(d.is_multi_replica());
+    }
+
+    #[test]
+    fn deployment_standalone_multi_replica_is_a_conflict() {
+        let section = DeploymentSection {
+            mode: DeploymentMode::Standalone,
+            multi_replica: true,
+            ..Default::default()
+        };
+        let violations = section.violations();
+        assert_eq!(violations.len(), 1);
+        assert_eq!(violations[0].0, "Deployment.MultiReplica");
+    }
+
+    #[test]
+    fn deployment_reports_every_bound_and_cross_field_violation() {
+        let section = DeploymentSection {
+            mode: DeploymentMode::Distributed,
+            multi_replica: false,
+            pre_stop_delay_ms: MAX_PRE_STOP_DELAY_MS + 1,
+            shutdown_timeout_ms: 500,
+        };
+        let violations = section.violations();
+        // PreStop above ceiling AND PreStop > ShutdownTimeout, reported together.
+        assert!(violations
+            .iter()
+            .any(|(k, _)| *k == "Deployment.PreStopDelayMs"));
+        assert!(violations.len() >= 2);
+
+        let section = DeploymentSection {
+            mode: DeploymentMode::Distributed,
+            multi_replica: false,
+            pre_stop_delay_ms: 2_000,
+            shutdown_timeout_ms: MAX_SHUTDOWN_TIMEOUT_MS + 1,
+        };
+        assert!(section
+            .violations()
+            .iter()
+            .any(|(k, _)| *k == "Deployment.ShutdownTimeoutMs"));
+    }
+
+    #[test]
+    fn deployment_mode_labels_are_stable() {
+        assert_eq!(DeploymentMode::Standalone.as_str(), "standalone");
+        assert_eq!(DeploymentMode::Distributed.as_str(), "distributed");
+        assert_eq!(DeploymentMode::Kubernetes.as_str(), "kubernetes");
+        assert!(DeploymentMode::Distributed.is_distributed());
+        assert!(DeploymentMode::Kubernetes.is_distributed());
+        assert!(!DeploymentMode::Standalone.is_distributed());
+    }
+
+    #[test]
+    fn process_baseline_passes_with_explicit_workers() {
+        let server = ServerSection {
+            workers: 4,
+            request_timeout_seconds: 5,
+            ..Default::default()
+        };
+        let deployment = DeploymentSection::default();
+        assert!(validate_process_baseline(&server, &deployment).is_empty());
+    }
+
+    #[test]
+    fn process_baseline_flags_auto_workers_and_bad_timeout() {
+        let server = ServerSection {
+            workers: 0,
+            request_timeout_seconds: 1,
+            ..Default::default()
+        };
+        let deployment = DeploymentSection::default();
+        let issues = validate_process_baseline(&server, &deployment);
+        assert!(issues.iter().any(|(k, _)| k == "Server.Workers"));
+        assert!(issues
+            .iter()
+            .any(|(k, _)| k == "Server.RequestTimeoutSeconds"));
+    }
+
+    #[test]
+    fn distributed_baseline_flags_missing_explicit_replica_count() {
+        let server = ServerSection {
+            workers: 4,
+            ..Default::default()
+        };
+        let deployment = DeploymentSection {
+            mode: DeploymentMode::Distributed,
+            multi_replica: false,
+            ..Default::default()
+        };
+        let issues = validate_process_baseline(&server, &deployment);
+        assert!(issues.iter().any(|(k, _)| k == "Deployment.MultiReplica"));
+    }
 
     #[test]
     fn server_drain_defaults_and_overrides() {

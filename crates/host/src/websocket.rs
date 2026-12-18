@@ -31,9 +31,10 @@ use webx_core::http::IHttpContext;
 use webx_core::mediator::{IMediator, IRequest, Mediator};
 use webx_core::middleware::IMiddleware;
 use webx_core::realtime::{
-    websocket_meta, BackpressurePolicy, CloseReason, ConnectionContext, ConnectionMeta,
-    ConnectionScope, ConnectionStats, IConnection, IUpgradeSession, IWebSocketHandler,
-    RealtimeMessage, RealtimeMetrics, UpgradedTransport, WebSocketLimits,
+    websocket_meta, AdmissionDecision, AdmissionOutcome, BackpressurePolicy, CloseReason,
+    ConnectionContext, ConnectionMeta, ConnectionScope, ConnectionStats, IConnection,
+    IUpgradeSession, IWebSocketHandler, RealtimeAdmissionController, RealtimeMessage,
+    RealtimeMetrics, UpgradedTransport, WebSocketLimits,
 };
 use webx_core::request_context::RequestContext;
 
@@ -75,6 +76,10 @@ pub struct WebSocketMiddleware {
     /// `None` (no store/repository registered or revalidation disabled) keeps
     /// the pre-2.9.2 behavior: the upgrade credential is not re-checked.
     credential_provider: Option<Arc<SessionCredentialProvider>>,
+    /// Process-local admission controller (quota + handshake rate limiting).
+    ///
+    /// `None` keeps the historical behavior: no admission check runs.
+    admission: Option<Arc<RealtimeAdmissionController>>,
 }
 
 impl WebSocketMiddleware {
@@ -92,7 +97,15 @@ impl WebSocketMiddleware {
             observers,
             origins: Arc::from(Vec::<String>::new()),
             credential_provider: None,
+            admission: None,
         }
+    }
+
+    /// Attach the admission controller that enforces tenant/user quota and the
+    /// handshake rate limit before an upgrade is committed.
+    pub(crate) fn with_admission(mut self, controller: Arc<RealtimeAdmissionController>) -> Self {
+        self.admission = Some(controller);
+        self
     }
 
     /// Re-check the upgrade credential on the configured interval.
@@ -197,6 +210,12 @@ impl IMiddleware for WebSocketMiddleware {
         let identity = ctx
             .claims()
             .map(|claims| Arc::new(webx_core::auth::IdentityUser::from_claims(claims)));
+        let admission_tenant = identity
+            .as_ref()
+            .and_then(|id| (!id.tenant_id.is_empty()).then(|| id.tenant_id.clone()));
+        let admission_user = identity
+            .as_ref()
+            .and_then(|id| (!id.id.is_empty()).then(|| id.id.clone()));
         // A browser cannot refresh the credential it used to upgrade, so the
         // session can be bounded by the token's own expiry (opt-in).
         let token_expires_at_unix_secs = if self.limits.close_at_token_expiry {
@@ -206,6 +225,36 @@ impl IMiddleware for WebSocketMiddleware {
         } else {
             None
         };
+
+        // Admission control: quota and the handshake rate limit are enforced
+        // before the 101, so a flood cannot pin writer tasks or queue memory.
+        let admission = self.admission.clone();
+        let admission_decision = match &admission {
+            Some(controller) => controller.admit(
+                admission_tenant.as_deref(),
+                admission_user.as_deref(),
+                remote_addr.as_deref().unwrap_or(""),
+            ),
+            None => AdmissionDecision {
+                outcome: AdmissionOutcome::Allowed,
+            },
+        };
+        if !admission_decision.allowed() {
+            let status = match admission_decision.outcome {
+                AdmissionOutcome::HandshakeRateLimited => 429,
+                _ => 403,
+            };
+            tracing::warn!(
+                path = %ctx.request().path(),
+                outcome = admission_decision.outcome.as_str(),
+                "WebSocket upgrade rejected by admission control"
+            );
+            ctx.response_mut().set_status(status);
+            ctx.response_mut()
+                .set_header("content-type", "text/plain; charset=utf-8");
+            return Ok(ControlFlow::Break(()));
+        }
+
         let accept = derive_accept_key(key.as_bytes());
 
         // Capture the credential re-checker before the request context is gone.
@@ -234,6 +283,9 @@ impl IMiddleware for WebSocketMiddleware {
                 token_expires_at_unix_secs,
                 credential,
                 observers: Arc::clone(&self.observers),
+                admission,
+                admission_tenant,
+                admission_user,
             }),
             meta,
         );
@@ -253,6 +305,12 @@ struct WebSocketSession {
     credential: Option<Arc<dyn ConnectionCredential>>,
     /// Presence observers resolved once when the middleware was assembled.
     observers: Arc<[Arc<dyn webx_core::realtime::IPresenceObserver>]>,
+    /// Admission controller held so the session can release its quota slot.
+    admission: Option<Arc<RealtimeAdmissionController>>,
+    /// Tenant the admitted connection belongs to (`None` = no tenant claim).
+    admission_tenant: Option<String>,
+    /// User the admitted connection belongs to (`None` = anonymous).
+    admission_user: Option<String>,
 }
 
 #[async_trait]
@@ -327,6 +385,14 @@ impl IUpgradeSession for WebSocketSession {
                     observer.on_presence_transition(transition.clone()).await;
                 }
             }
+        }
+        // Release the admission slot counted when the upgrade was accepted; the
+        // connection is no longer registered, so the quota frees up promptly.
+        if let Some(controller) = &self.admission {
+            controller.release(
+                self.admission_tenant.as_deref(),
+                self.admission_user.as_deref(),
+            );
         }
         // Best-effort graceful close; dropping the last outbound sender lets the
         // writer flush and close the socket.

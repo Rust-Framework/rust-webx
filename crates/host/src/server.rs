@@ -321,6 +321,9 @@ pub struct HostBuilder {
     websocket_limits: webx_core::realtime::WebSocketLimits,
     /// Browser origins allowed to open a WebSocket session (empty = no check).
     websocket_origins: Vec<String>,
+    /// Admission limits (tenant/user quota, handshake rate limit) for realtime
+    /// connections; `None` keeps the historical no-check behavior.
+    realtime_admission: Option<webx_core::realtime::RealtimeAdmissionLimits>,
     /// Explicit real-time replay log; `None` keeps the in-memory default when
     /// the host has WebSocket routes.
     realtime_event_store: Option<Arc<dyn webx_core::realtime::IRealtimeEventStore>>,
@@ -453,6 +456,7 @@ impl HostBuilder {
             websockets: Vec::new(),
             websocket_limits: webx_core::realtime::WebSocketLimits::default(),
             websocket_origins: Vec::new(),
+            realtime_admission: None,
             realtime_event_store: None,
             presence_observers: Vec::new(),
             rate_limit_limiter: None,
@@ -1311,6 +1315,26 @@ impl HostBuilder {
     /// are used, so enabling CORS does not silently leave WebSocket open.
     pub fn use_websocket_origins(mut self, origins: Vec<String>) -> Self {
         self.websocket_origins = origins;
+        self
+    }
+
+    /// Enforce realtime admission control: per-tenant and per-user connection
+    /// quota plus a per-peer handshake rate limit.
+    ///
+    /// Limits are opt-in: every dimension is `0` (unlimited) by default, so a
+    /// host that does not call this keeps its previous behavior. A rejected
+    /// handshake gets `429` when the rate limit fired, `403` when a quota is
+    /// exhausted; the slot is released when the session ends.
+    pub fn use_realtime_admission(
+        mut self,
+        limits: webx_core::realtime::RealtimeAdmissionLimits,
+    ) -> Self {
+        self.realtime_admission = Some(limits);
+        self.service_configs.push(Box::new(move |svc, _options| {
+            svc.instance::<webx_core::realtime::RealtimeAdmissionController>(Arc::new(
+                webx_core::realtime::RealtimeAdmissionController::new(limits),
+            ))
+        }));
         self
     }
     /// Serve a WebSocket endpoint whose frames are **requests** (2.3-3).
@@ -2854,6 +2878,14 @@ impl HostBuilder {
                     .into(),
             )
             .with_origins(websocket_origins);
+            let websocket_middleware = match provider
+                .get_all::<webx_core::realtime::RealtimeAdmissionController>()
+                .into_iter()
+                .last()
+            {
+                Some(controller) => websocket_middleware.with_admission(controller),
+                None => websocket_middleware,
+            };
             let websocket_middleware = match websocket_credentials {
                 Some(credentials) => websocket_middleware.with_credentials(credentials),
                 None => websocket_middleware,

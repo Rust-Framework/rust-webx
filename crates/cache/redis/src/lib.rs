@@ -59,7 +59,9 @@ pub use health::RedisHealthCheck;
 pub use options::{RedisEventsOptions, RedisOptions};
 pub use presence::{RedisOnlinePresence, RedisOnlinePresenceOptions};
 pub use rate_limit::RedisRateLimiter;
-pub use realtime::{RedisRealtimeEventStore, RedisRealtimeEventStoreOptions};
+pub use realtime::{
+    DegradedRedisRealtimeEventStore, RedisRealtimeEventStore, RedisRealtimeEventStoreOptions,
+};
 pub use single_flight::RedisSingleFlight;
 
 use std::sync::Arc;

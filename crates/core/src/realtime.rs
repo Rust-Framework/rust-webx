@@ -16,18 +16,29 @@ use async_trait::async_trait;
 
 use crate::error::Result;
 
+pub mod admission;
+pub mod dedup;
+pub mod degradation;
 pub mod event_store;
 pub mod fanout;
+pub mod frame;
 pub mod metrics;
 pub mod presence;
 pub mod registry;
 pub mod signaling;
 
+pub use admission::{
+    AdmissionDecision, AdmissionOutcome, AdmissionStats, RealtimeAdmissionController,
+    RealtimeAdmissionLimits,
+};
+pub use dedup::{DedupStats, EventDeduplicator};
+pub use degradation::{DegradationSnapshot, RealtimeDegradationState};
 pub use event_store::{
-    IRealtimeEventStore, InMemoryRealtimeEventStore, RealtimeEvent, RealtimeEventStoreLimits,
-    ResumeFrame, ResumeRequest,
+    IRealtimeEventStore, InMemoryRealtimeEventStore, RealtimeEvent, RealtimeEventStoreByteLimits,
+    RealtimeEventStoreLimits, ResumeFrame, ResumeRequest,
 };
 pub use fanout::{validate_reserved_event_handlers, RealtimeFanoutEvent, RealtimeUserFanoutEvent};
+pub use frame::{RealtimeFrame, RealtimeSeqTracker};
 pub use metrics::{RealtimeMetrics, RealtimeMetricsSnapshot};
 pub use presence::{
     IOnlinePresence, InMemoryOnlinePresence, OnlinePresenceLimits, PresenceMember, PresenceScope,

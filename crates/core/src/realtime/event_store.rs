@@ -127,11 +127,54 @@ impl Default for RealtimeEventStoreLimits {
     }
 }
 
+/// Retention bounds for [`InMemoryRealtimeEventStore`], adding a per-subscription
+/// byte budget on top of the existing count and age bounds.
+///
+/// This is a separate type because the existing public
+/// [`RealtimeEventStoreLimits`] struct gains no fields in 2.x (additive rule).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RealtimeEventStoreByteLimits {
+    /// Maximum retained events per subscription (oldest evicted first).
+    pub max_events_per_subscription: usize,
+    /// Maximum retained payload bytes per subscription (`0` = no byte bound).
+    pub max_bytes_per_subscription: usize,
+    /// Maximum age of a retained event (`None` = no age bound).
+    pub max_age: Option<Duration>,
+}
+
+impl Default for RealtimeEventStoreByteLimits {
+    /// 1024 events per subscription, no byte or age bound: matches the historical
+    /// [`RealtimeEventStoreLimits`] default.
+    fn default() -> Self {
+        Self {
+            max_events_per_subscription: 1024,
+            max_bytes_per_subscription: 0,
+            max_age: None,
+        }
+    }
+}
+
+impl RealtimeEventStoreByteLimits {
+    /// Build byte limits from the existing count/age limits plus a byte budget.
+    pub fn from_limits(
+        limits: RealtimeEventStoreLimits,
+        max_bytes_per_subscription: usize,
+    ) -> Self {
+        Self {
+            max_events_per_subscription: limits.max_events_per_subscription,
+            max_bytes_per_subscription,
+            max_age: limits.max_age,
+        }
+    }
+}
+
 #[derive(Default)]
 struct SubscriptionLog {
     events: VecDeque<RealtimeEvent>,
     /// Highest id evicted by retention (0 = nothing evicted).
     evicted_through: u64,
+    /// Sum of retained payload bytes in this log.
+    total_bytes: usize,
 }
 
 /// Process-local [`IRealtimeEventStore`].
@@ -145,8 +188,12 @@ struct SubscriptionLog {
 /// store (the port exists for exactly that).
 pub struct InMemoryRealtimeEventStore {
     limits: RealtimeEventStoreLimits,
+    /// Per-subscription byte budget (`0` = no byte bound).
+    byte_budget: usize,
     state: Mutex<HashMap<String, SubscriptionLog>>,
     next_id: AtomicU64,
+    pruned_events: AtomicU64,
+    pruned_bytes: AtomicU64,
 }
 
 impl Default for InMemoryRealtimeEventStore {
@@ -156,23 +203,55 @@ impl Default for InMemoryRealtimeEventStore {
 }
 
 impl InMemoryRealtimeEventStore {
-    /// New store with `limits`.
+    /// New store with the existing count/age limits (no byte bound).
     pub fn new(limits: RealtimeEventStoreLimits) -> Self {
         Self {
             limits,
+            byte_budget: 0,
             state: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
+            pruned_events: AtomicU64::new(0),
+            pruned_bytes: AtomicU64::new(0),
         }
     }
 
-    /// Retention bounds.
+    /// New store with explicit count, byte and age retention bounds.
+    pub fn new_with_byte_limits(limits: RealtimeEventStoreByteLimits) -> Self {
+        Self {
+            limits: RealtimeEventStoreLimits {
+                max_events_per_subscription: limits.max_events_per_subscription,
+                max_age: limits.max_age,
+            },
+            byte_budget: limits.max_bytes_per_subscription,
+            state: Mutex::new(HashMap::new()),
+            next_id: AtomicU64::new(1),
+            pruned_events: AtomicU64::new(0),
+            pruned_bytes: AtomicU64::new(0),
+        }
+    }
+
+    /// Retention bounds (count and age).
     pub fn limits(&self) -> &RealtimeEventStoreLimits {
         &self.limits
+    }
+
+    /// Per-subscription byte budget (`0` = no byte bound).
+    pub fn byte_budget(&self) -> usize {
+        self.byte_budget
     }
 
     /// Number of subscriptions currently tracked (diagnostics/tests).
     pub fn subscription_count(&self) -> usize {
         self.lock().len()
+    }
+
+    /// Retention pruning counters: `(events_evicted, bytes_evicted)` since the
+    /// store was created. Counters are cumulative, not a snapshot of the log.
+    pub fn prune_stats(&self) -> (u64, u64) {
+        (
+            self.pruned_events.load(Ordering::Relaxed),
+            self.pruned_bytes.load(Ordering::Relaxed),
+        )
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, SubscriptionLog>> {
@@ -182,22 +261,42 @@ impl InMemoryRealtimeEventStore {
     }
 
     /// Drop events that exceed the retention bounds, recording the highest
-    /// evicted id per subscription.
-    fn prune(log: &mut SubscriptionLog, limits: &RealtimeEventStoreLimits, now_unix_secs: u64) {
-        if let Some(max_age) = limits.max_age {
+    /// evicted id per subscription and accumulating the pruning counters.
+    fn prune(&self, log: &mut SubscriptionLog, now_unix_secs: u64) {
+        if let Some(max_age) = self.limits.max_age {
             let max_age = max_age.as_secs();
             while let Some(front) = log.events.front() {
                 if now_unix_secs.saturating_sub(front.created_at_unix_secs) > max_age {
                     let evicted = log.events.pop_front().expect("front exists");
                     log.evicted_through = log.evicted_through.max(evicted.event_id);
+                    let bytes = evicted.payload.len();
+                    log.total_bytes = log.total_bytes.saturating_sub(bytes);
+                    self.pruned_events.fetch_add(1, Ordering::Relaxed);
+                    self.pruned_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
                 } else {
                     break;
                 }
             }
         }
-        while log.events.len() > limits.max_events_per_subscription {
+        while log.events.len() > self.limits.max_events_per_subscription {
             let evicted = log.events.pop_front().expect("overflow");
             log.evicted_through = log.evicted_through.max(evicted.event_id);
+            let bytes = evicted.payload.len();
+            log.total_bytes = log.total_bytes.saturating_sub(bytes);
+            self.pruned_events.fetch_add(1, Ordering::Relaxed);
+            self.pruned_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+        }
+        if self.byte_budget > 0 {
+            while log.total_bytes > self.byte_budget {
+                let Some(evicted) = log.events.pop_front() else {
+                    break;
+                };
+                log.evicted_through = log.evicted_through.max(evicted.event_id);
+                let bytes = evicted.payload.len();
+                log.total_bytes = log.total_bytes.saturating_sub(bytes);
+                self.pruned_events.fetch_add(1, Ordering::Relaxed);
+                self.pruned_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+            }
         }
     }
 
@@ -210,10 +309,12 @@ impl InMemoryRealtimeEventStore {
             created_at_unix_secs: unix_now_secs(),
         };
         let now = event.created_at_unix_secs;
+        let payload_bytes = event.payload.len();
         let mut state = self.lock();
         let log = state.entry(subscription.to_string()).or_default();
+        log.total_bytes = log.total_bytes.saturating_add(payload_bytes);
         log.events.push_back(event.clone());
-        Self::prune(log, &self.limits, now);
+        self.prune(log, now);
         event
     }
 }
@@ -229,7 +330,7 @@ impl IRealtimeEventStore for InMemoryRealtimeEventStore {
         let now = unix_now_secs();
         let mut state = self.lock();
         let log = state.entry(request.subscription.clone()).or_default();
-        Self::prune(log, &self.limits, now);
+        self.prune(log, now);
 
         // A cursor ahead of everything this store ever assigned means the
         // client's state came from another store/instance epoch: it can never
@@ -269,7 +370,7 @@ impl IRealtimeEventStore for InMemoryRealtimeEventStore {
     async fn latest_cursor(&self, subscription: &str) -> u64 {
         let mut state = self.lock();
         let log = state.entry(subscription.to_string()).or_default();
-        Self::prune(log, &self.limits, unix_now_secs());
+        self.prune(log, unix_now_secs());
         log.events
             .back()
             .map(|event| event.event_id)
@@ -425,5 +526,38 @@ mod tests {
             .await
             .expect("resume");
         assert!(frame.events.len() <= 1);
+    }
+
+    #[tokio::test]
+    async fn byte_bound_evicts_oldest_and_records_prune_counters() {
+        // Payloads "one"/"two"/"three" are 3/3/5 bytes; a 6-byte budget keeps
+        // at most two short events.
+        let limits = RealtimeEventStoreByteLimits {
+            max_events_per_subscription: 16,
+            max_bytes_per_subscription: 6,
+            max_age: None,
+        };
+        let store = InMemoryRealtimeEventStore::new_with_byte_limits(limits);
+        let one = store.append("room-1", "one".into()).await.expect("append");
+        store.append("room-1", "two".into()).await.expect("append");
+        let third = store
+            .append("room-1", "three".into())
+            .await
+            .expect("append");
+
+        let frame = store
+            .resume(ResumeRequest::new("room-1", None))
+            .await
+            .expect("resume");
+        assert!(frame.truncated, "the evicted prefix is a gap");
+        let payloads: Vec<&str> = frame.events.iter().map(|e| e.payload.as_str()).collect();
+        assert!(payloads.contains(&"two") || payloads.contains(&"three"));
+        assert!(!payloads.contains(&"one"));
+
+        let (evicted_events, evicted_bytes) = store.prune_stats();
+        assert!(evicted_events >= 1);
+        assert!(evicted_bytes >= one.payload.len() as u64);
+        // The retained cursor still advances monotonically.
+        assert_eq!(frame.next_cursor, third.event_id);
     }
 }

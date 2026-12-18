@@ -3,6 +3,79 @@
 All notable changes to **rust-webx** are documented in this file.
 
 
+## [Unreleased] — 实时集群：帧信封 / 节点去重 / 续传裁剪 / 准入 / 降级（W-10）
+
+### English
+
+**Realtime cluster: live frame envelope, node-local LRU dedupe, byte-bounded resume log,
+admission control and shared-backend degradation state (additive, default-off, no new
+transport/SHM/RPC/dependency).**
+
+- **Live frame envelope.** New `RealtimeFrame` carries `event_id` / `room` / `seq` / `kind` /
+  `tenant` / `payload` / `schema_version`. Missing additive fields decode to defaults and unknown
+  future fields are ignored. `RealtimeSeqTracker` allocates a strictly monotonic `(room, tenant)`
+  sequence that saturates at `u64::MAX` instead of wrapping; `follows(last)` lets a client detect a
+  gap and re-sync from state.
+- **Node-local LRU dedupe.** `EventDeduplicator` keeps a bounded LRU of recently seen `event_id`s:
+  capacity is clamped to at least one, oldest-first eviction runs under a short bookkeeping lock, and
+  counters (`inserted` / `duplicates` / `evicted`) are low-cardinality — no per-room or per-tenant
+  label. Cross-node duplicates remain the application's idempotence contract (at-least-once).
+- **Resume log retention.** `RealtimeEventStoreByteLimits` bounds each subscription by event count,
+  payload bytes and age; eviction accumulates `pruned_events` / `pruned_bytes` counters. Gap
+  reporting reuses the existing `ResumeFrame::truncated`: an evicted prefix, a cursor ahead of the
+  log, or an age-window drop all surface as a gap rather than a silent drop.
+- **Admission control.** `RealtimeAdmissionLimits` + `RealtimeAdmissionController` enforce per-tenant
+  and per-user connection quotas and a per-peer one-second handshake rate limit before the `101`
+  upgrade. Quota exhaustion answers `403`; the handshake limit answers `429`. The slot is released
+  when the session ends. Every dimension defaults to `0` (unlimited), so a host that does not call
+  `use_realtime_admission` keeps its previous behavior exactly.
+- **Slow consumers.** The existing bounded outbound queue and `BackpressurePolicy` (Drop / Disconnect)
+  are unchanged; admission stops a flood from pinning writer tasks or queue memory before a session
+  exists.
+- **Close codes and drain.** Revocation keeps close `1008` (`SessionRevoked`); node drain keeps
+  close `1001` (`ServerShutdown`) with the existing writer flush grace. No new `CloseReason` variant
+  was added; reconnect hints travel on the existing reason / control frame.
+- **Degradation state.** `RealtimeDegradationState` records online/offline, the first degradation
+  timestamp and the last error. The new `DegradedRedisRealtimeEventStore` wraps the existing store
+  with this state: a successful `append`/`resume` marks the backend online, a failure marks it offline
+  and maps the error to `503`. The underlying store behaves exactly as before when unwrapped.
+- **Compatibility.** No new third-party dependency and no new transport. Existing public structs
+  gained no fields, existing public enums gained no variants, and the default runtime path keeps its
+  exact previous behavior. Redis live integration tests are gated behind `WEBX_REDIS_URL` and were not
+  run against a real Redis in this iteration; the offline degradation path is exercised with an
+  unreachable-port fake connection. See `docs/design/realtime-cluster-w10.md`.
+
+### 简体中文
+
+**实时集群：live 帧信封、节点 LRU 去重、字节有界续传日志、准入控制与共享后端降级状态（全部加性、
+默认关闭；不新增传输/SHM/RPC/依赖）。**
+
+- **live 帧信封。** 新增 `RealtimeFrame`，携带 `event_id` / `room` / `seq` / `kind` / `tenant` /
+  `payload` / `schema_version`；缺省加性字段按默认解码，未知未来字段被忽略。`RealtimeSeqTracker`
+  按 `(room, tenant)` 分配严格单调序号，在 `u64::MAX` 饱和而非回绕；`follows(last)` 供客户端识别
+  缺口并从状态重同步。
+- **节点 LRU 去重。** `EventDeduplicator` 以有界 LRU 缓存近期 `event_id`：容量下限钳到 1，最久
+  未用淘汰在短记账锁内完成；计数器（inserted/duplicates/evicted）低基数，不按房间或租户打标签。
+  跨节点重复仍是应用幂等契约（至少一次投递）。
+- **续传日志裁剪。** `RealtimeEventStoreByteLimits` 按事件数、字节数、年龄约束每订阅；淘汰累计
+  `pruned_events / pruned_bytes` 计数。缺口判定复用既有 `ResumeFrame::truncated`：被淘汰前缀、
+  领先日志的游标、年龄窗口丢弃都报告为缺口，而非静默丢帧。
+- **准入控制。** `RealtimeAdmissionLimits` + `RealtimeAdmissionController` 在 `101` 升级前执行
+  每租户 / 每用户连接配额与每对端 1 秒握手限速；配额耗尽回答 `403`，握手超限回答 `429`，会话结束
+  释放槽位。三个维度默认全 `0`（不限），未调用 `use_realtime_admission` 的主机行为与此前完全一致。
+- **慢消费者。** 既有界出站队列与 `BackpressurePolicy`（Drop / Disconnect）保持不变；准入在会话
+  建立前拦截洪水，避免占住 writer 任务或队列内存。
+- **关闭码与排空。** 撤销保持关闭 `1008`（`SessionRevoked`）；节点 drain 保持关闭 `1001`
+  （`ServerShutdown`），带既有 writer 刷出宽限。未新增 `CloseReason` 变体；重连提示由既有 reason /
+  控制帧承载。
+- **降级状态。** `RealtimeDegradationState` 记录在线/离线、首个降级时间戳与末错误。新增
+  `DegradedRedisRealtimeEventStore` 包装既有存储并挂载该状态：`append`/`resume` 成功置在线，
+  失败置离线并把错误映射为 `503`；未包装降级状态的底层存储行为与此前一致。
+- **兼容性。** 未新增第三方依赖、未引入新传输。既有公开 struct 未加字段、既有公开 enum 未加变体，
+  默认运行路径行为完全不变。Redis 活集成测试由 `WEBX_REDIS_URL` 门控，本迭代未连真实 Redis 运行；
+  离线降级路径用不可达端口的 fake 连接验证。详见 `docs/design/realtime-cluster-w10.md`。
+
+>>>>>>> 672260e (feat(realtime): W-10 cluster frame envelope, dedupe, resume trimming, admission and degradation)
 ## [Unreleased] — AI 聚合域 Redis 配额平面（W-11）
 
 ### English
@@ -67,6 +140,7 @@ All notable changes to **rust-webx** are documented in this file.
   enum 未加变体，默认运行路径行为不变；Redis 未被引入 `ai-core`。Redis 活集成测试由
   `WEBX_REDIS_URL` 门控，本迭代未连真实 Redis 运行。详见
   `docs/design/ai-redis-quota.md`。
+=======
 
 ## [Unreleased] — 协调平面：限流 / 原子预算 / fencing / 选主 / SingleFlight（W-08 / W-09）
 

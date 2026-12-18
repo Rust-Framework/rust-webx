@@ -46,7 +46,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use webx_core::error::{Error, Result};
-use webx_core::realtime::{IRealtimeEventStore, RealtimeEvent, ResumeFrame, ResumeRequest};
+use webx_core::realtime::{
+    DegradationSnapshot, IRealtimeEventStore, RealtimeDegradationState, RealtimeEvent, ResumeFrame,
+    ResumeRequest,
+};
 use webx_core::time::{IClock, SystemClock};
 
 use crate::connection::{transport_error, RedisConnection};
@@ -336,7 +339,7 @@ impl IRealtimeEventStore for RedisRealtimeEventStore {
             tracing::warn!("latest_cursor called with an empty subscription");
             return 0;
         }
-        let Ok(mut connection) = self.connection.manager().await else {
+        let Ok(mut connection) = self.manager().await else {
             tracing::warn!(subscription, "redis unavailable; latest_cursor returns 0");
             return 0;
         };
@@ -360,6 +363,63 @@ impl IRealtimeEventStore for RedisRealtimeEventStore {
                 0
             }
         }
+    }
+}
+
+/// Wraps a [`RedisRealtimeEventStore`] and tracks shared-backend health in a
+/// [`RealtimeDegradationState`].
+///
+/// This is a separate type rather than a field on the existing store so the
+/// 2.x public struct stays field-stable. A successful `append`/`resume` marks
+/// the backend online and clears the last error; a failure marks it offline and
+/// records the message. `latest_cursor` is best-effort and delegates to the
+/// inner store without mutating the health state.
+pub struct DegradedRedisRealtimeEventStore {
+    inner: RedisRealtimeEventStore,
+    state: Arc<RealtimeDegradationState>,
+}
+
+impl DegradedRedisRealtimeEventStore {
+    /// Wrap an existing store with a shared degradation-state holder.
+    pub fn new(inner: RedisRealtimeEventStore, state: Arc<RealtimeDegradationState>) -> Self {
+        Self { inner, state }
+    }
+
+    /// Snapshot of the shared-backend degradation state.
+    pub fn degradation_snapshot(&self) -> DegradationSnapshot {
+        self.state.snapshot()
+    }
+
+    fn record<T>(&self, result: &Result<T>) {
+        match result {
+            Ok(_) => self.state.mark_online(),
+            Err(error) => {
+                let message = error
+                    .public_detail()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| error.code().to_string());
+                self.state.mark_offline(message);
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl IRealtimeEventStore for DegradedRedisRealtimeEventStore {
+    async fn append(&self, subscription: &str, payload: String) -> Result<RealtimeEvent> {
+        let result = self.inner.append(subscription, payload).await;
+        self.record(&result);
+        result
+    }
+
+    async fn resume(&self, request: ResumeRequest) -> Result<ResumeFrame> {
+        let result = self.inner.resume(request).await;
+        self.record(&result);
+        result
+    }
+
+    async fn latest_cursor(&self, subscription: &str) -> u64 {
+        self.inner.latest_cursor(subscription).await
     }
 }
 
@@ -859,5 +919,34 @@ mod tests {
             .expect_err("an empty subscription cannot address a log");
         assert_eq!(resume_error.status_code(), 400);
         assert_eq!(store.latest_cursor("").await, 0);
+    }
+
+    /// Offline fake test: the connection points at an unreachable port, so no
+    /// real Redis is needed. The store must fail predictably and record the
+    /// backend as degraded rather than panic or silently drop events.
+    #[tokio::test]
+    async fn unreachable_backend_is_recorded_offline_without_panicking() {
+        let state = Arc::new(RealtimeDegradationState::new());
+        let inner = RedisRealtimeEventStore::new(test_connection());
+        let store = DegradedRedisRealtimeEventStore::new(inner, Arc::clone(&state));
+        assert!(state.is_online());
+
+        let append_error = store
+            .append("room-1", "payload".to_string())
+            .await
+            .expect_err("the backend is unreachable");
+        assert_eq!(append_error.status_code(), 503);
+
+        let snapshot = store.degradation_snapshot();
+        assert!(!snapshot.online);
+        assert!(snapshot.last_error.is_some());
+        assert!(snapshot.degraded_since_unix_secs > 0);
+
+        let resume = store.resume(ResumeRequest::new("room-1", None)).await;
+        assert!(
+            resume.is_err(),
+            "resume must fail predictably while offline"
+        );
+        assert_eq!(store.latest_cursor("room-1").await, 0);
     }
 }

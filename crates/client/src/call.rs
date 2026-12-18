@@ -33,7 +33,8 @@ use thiserror::Error;
 use webx_core::error::{default_code_for_status, status_is_retryable, Error, ErrorKind};
 use webx_core::metrics::IMeter;
 use webx_core::resilience::{
-    Bulkhead, CircuitBreaker, CircuitBreakerPolicy, CircuitState, RetryClass, RetryPolicy,
+    parse_retry_after, Bulkhead, CircuitBreaker, CircuitBreakerPolicy, CircuitState, RetryClass,
+    RetryPolicy,
 };
 use webx_core::time::{RequestBudget, X_WEBX_ATTEMPT, X_WEBX_DEADLINE_MS};
 
@@ -208,9 +209,7 @@ impl CallError {
             } => *retryable && matches!(status, 408 | 425 | 429 | 502 | 503 | 504),
             Self::Transport { kind, .. } => matches!(
                 kind,
-                TransportErrorKind::Connect
-                    | TransportErrorKind::Timeout
-                    | TransportErrorKind::Reset
+                TransportErrorKind::Connect | TransportErrorKind::Timeout
             ),
             Self::Overloaded { .. } => true,
             Self::BudgetExhausted | Self::Cancelled | Self::Decode(_) => false,
@@ -616,21 +615,13 @@ impl PolicyHttpClient {
                 None => template.take().expect("streaming request present"),
             };
             let mut attempt_request = attempt_request.header(X_WEBX_ATTEMPT, attempt.to_string());
-            if let Some(budget) = attempt_request.request_budget() {
-                match budget.remaining() {
-                    Some(remaining) => {
-                        if remaining.is_zero() {
-                            self.breaker.release_probe(&self.name);
-                            return Err((CallError::BudgetExhausted, attempt));
-                        }
-                        let millis = remaining.as_millis().min(u128::from(u64::MAX)) as u64;
-                        attempt_request =
-                            attempt_request.header(X_WEBX_DEADLINE_MS, millis.to_string());
-                    }
-                    None => {
-                        attempt_request = attempt_request.header(X_WEBX_DEADLINE_MS, "0");
-                    }
+            if let Some(remaining) = attempt_request.request_budget().and_then(|b| b.remaining()) {
+                if remaining.is_zero() {
+                    self.breaker.release_probe(&self.name);
+                    return Err((CallError::BudgetExhausted, attempt));
                 }
+                let millis = remaining.as_millis().min(u128::from(u64::MAX)) as u64;
+                attempt_request = attempt_request.header(X_WEBX_DEADLINE_MS, millis.to_string());
             }
 
             let result = self.inner.execute(attempt_request).await;
@@ -660,7 +651,11 @@ impl PolicyHttpClient {
                 && self.policy.retry.can_retry(attempt as usize);
 
             if can_retry && self.retry_budget.try_take() {
-                let delay = self.policy.retry.delay(attempt as usize, retry_hint);
+                // The upstream hint never overrides our own backoff cap: a
+                // malicious or misconfigured `Retry-After` cannot pin the task
+                // on an unbounded sleep. The remaining budget is checked below.
+                let hint = retry_hint.map(|hint| hint.min(self.policy.retry.max_delay()));
+                let delay = self.policy.retry.delay(attempt as usize, hint);
                 if let Some(budget) = request_budget_of(&template) {
                     if let Some(remaining) = budget.remaining() {
                         if remaining <= delay {
@@ -735,7 +730,7 @@ fn response_retryable(status: u16, retry_on: RetryClass) -> bool {
 
 fn retry_after_hint(response: &OutboundResponse) -> Option<Duration> {
     let value = response.headers.get("retry-after")?.to_str().ok()?.trim();
-    value.parse::<u64>().ok().map(Duration::from_secs)
+    parse_retry_after(value)
 }
 
 fn breaker_counts_failure(error: &CallError) -> bool {

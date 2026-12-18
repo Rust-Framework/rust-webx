@@ -22,6 +22,81 @@ pub trait Retryable {
     fn is_retryable(&self) -> bool;
 }
 
+/// Month abbreviations as they appear in RFC 1123 HTTP dates.
+const HTTP_DATE_MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// Convert a civil date to a proleptic-Gregorian day count (Howard Hinnant's
+/// `days_from_civil`).
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = year - if month <= 2 { 1 } else { 0 };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let day_of_year = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146097 + day_of_era - 719_468
+}
+
+/// Parse an RFC 1123 HTTP date (`Sun, 06 Nov 1994 08:49:37 GMT`) into Unix
+/// epoch seconds. Returns `None` when the shape or any field is invalid.
+fn http_date_to_epoch_seconds(value: &str) -> Option<u64> {
+    let tokens: Vec<&str> = value
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|token| !token.is_empty())
+        .collect();
+    // RFC 1123: weekday, day, month, year, HH:MM:SS, zone. A weekday token is
+    // optional here; tolerate both five- and six-token shapes.
+    let (day, month, year, time) = match tokens.len() {
+        6 => (tokens[1], tokens[2], tokens[3], tokens[4]),
+        5 => (tokens[0], tokens[1], tokens[2], tokens[3]),
+        _ => return None,
+    };
+    let day: u32 = day.parse().ok()?;
+    let year: i64 = year.parse().ok()?;
+    let month = HTTP_DATE_MONTHS
+        .iter()
+        .position(|candidate| *candidate == month)?;
+    let month = month as u32 + 1;
+    let mut time_parts = time.split(':');
+    let hour: u32 = time_parts.next()?.parse().ok()?;
+    let minute: u32 = time_parts.next()?.parse().ok()?;
+    let second: u32 = time_parts.next()?.parse().ok()?;
+
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour >= 24
+        || minute >= 60
+        || second >= 60
+    {
+        return None;
+    }
+
+    let days = days_from_civil(year, month as i64, day as i64);
+    let seconds = days * 86_400 + hour as i64 * 3_600 + minute as i64 * 60 + second as i64;
+    u64::try_from(seconds).ok()
+}
+
+/// Parse a `Retry-After` header value (RFC 9110 §10.2.3): either an integer
+/// number of delta-seconds, or an HTTP-date.
+///
+/// A date in the past resolves to a zero wait. Malformed or unrecognized
+/// values return `None` so the caller falls back to its computed backoff.
+/// Parsers are kept std-only; the produced `Duration` is still bounded by the
+/// caller's backoff cap and remaining budget before any sleep.
+pub fn parse_retry_after(value: &str) -> Option<Duration> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(seconds) = trimmed.parse::<u64>() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let epoch_seconds = http_date_to_epoch_seconds(trimmed)?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+    Some(Duration::from_secs(epoch_seconds.saturating_sub(now)))
+}
+
 impl Retryable for bool {
     fn is_retryable(&self) -> bool {
         *self
@@ -712,6 +787,20 @@ mod tests {
         assert!(!policy.should_retry(2, &true));
         assert!(!policy.should_retry(1, &false));
         assert_eq!(RetryPolicy::outbound_default().max_attempts(), 1);
+    }
+
+    #[test]
+    fn retry_after_parses_delta_seconds_and_http_dates() {
+        assert_eq!(parse_retry_after("120"), Some(Duration::from_secs(120)));
+        // RFC 1123 date in the past resolves to a zero wait.
+        assert_eq!(
+            parse_retry_after("Sun, 06 Nov 1994 08:49:37 GMT"),
+            Some(Duration::ZERO)
+        );
+        // Malformed / unrecognized values fall back to computed backoff.
+        assert_eq!(parse_retry_after(""), None);
+        assert_eq!(parse_retry_after("not-a-date"), None);
+        assert_eq!(parse_retry_after("300.5"), None);
     }
 
     #[test]

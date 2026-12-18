@@ -98,6 +98,25 @@ async fn handle(
                 .body(full(Bytes::from_static(b"down")))
                 .expect("response builds"))
         }
+        "/retry_after_big" => {
+            state.status_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Response::builder()
+                .status(429)
+                .header("retry-after", "3600")
+                .body(full(Bytes::from_static(b"slow down")))
+                .expect("response builds"))
+        }
+        "/teapot" => Ok(Response::builder()
+            .status(418)
+            .body(full(Bytes::from_static(b"brew")))
+            .expect("response builds")),
+        "/stream503" => {
+            state.status_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Response::builder()
+                .status(503)
+                .body(full(Bytes::from_static(b"down")))
+                .expect("response builds"))
+        }
         "/problem" => Ok(Response::builder()
             .status(409)
             .header("content-type", "application/problem+json")
@@ -426,5 +445,74 @@ async fn metrics_record_outcome_attempts_duration_and_gauges() {
         meter.gauge_value("webx_client_retry_budget_remaining", &[("client", "svc")]),
         10.0,
         "100% retry budget starts with its full ten-token burst"
+    );
+}
+
+#[tokio::test]
+async fn oversized_retry_after_is_clamped_to_the_backoff_cap() {
+    let (base, state) = spawn_app().await;
+    let mut policy = retrying_policy(2);
+    policy.retry = policy
+        .retry
+        .with_base_delay(Duration::from_millis(1))
+        .with_max_delay(Duration::from_millis(2));
+    let client = PolicyHttpClient::new(http_client(base), policy);
+
+    let started = Instant::now();
+    let error = client
+        .call(webx_client::OutboundRequest::get("/retry_after_big").idempotency(Idempotency::Safe))
+        .await
+        .expect_err("429 after the single bounded retry");
+    assert!(matches!(error, CallError::Status { status: 429, .. }));
+    // The upstream hints one hour; the clamp must keep the wait at ~2 ms.
+    assert!(
+        started.elapsed() < Duration::from_millis(200),
+        "an oversized Retry-After must not sleep for the hinted hour"
+    );
+    assert_eq!(
+        state.status_calls.load(Ordering::SeqCst),
+        2,
+        "one bounded retry still happened"
+    );
+}
+
+#[tokio::test]
+async fn non_retryable_4xx_is_not_retried() {
+    let (base, state) = spawn_app().await;
+    let client = PolicyHttpClient::new(http_client(base), retrying_policy(3));
+
+    let error = client
+        .call(webx_client::OutboundRequest::get("/teapot"))
+        .await
+        .expect_err("418 maps to an error");
+    assert!(matches!(
+        error,
+        CallError::Status {
+            status: 418,
+            retryable: false,
+            ..
+        }
+    ));
+    assert_eq!(state.seen().len(), 1, "418 is not retried");
+}
+
+#[tokio::test]
+async fn streaming_body_is_not_retried() {
+    let (base, state) = spawn_app().await;
+    let client = PolicyHttpClient::new(http_client(base), retrying_policy(3));
+
+    let stream = futures_util::stream::once(async {
+        Ok::<Bytes, webx_client::HttpClientError>(Bytes::from_static(b"{}"))
+    });
+    let request = webx_client::OutboundRequest::post("/stream503")
+        .body_stream(stream)
+        .idempotency(Idempotency::Safe);
+
+    let error = client.call(request).await.expect_err("503 once");
+    assert!(matches!(error, CallError::Status { status: 503, .. }));
+    assert_eq!(
+        state.status_calls.load(Ordering::SeqCst),
+        1,
+        "a non-replayable streamed body must not be retried"
     );
 }

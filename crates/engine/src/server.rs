@@ -696,6 +696,12 @@ pub(crate) mod connection {
     use crate::router::RouteTarget;
     use crate::shared::{ActiveStreamGuard, Shared};
 
+    /// Absolute sanity ceiling for a propagated deadline header: a malformed or
+    /// malicious hop cannot pin an unbounded wait on an oversized value. The
+    /// configured server timeout still tightens this further; the header only
+    /// ever shrinks the budget.
+    const HEADER_DEADLINE_CEILING: Duration = Duration::from_secs(24 * 60 * 60);
+
     /// Compute one request's end-to-end budget.
     ///
     /// The configured server timeout is the ceiling. A propagated
@@ -712,7 +718,8 @@ pub(crate) mod connection {
         };
         if peer_is_loopback {
             if let Some(ms) = deadline_header.and_then(|value| value.trim().parse::<u64>().ok()) {
-                budget = budget.min(RequestBudget::after(Duration::from_millis(ms)));
+                let header_deadline = Duration::from_millis(ms).min(HEADER_DEADLINE_CEILING);
+                budget = budget.min(RequestBudget::after(header_deadline));
             }
         }
         budget
@@ -1166,6 +1173,18 @@ mod tests {
         assert!(invalid.remaining().expect("deadline") > Duration::from_millis(1_000));
         let absent = compute_request_budget(None, true, None);
         assert_eq!(absent, RequestBudget::unlimited());
+    }
+
+    #[test]
+    fn oversized_inbound_deadline_header_is_clamped_and_does_not_panic() {
+        // Unlimited configured timeout; a loopback hop supplies a huge value.
+        let bounded = compute_request_budget(None, true, Some("18446744073709551615"));
+        let remaining = bounded.remaining().expect("clamped to the header ceiling");
+        assert!(remaining <= Duration::from_secs(24 * 60 * 60));
+
+        // Zero milliseconds from an internal hop yields an expired budget.
+        let expired = compute_request_budget(None, true, Some("0"));
+        assert!(expired.is_expired());
     }
 
     #[test]

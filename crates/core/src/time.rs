@@ -149,10 +149,12 @@ impl RequestBudget {
 
     /// A budget starting now that expires after `timeout`.
     ///
-    /// A zero timeout yields an already-expired budget.
+    /// A zero timeout yields an already-expired budget. An unrepresentable
+    /// (overflowing) deadline saturates to "expired now" instead of panicking.
     pub fn after(timeout: Duration) -> Self {
+        let now = Instant::now();
         Self {
-            deadline: Some(Instant::now() + timeout),
+            deadline: Some(now.checked_add(timeout).unwrap_or(now)),
         }
     }
 
@@ -297,6 +299,16 @@ mod tests {
             )
             .expect_err("expired budget cannot start a call");
         assert!(matches!(error, BudgetError::Insufficient { .. }));
+    }
+
+    #[test]
+    fn an_overflowing_deadline_saturates_instead_of_panicking() {
+        let budget = RequestBudget::after(Duration::from_secs(u64::MAX));
+        assert!(
+            budget.is_expired(),
+            "saturating to now means the budget is exhausted"
+        );
+        assert_eq!(budget.remaining(), Some(Duration::ZERO));
     }
 
     #[test]

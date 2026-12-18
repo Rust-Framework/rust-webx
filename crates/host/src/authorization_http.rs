@@ -137,6 +137,13 @@ pub struct SecretBearerSource {
     pub provider: Arc<dyn ISecretStore>,
 }
 
+// The provider is a plain configuration handle owned by the host; it never
+// holds unwind-captured state. Implementing the auto traits here keeps the
+// enclosing `AuthorizationHttpConfig` unwind-safe for existing callers (2.x
+// source compatibility).
+impl std::panic::UnwindSafe for SecretBearerSource {}
+impl std::panic::RefUnwindSafe for SecretBearerSource {}
+
 impl fmt::Debug for SecretBearerSource {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -218,14 +225,6 @@ pub struct AuthorizationHttpConfig {
     /// Optional circuit-breaker policy; `None` (default) leaves the breaker
     /// disabled, preserving the previous behavior.
     pub breaker: Option<CircuitBreakerPolicy>,
-    /// Optional bounded retry policy for the idempotent read check.
-    ///
-    /// `None` (default) issues a single attempt and preserves the previous
-    /// behavior. When set, only the retryable failure classes in the policy
-    /// are retried under the attempt cap, backoff and retry-amplification
-    /// budget; `401`/`403`, a `Deny`, an open breaker, an unresolvable
-    /// credential, a malformed answer and an oversized body are never retried.
-    retry: Option<RetryPolicy>,
 }
 
 impl Default for AuthorizationHttpConfig {
@@ -244,7 +243,6 @@ impl Default for AuthorizationHttpConfig {
             fail_policy: FailPolicy::FailClosed,
             stale_window: DEFAULT_STALE_WINDOW,
             breaker: None,
-            retry: None,
         }
     }
 }
@@ -269,7 +267,6 @@ impl fmt::Debug for AuthorizationHttpConfig {
             .field("fail_policy", &self.fail_policy)
             .field("stale_window", &self.stale_window)
             .field("breaker", &self.breaker.as_ref().map(|_| "<policy>"))
-            .field("retry", &self.retry.as_ref().map(|_| "<policy>"))
             .finish()
     }
 }
@@ -368,23 +365,6 @@ impl AuthorizationHttpConfig {
     pub fn with_breaker_policy(mut self, policy: Option<CircuitBreakerPolicy>) -> Self {
         self.breaker = policy;
         self
-    }
-
-    /// Attach an optional bounded retry policy for the read check.
-    ///
-    /// `None` (default) keeps a single attempt. Only retryable classes are
-    /// retried; see [`AuthorizationHttpConfig::retry`].
-    pub fn with_retry_policy(mut self, policy: Option<RetryPolicy>) -> Self {
-        self.retry = policy;
-        self
-    }
-
-    /// The retryable failure classes of the configured policy; `NONE` when
-    /// retries are disabled (the default).
-    fn retry_on(&self) -> RetryClass {
-        self.retry
-            .map(|policy| policy.retry_on())
-            .unwrap_or(RetryClass::NONE)
     }
 }
 
@@ -561,6 +541,11 @@ pub struct HttpAuthorizationClient {
     meter: Option<Arc<dyn IMeter>>,
     /// Retry-amplification budget; `None` when retries are disabled.
     retry_budget: Option<RetryBudget>,
+    /// Optional bounded retry policy for the idempotent read check. Kept on
+    /// the client rather than `AuthorizationHttpConfig` so that adding retry
+    /// support does not make the public config struct unconstructible for
+    /// existing callers (2.x source compatibility).
+    retry: Option<RetryPolicy>,
     /// Additive rotating bearer snapshot; wins over the static/store source.
     rotating_bearer: Option<Arc<RotatingBearerSource>>,
 }
@@ -603,10 +588,6 @@ impl HttpAuthorizationClient {
             .breaker
             .as_ref()
             .map(|policy| CircuitBreaker::from_policy(*policy));
-        let retry_budget = config
-            .retry
-            .as_ref()
-            .map(|policy| RetryBudget::new(policy.retry_budget_percent()));
         Ok(Self {
             config,
             http,
@@ -615,9 +596,25 @@ impl HttpAuthorizationClient {
             flights: Mutex::new(HashMap::new()),
             breaker,
             meter: None,
-            retry_budget,
+            retry_budget: None,
+            retry: None,
             rotating_bearer: None,
         })
+    }
+
+    /// Attach an optional bounded retry policy for the read check.
+    ///
+    /// `None` (default) keeps a single attempt. When set, only the retryable
+    /// failure classes in the policy are retried under the attempt cap, backoff
+    /// and retry-amplification budget; `401`/`403`, a `Deny`, an open breaker,
+    /// an unresolvable credential, a malformed answer and an oversized body are
+    /// never retried.
+    pub fn with_retry_policy(mut self, policy: Option<RetryPolicy>) -> Self {
+        self.retry_budget = policy
+            .as_ref()
+            .map(|policy| RetryBudget::new(policy.retry_budget_percent()));
+        self.retry = policy;
+        self
     }
 
     /// Additive constructor: same fail-closed PDP client, but the bearer
@@ -895,7 +892,7 @@ impl HttpAuthorizationClient {
             }
         }
 
-        let policy = self.config.retry;
+        let policy = self.retry;
         let mut attempt: usize = 1;
         loop {
             let outcome = self.one_attempt(check).await;
@@ -905,7 +902,10 @@ impl HttpAuthorizationClient {
                     return Ok(decision);
                 }
                 Err(failure) => {
-                    let retry_on = self.config.retry_on();
+                    let retry_on = self
+                        .retry
+                        .map(|policy| policy.retry_on())
+                        .unwrap_or(RetryClass::NONE);
                     let retry = Self::wire_retryable(failure.wire, retry_on)
                         && policy
                             .map(|policy| policy.can_retry(attempt))

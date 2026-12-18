@@ -1,6 +1,6 @@
 # 红队审查记录 — W-14 可观测与审计 / D-04 启动报告
 
-> 基线：`9c4480a`，worktree `rust-webx-w14`，分支 `w14-observability-audit`。
+> 基线：`9c4480a`，分支 `w14-observability-audit`。
 > 审查轴：默认行为零变化、2.x 兼容性、秘密脱敏、指标基数、背压与失败路径、攻击面与残留风险。
 > 结论先列：指标契约化、`webx.outbound` span、baggage 白名单、有界审计队列与 D-04
 > 启动报告均为加性实现；默认路径行为与基线一致；秘密明文不进指标 / 日志 / 报告 / span。
@@ -22,7 +22,8 @@
   `is_sensitive_key`、`BaggageWhitelist`、`Baggage`、`ParsedBaggage`；
   `RequestContext` 增加 `baggage()` 访问器与 `run_with_trace_and_baggage` 作用域方法，
   旧 `run_with_trace` 委托为 None 兼容。
-- 既有公开 struct 未加公开字段；既有公开 enum 未加变体。`Host` 新增私有
+- 既有公开 struct 未加公开字段；既有公开 enum 未加变体。`RequestTracing` 仍只有原字段
+  `pub log_all`（baggage 白名单由新增 `RequestTracingWithBaggage` 承载），`Host` 新增私有
   `startup_report` 字段，经 `startup_report()` 只读访问。
 - 未新增第三方传输 / SHM / RPC；client 仅补 `tracing` 依赖（workspace 既有）。
 - dix 侧 D-04 模型与渲染已在 rust-dix main（commit `5293f20`）合并，本切片不修改 dix。

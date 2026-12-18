@@ -236,7 +236,7 @@ pub use webx_host::refresh::{
     RotateOutcome,
 };
 pub use webx_host::request_id::RequestIdMiddleware;
-pub use webx_host::request_tracing::RequestTracing;
+pub use webx_host::request_tracing::{RequestTracing, RequestTracingWithBaggage};
 pub use webx_host::router::Router;
 pub use webx_host::secret_protector::{protector_from_base64_keys, AesGcmSecretProtector};
 pub use webx_host::security_headers::SecurityHeadersMiddleware;

@@ -1,6 +1,6 @@
 # 设计与红队记录 — W-13 配置与密钥轮换 / W-03 mTLS 客户端证书热加载
 
-> 基线：`9c4480a`，worktree `rust-webx-w13`，分支 `w13-secrets-rotation`。
+> 基线：`9c4480a`，分支 `w13-secrets-rotation`。
 > 约束：2.x 公共 API 只加不改；既有公开 struct 不加字段；既有公开 enum 不加变体；
 > 默认行为不变（轮换能力 opt-in，静态密钥路径保持）；不新增传输 / SHM / RPC / 第三方依赖。
 > 结论先列：核心轮换原语、mTLS 证书热加载、PDP bearer 动态解析完成；JWT 签名密钥、

@@ -515,7 +515,7 @@ pub trait IHttpContext: IClaimsExt + Send {
     ///
     /// Hosts derive it from the request timeout (and, on trusted internal
     /// loopback hops only, from a propagated `X-Webx-Deadline-Ms`). The default
-    /// is [`RequestBudget::unlimited`] so alternative hosts and test contexts
+    /// is [`crate::time::RequestBudget::unlimited`] so alternative hosts and test contexts
     /// keep compiling and behave as before.
     fn budget(&self) -> crate::time::RequestBudget {
         crate::time::RequestBudget::unlimited()

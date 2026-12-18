@@ -2,14 +2,14 @@
 //! every framework-owned series.
 //!
 //! This table is the single source of truth for the `/metrics` documentation
-//! and the [`IMeter`] port. It is additive: new metrics append new entries;
+//! and the [`crate::metrics::IMeter`] port. It is additive: new metrics append new entries;
 //! renaming a series, changing a label or widening a label space is a breaking
 //! change. The contract tests in this module lock the names, label keys,
 //! bounded outcome enums and cardinality discipline so a later rename or a
 //! high-cardinality label cannot land silently.
 //!
 //! There is no second metrics system: application code records through the
-//! [`IMeter`] port; the built-in RED/connection/event/realtime signals are
+//! [`crate::metrics::IMeter`] port; the built-in RED/connection/event/realtime signals are
 //! rendered directly by the host `/metrics` endpoint.
 
 use crate::metrics::MetricKind;
@@ -17,7 +17,7 @@ use crate::metrics::MetricKind;
 /// Where a series is produced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MetricSource {
-    /// Emitted through the [`IMeter`] port (`MemoryMeter`/exporter implementations).
+    /// Emitted through the [`crate::metrics::IMeter`] port (`MemoryMeter`/exporter implementations).
     IMeter,
     /// Rendered directly by the host `/metrics` Prometheus endpoint.
     MetricsEndpoint,

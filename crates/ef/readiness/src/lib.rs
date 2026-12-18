@@ -2,7 +2,7 @@
 //!
 //! This adapter binds a migration gate to a database provider and migration set,
 //! and exposes it through the host's
-//! [`IReadinessContributor`](webx_host::health::IReadinessContributor) port. The
+//! [`IReadinessContributor`] port. The
 //! gate only evaluates readiness: it never applies migrations, blocks startup,
 //! or alters the schema. A not-ready gate fails `/health/ready` with `503`;
 //! liveness (`/health/live`) is unaffected.

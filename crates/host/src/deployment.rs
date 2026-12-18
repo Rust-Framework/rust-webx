@@ -1,6 +1,6 @@
 //! Deployment topology validation for the host.
 //!
-//! [`DeploymentSection`] declares whether the host runs standalone (single
+//! [`webx_core::config::DeploymentSection`] declares whether the host runs standalone (single
 //! process, single replica) or distributed (multiple processes / replicas).
 //! Standalone may use the framework's in-process defaults; a distributed
 //! deployment must wire shared cross-process adapters for the coordination
@@ -56,9 +56,9 @@ fn probe_advisory_lock(provider: &ServiceProvider) -> bool {
 /// Probe the built DI container for shared adapters required by a distributed
 /// deployment.
 ///
-/// Returns an empty list for [`DeploymentMode::Standalone`] (in-process
-/// defaults are valid). For [`DeploymentMode::Distributed`] /
-/// [`DeploymentMode::Kubernetes`] the returned list contains one entry per
+/// Returns an empty list for [`webx_core::config::DeploymentMode::Standalone`] (in-process
+/// defaults are valid). For [`webx_core::config::DeploymentMode::Distributed`] /
+/// [`webx_core::config::DeploymentMode::Kubernetes`] the returned list contains one entry per
 /// missing coordination port; the single operator-facing message names every
 /// missing adapter in that same entry.
 pub fn validate_deployment_adapters(

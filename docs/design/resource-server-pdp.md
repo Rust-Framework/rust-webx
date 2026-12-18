@@ -170,7 +170,7 @@ deadline：
 - **预算与退避**：令牌桶预算限制重试放大（成功后回补）；尝试次数受策略上限约束；退避按指数 + 可选抖动计算，
   当策略 `honor_retry_after` 开启时，上游 `Retry-After`（秒数或 HTTP 日期）优先于计算退避。
 - **失败不缓存**：任何失败都不进入决策缓存，下次检查重新请求；单飞只共享同一在飞结果，不缓存错误。
-- 策略经 `AuthorizationHttpConfig::with_retry_policy(Option<RetryPolicy>)` 注入；`None` 保持单次尝试。
+- 策略经 `HttpAuthorizationClient::with_retry_policy(Option<RetryPolicy>)` 注入；`None` 保持单次尝试。
 
 ## 3. 测试覆盖（离线 fake，不依赖外网）
 

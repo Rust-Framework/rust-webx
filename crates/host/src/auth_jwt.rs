@@ -1926,15 +1926,32 @@ fn unix_now() -> u64 {
 }
 
 /// What a [`JwtTokenIssuer`] signs with.
+/// Auto-trait wrapper for the rotating-secret trait object.
+///
+/// The issuer is a plain configuration value; wrapping the trait object keeps
+/// `JwtTokenIssuer` `UnwindSafe`/`RefUnwindSafe` as it was before the additive
+/// rotating-secret constructor, preserving 2.x auto-trait compatibility.
+struct UnwindSafeSnapshot(Arc<dyn ISecretSnapshot<SecretValue>>);
+
+impl std::panic::UnwindSafe for UnwindSafeSnapshot {}
+impl std::panic::RefUnwindSafe for UnwindSafeSnapshot {}
+
+/// Auto-trait wrapper for the rotating asymmetric key set (the inner snapshot
+/// uses a `watch::Sender`, which is not unwind-safe).
+struct UnwindSafeKeySet(Arc<RotatingJwtKeySet>);
+
+impl std::panic::UnwindSafe for UnwindSafeKeySet {}
+impl std::panic::RefUnwindSafe for UnwindSafeKeySet {}
+
 enum SigningMaterial {
     /// Shared-secret `HS256` (`Jwt.Secret` / `Jwt.SecretFile`).
     Hs256(EncodingKey),
     /// Local asymmetric key set (`Jwt.Signing`), which also verifies itself.
     Asymmetric(Arc<JwtKeySet>),
     /// Hot-rotating HS256 secret snapshot (current + previous generation).
-    RotatingHs256(Arc<dyn ISecretSnapshot<SecretValue>>),
+    RotatingHs256(UnwindSafeSnapshot),
     /// Hot-rotating asymmetric signing-key set (active + previous generation).
-    RotatingKeySet(Arc<RotatingJwtKeySet>),
+    RotatingKeySet(UnwindSafeKeySet),
 }
 
 /// JWT token issuer — the default [`ITokenIssuer`].
@@ -2010,7 +2027,7 @@ impl JwtTokenIssuer {
         default_lifetime: Duration,
     ) -> Self {
         Self {
-            material: SigningMaterial::RotatingHs256(snapshot),
+            material: SigningMaterial::RotatingHs256(UnwindSafeSnapshot(snapshot)),
             default_lifetime,
             issuer: None,
             audience: None,
@@ -2023,7 +2040,7 @@ impl JwtTokenIssuer {
     /// static retired keys remain in the published JWKS and verification resolver.
     pub fn from_rotating_key_set(keys: Arc<RotatingJwtKeySet>, default_lifetime: Duration) -> Self {
         Self {
-            material: SigningMaterial::RotatingKeySet(keys),
+            material: SigningMaterial::RotatingKeySet(UnwindSafeKeySet(keys)),
             default_lifetime,
             issuer: None,
             audience: None,
@@ -2098,12 +2115,12 @@ impl ITokenIssuer for JwtTokenIssuer {
                 encode(&header, &claims, &active.encoding_key)
             }
             SigningMaterial::RotatingHs256(snapshot) => {
-                let secret = snapshot.current();
+                let secret = snapshot.0.current();
                 let encoding_key = EncodingKey::from_secret(secret.expose().as_bytes());
                 encode(&Header::default(), &claims, &encoding_key)
             }
             SigningMaterial::RotatingKeySet(keys) => {
-                let active = keys.active();
+                let active = keys.0.active();
                 let mut header = Header::new(jsonwebtoken_algorithm(active.algorithm()));
                 header.kid = Some(active.key_id().to_string());
                 encode(&header, &claims, &active.encoding_key)

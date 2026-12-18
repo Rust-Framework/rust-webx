@@ -1,7 +1,7 @@
 //! Leader-elected hosted service.
 //!
 //! Wraps a regular [`BackgroundService`] so it only runs on the current
-//! leader instance. Election uses a [`IFencedLock`](webx_core::fencing::IFencedLock)
+//! leader instance. Election uses a [`IFencedLock`]
 //! lease:
 //!
 //! * the leader renews the lease at `ttl / 3`;

@@ -3547,6 +3547,8 @@ dependencies = [
 [[package]]
 name = "rust-core"
 version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0fe3be606f23660735036bd4486167999ba0c90284aa26ea832cdc8dd148964b"
 dependencies = [
  "serde",
  "serde_json",
@@ -3555,6 +3557,8 @@ dependencies = [
 [[package]]
 name = "rust-dix"
 version = "1.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7d197a4a260b59b4e802f3e9190e92a88e5e7aec1eacdf04f1a3b15ac0f0a660"
 dependencies = [
  "futures",
  "inventory",
@@ -3568,6 +3572,8 @@ dependencies = [
 [[package]]
 name = "rust-dix-macros"
 version = "1.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0ba39cf2a89616a6bfeda4b44dcead7b9a10ae988ef12371d8133098518cc355"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -3577,7 +3583,9 @@ dependencies = [
 
 [[package]]
 name = "rust-ef"
-version = "2.12.0"
+version = "2.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2fa8a660bfab96caec960beb7b6597449e822ad58e4b73bc15b7fee02ccaa0cb"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3594,7 +3602,9 @@ dependencies = [
 
 [[package]]
 name = "rust-ef-macros"
-version = "2.12.0"
+version = "2.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "849433b05de5bb213b4a200f669d7130ddea9976dfe715c550b80b84599f5eeb"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -3604,9 +3614,9 @@ dependencies = [
 
 [[package]]
 name = "rust-ef-mysql"
-version = "2.12.0"
+version = "2.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d5ac702ee10c258e8f22e78f53c9e5c923bb91a761200a5d669a7b0db6c84692"
+checksum = "3febfb913f3170af6f8d886f0b31371f0f943eaf69da1524deabc526449962e3"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3620,7 +3630,9 @@ dependencies = [
 
 [[package]]
 name = "rust-ef-postgres"
-version = "2.12.0"
+version = "2.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cf06ae1b0854b2fa820cc795d68bf1ad2c5d05ba701781ee145abebd13856001"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3637,9 +3649,9 @@ dependencies = [
 
 [[package]]
 name = "rust-ef-sqlite"
-version = "2.12.0"
+version = "2.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "31da5713c7459e50607d39a5904d6a48d433a53a155c253e5fac0b852dcfd1f0"
+checksum = "2359f8101372fade13cf0257e60bfde74b01dcf14dc725eb44d79b9f3995cc55"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3653,7 +3665,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx"
-version = "2.11.2"
+version = "2.12.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3688,7 +3700,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-ai"
-version = "2.11.2"
+version = "2.12.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -3707,7 +3719,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-ai-gateway"
-version = "2.11.2"
+version = "2.12.0"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -3725,7 +3737,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-ai-redis"
-version = "2.11.2"
+version = "2.12.0"
 dependencies = [
  "async-trait",
  "redis",
@@ -3740,7 +3752,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-apns"
-version = "2.11.2"
+version = "2.12.0"
 dependencies = [
  "async-trait",
  "jsonwebtoken",
@@ -3754,7 +3766,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-build"
-version = "2.11.2"
+version = "2.12.0"
 dependencies = [
  "brotli",
  "mime_guess",
@@ -3764,7 +3776,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-client"
-version = "2.11.2"
+version = "2.12.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3804,7 +3816,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-core"
-version = "2.11.2"
+version = "2.12.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3830,7 +3842,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-engine"
-version = "2.11.2"
+version = "2.12.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3861,7 +3873,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-fcm"
-version = "2.11.2"
+version = "2.12.0"
 dependencies = [
  "async-trait",
  "jsonwebtoken",
@@ -3875,7 +3887,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-h3"
-version = "2.11.2"
+version = "2.12.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3902,7 +3914,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-host"
-version = "2.11.2"
+version = "2.12.0"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -3954,7 +3966,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-kafka"
-version = "2.11.2"
+version = "2.12.0"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -3971,7 +3983,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-macros"
-version = "2.11.2"
+version = "2.12.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3981,7 +3993,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-mfa"
-version = "2.11.2"
+version = "2.12.0"
 dependencies = [
  "data-encoding",
  "getrandom 0.4.3",
@@ -3995,7 +4007,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-nats"
-version = "2.11.2"
+version = "2.12.0"
 dependencies = [
  "async-nats",
  "async-trait",
@@ -4013,7 +4025,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-oauth2"
-version = "2.11.2"
+version = "2.12.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -4035,7 +4047,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-oidc"
-version = "2.11.2"
+version = "2.12.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -4058,7 +4070,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-openapi"
-version = "2.11.2"
+version = "2.12.0"
 dependencies = [
  "inventory",
  "rust-webx-core",
@@ -4067,7 +4079,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-outbox"
-version = "2.11.2"
+version = "2.12.0"
 dependencies = [
  "async-trait",
  "inventory",
@@ -4082,7 +4094,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-outbox-ef"
-version = "2.11.2"
+version = "2.12.0"
 dependencies = [
  "async-trait",
  "inventory",
@@ -4104,7 +4116,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-pay"
-version = "2.11.2"
+version = "2.12.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4124,7 +4136,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-pay-adyen"
-version = "2.11.2"
+version = "2.12.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4145,7 +4157,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-pay-alipay"
-version = "2.11.2"
+version = "2.12.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -4172,7 +4184,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-pay-paypal"
-version = "2.11.2"
+version = "2.12.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -4192,7 +4204,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-pay-square"
-version = "2.11.2"
+version = "2.12.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -4213,7 +4225,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-pay-stripe"
-version = "2.11.2"
+version = "2.12.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4237,7 +4249,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-pay-wechatpay"
-version = "2.11.2"
+version = "2.12.0"
 dependencies = [
  "aes-gcm",
  "async-trait",
@@ -4261,7 +4273,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-rabbitmq"
-version = "2.11.2"
+version = "2.12.0"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -4279,7 +4291,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-readiness-ef"
-version = "2.11.2"
+version = "2.12.0"
 dependencies = [
  "async-trait",
  "rust-ef",
@@ -4290,7 +4302,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-redis"
-version = "2.11.2"
+version = "2.12.0"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -4310,7 +4322,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-spa"
-version = "2.11.2"
+version = "2.12.0"
 dependencies = [
  "async-trait",
  "brotli",
@@ -4323,7 +4335,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-webauthn"
-version = "2.11.2"
+version = "2.12.0"
 dependencies = [
  "base64 0.22.1",
  "ciborium",

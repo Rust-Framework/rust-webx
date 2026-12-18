@@ -8,14 +8,14 @@
 
 | 项 | 核查 | 结论 |
 | --- | --- | --- |
-| W-05 重试 | `AuthorizationHttpConfig.retry` 默认 `None`；`retry_on()` 返回 `NONE`；`retry_budget` 为 `None`；循环内 `policy.map(...).unwrap_or(false)`、预算 `unwrap_or(false)`。未注入策略时只发一次请求，退避/预算/单飞语义与基线一致。 | 通过 |
+| W-05 重试 | `HttpAuthorizationClient.retry` 默认 `None`；`retry_budget` 为 `None`；循环内 `policy.map(...).unwrap_or(false)`、预算 `unwrap_or(false)`。未注入策略时只发一次请求，退避/预算/单飞语义与基线一致。 | 通过 |
 | W-12 warmup | `HostBuilder.startup_warmups` 默认空 `Vec`；`run()` 空列表跳过循环，不 spawn 钩子、不引入延迟。 | 通过 |
 | W-12 draining gauge | 无注册 `IMeter` 时回退 `NoopMeter`，不产生任何序列；构建期不物化零值 gauge 序列，服务中读 0，仅在停机桥内置 1。 | 通过 |
 | W-03 | 本切片未新增任何运行时 TLS 路径；既有连接器仍 `with_no_client_auth()`。 | 通过 |
 
 ## 2. 2.x 兼容性（API 只加不改）
 
-- W-05：未改公开方法签名；`AuthorizationHttpConfig` 新增的是**私有** `retry` 字段，仅经 builder 方法 `with_retry_policy(Option<RetryPolicy>)` 注入；`AccessCheck` 未加公开字段。
+- W-05：未改公开方法签名；`AuthorizationHttpConfig` 未新增字段（保持既有结构体字面量可构造），重试策略保存在 `HttpAuthorizationClient` 私有字段并经 `HttpAuthorizationClient::with_retry_policy(Option<RetryPolicy>)` 注入；`AccessCheck` 未加公开字段。
 - W-12：新增公开 trait `IStartupWarmup`（加性端口）与 builder 方法 `add_startup_warmup`；`Host` 新增两个私有字段，无公开字段、无公开 enum 变体。既有结构体字面量 / 构造路径不受影响。
 - W-03：未给公开 `HttpClientOptions` 追加公开字段；未改动既有连接器构造。
 - 无新增 crate、无新传输、无第三方依赖膨胀。

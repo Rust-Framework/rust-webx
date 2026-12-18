@@ -522,11 +522,7 @@ async fn retry_recovers_after_a_transient_connect_failure() {
             .with_failures(vec![HttpClientError::Connect("reset".into())]),
     );
     let clock = Arc::new(TestClock::from_unix(1_700_000_000));
-    let client = client(
-        config().with_retry_policy(Some(retry_policy(3))),
-        &fake,
-        &clock,
-    );
+    let client = client(config(), &fake, &clock).with_retry_policy(Some(retry_policy(3)));
 
     let decision = client
         .check(&check("alice", "orders.read"))
@@ -549,11 +545,7 @@ async fn retry_recovers_after_a_retryable_status() {
         ok(br#"{"decision":"allow"}"#),
     ]));
     let clock = Arc::new(TestClock::from_unix(1_700_000_000));
-    let client = client(
-        config().with_retry_policy(Some(retry_policy(3))),
-        &fake,
-        &clock,
-    );
+    let client = client(config(), &fake, &clock).with_retry_policy(Some(retry_policy(3)));
 
     let decision = client
         .check(&check("alice", "orders.read"))
@@ -579,11 +571,7 @@ async fn retry_honors_a_429_retry_after_hint() {
         ok(br#"{"decision":"allow"}"#),
     ]));
     let clock = Arc::new(TestClock::from_unix(1_700_000_000));
-    let client = client(
-        config().with_retry_policy(Some(retry_policy(3))),
-        &fake,
-        &clock,
-    );
+    let client = client(config(), &fake, &clock).with_retry_policy(Some(retry_policy(3)));
 
     let decision = client
         .check(&check("alice", "orders.read"))
@@ -604,11 +592,7 @@ async fn retry_exhausts_the_attempt_cap_and_fails_closed() {
         HttpClientError::Timeout(Duration::from_millis(1)),
     ]));
     let clock = Arc::new(TestClock::from_unix(1_700_000_000));
-    let client = client(
-        config().with_retry_policy(Some(retry_policy(2))),
-        &fake,
-        &clock,
-    );
+    let client = client(config(), &fake, &clock).with_retry_policy(Some(retry_policy(2)));
 
     let error = client
         .check(&check("alice", "orders.read"))
@@ -625,7 +609,7 @@ async fn zero_budget_retries_nothing() {
         FakeHttp::new(Vec::new()).with_failures(vec![HttpClientError::Connect("reset".into())]),
     );
     let clock = Arc::new(TestClock::from_unix(1_700_000_000));
-    let client = client(config().with_retry_policy(Some(policy)), &fake, &clock);
+    let client = client(config(), &fake, &clock).with_retry_policy(Some(policy));
 
     let error = client
         .check(&check("alice", "orders.read"))
@@ -649,11 +633,7 @@ async fn non_retryable_status_is_not_retried() {
     .expect("valid response");
     let fake = Arc::new(FakeHttp::new(vec![forbidden]));
     let clock = Arc::new(TestClock::from_unix(1_700_000_000));
-    let client = client(
-        config().with_retry_policy(Some(retry_policy(3))),
-        &fake,
-        &clock,
-    );
+    let client = client(config(), &fake, &clock).with_retry_policy(Some(retry_policy(3)));
 
     let error = client
         .check(&check("alice", "orders.read"))
@@ -670,12 +650,10 @@ async fn non_retryable_status_is_not_retried() {
 #[tokio::test]
 async fn unreachable_secret_is_not_retried() {
     let store = Arc::new(FakeSecretStore(Mutex::new(HashMap::new())));
-    let config = config()
-        .with_secret_bearer("pdp-token", store)
-        .with_retry_policy(Some(retry_policy(3)));
+    let config = config().with_secret_bearer("pdp-token", store);
     let fake = Arc::new(FakeHttp::new(Vec::new()));
     let clock = Arc::new(TestClock::from_unix(1_700_000_000));
-    let client = client(config, &fake, &clock);
+    let client = client(config, &fake, &clock).with_retry_policy(Some(retry_policy(3)));
 
     let error = client
         .check(&check("alice", "orders.read"))

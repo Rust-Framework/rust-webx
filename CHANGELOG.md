@@ -2,7 +2,7 @@
 
 All notable changes to **rust-webx** are documented in this file.
 
-## [Unreleased] — 可观测与审计：指标契约 / outbound span / baggage 白名单 / 有界审计队列 / 启动报告（W-14 / D-04）
+## [2.12.0] — 2026-12-18 — 生产化基线：安全、协调平面、实时集群、可观测审计与密钥轮换
 
 ### English
 
@@ -74,7 +74,7 @@ whitelist, bounded audit queue and the structured startup report (additive, defa
   `docs/design/red-team-w14-observability-audit.md`。
 
 
-## [Unreleased] — 实时集群：帧信封 / 节点去重 / 续传裁剪 / 准入 / 降级（W-10）
+### 实时集群：帧信封 / 节点去重 / 续传裁剪 / 准入 / 降级（W-10）
 
 ### English
 
@@ -146,7 +146,7 @@ transport/SHM/RPC/dependency).**
   默认运行路径行为完全不变。Redis 活集成测试由 `WEBX_REDIS_URL` 门控，本迭代未连真实 Redis 运行；
   离线降级路径用不可达端口的 fake 连接验证。详见 `docs/design/realtime-cluster-w10.md`。
 
-## [Unreleased] — AI 聚合域 Redis 配额平面（W-11）
+### AI 聚合域 Redis 配额平面（W-11）
 
 ### English
 
@@ -211,7 +211,7 @@ transport/SHM/RPC/dependency).**
   `WEBX_REDIS_URL` 门控，本迭代未连真实 Redis 运行。详见
   `docs/design/ai-redis-quota.md`。
 
-## [Unreleased] — 集成收尾：限流响应头 / 预算 lease reaper / 真库验证 / 迁移闸门就绪适配（W-08 / W-07 / W-15 / E-04）
+### 集成收尾：限流响应头 / 预算 lease reaper / 真库验证 / 迁移闸门就绪适配（W-08 / W-07 / W-15 / E-04）
 
 ### English
 
@@ -278,7 +278,7 @@ transport/SHM/RPC/dependency).**
   rust-ef 2.13。PostgreSQL 批量更新类型推断的逐行回退随该 rust-ef 版本发布；在此之前，
   跑 PG 真库测试需要本地打过补丁的 rust-ef 检出。
 
-## [Unreleased] — 密钥轮换与 mTLS 证书热加载（W-13 / W-03）
+### 密钥轮换与 mTLS 证书热加载（W-13 / W-03）
 
 ### English
 
@@ -350,7 +350,7 @@ transport/SHM/RPC/dependency).**
   `docs/design/secrets-rotation.md` §6.4。
 
 
-## [Unreleased] — 协调平面：限流 / 原子预算 / fencing / 选主 / SingleFlight（W-08 / W-09）
+### 协调平面：限流 / 原子预算 / fencing / 选主 / SingleFlight（W-08 / W-09）
 
 ### English
 
@@ -432,7 +432,7 @@ leader-elected hosted service and singleflight (additive, default-off).**
   未加变体，默认运行路径行为完全不变。Redis 活集成测试由 `WEBX_REDIS_URL` 门控，本迭代
   未连真实 Redis 运行。详见 `docs/design/coordination-plane.md`。
 
-## [Unreleased] — 一致性与事件 + 发布型 outbox-ef 适配器（W-07 / W-15 / E-07）
+### 一致性与事件 + 发布型 outbox-ef 适配器（W-07 / W-15 / E-07）
 
 ### English
 
@@ -463,7 +463,7 @@ leader-elected hosted service and singleflight (additive, default-off).**
 - **事务 UnitOfWork（E-07）。** 生产者在自己的 `DbContext` 上入队；outbox 行随业务数据一同提交/回滚。worker 每次存储操作解析 owned 上下文，上下文不跨 await 点。每个操作单提交点；不嵌套事务（FK 落库 flush 走 savepoint）；外部调用留在提交之后。
 - **红队审查。** 一致性包已对照重复消费幂等、崩溃窗口、租约/claim 过期、重启、DLQ 重放权限、分区有序与并发、故障注入失败路径逐项审查；结论、缓解措施与已知缺口记录在 `docs/design/consistency-outbox-inbox.md`。
 - **已知缺口 / 残留风险。** 真实 MySQL/PostgreSQL 的 inbox/outbox 行为由 env-gated `#[ignore]` 测试覆盖（见上文集成收尾一节）；broker 消费侧 DLQ 延后至 P2；租约到期用 Unix 秒，跨副本时钟偏移可能提前回收活跃租约；内存 DLQ 替身重放不重新入队。
-## [Unreleased] — 资源服务器与生产化 PDP（W-04 / W-05）
+### 资源服务器与生产化 PDP（W-04 / W-05）
 
 ### English
 
@@ -513,7 +513,7 @@ leader-elected hosted service and singleflight (additive, default-off).**
   `pdp_cache_stale_allows`, `pdp_breaker_state`, with fixed-enum labels only (no tenant/subject
   high-cardinality or sensitive values).
 - **W-05 outbound retry (default off).** An optional core `RetryPolicy` is wired through
-  `AuthorizationHttpConfig::with_retry_policy(Option<RetryPolicy>)`; `None` (the default) keeps the
+  `HttpAuthorizationClient::with_retry_policy(Option<RetryPolicy>)`; `None` (the default) keeps the
   single-attempt legacy behaviour. Retryable classes are connect failures, timeouts and
   `408/425/429/502/503/504`; `401/403`, other `4xx/5xx`, malformed answers, oversized bodies and
   protocol errors are not retried. An open breaker and a failed secret resolution short-circuit before
@@ -557,12 +557,12 @@ leader-elected hosted service and singleflight (additive, default-off).**
   `pdp_cache_stale_allows`、`pdp_breaker_state`，标签仅固定枚举（不含租户 / 主体等高基数或
   敏感值）。
 - **W-05 出站重试（默认关闭）。** 可选 core `RetryPolicy` 经
-  `AuthorizationHttpConfig::with_retry_policy(Option<RetryPolicy>)` 接入；`None`（默认）保持单次
+  `HttpAuthorizationClient::with_retry_policy(Option<RetryPolicy>)` 接入；`None`（默认）保持单次
   尝试的旧行为。可重试类别为连接失败、超时与 `408/425/429/502/503/504`；`401/403`、其余
   `4xx/5xx`、畸形答案、超大响应体与协议错误一律不重试。熔断打开与密钥解析失败在任何重试前直接
   fail-closed。令牌桶预算限制重试放大，成功后回补；策略允许时上游 `Retry-After` 优先。失败不缓存。
 
-## [Unreleased] — 服务令牌出站集成（W-03，P0-min）
+### 服务令牌出站集成（W-03，P0-min）
 
 ### English
 
@@ -584,7 +584,7 @@ leader-elected hosted service and singleflight (additive, default-off).**
 - **端口与兼容。** `IClientCredentials` trait 新增默认 no-op `invalidate()`；`HttpClientOptions` 与既有 `add_http_client` / `add_http_client_with_policy` 默认行为不变。未挂令牌包装的客户端行为与之前完全一致。
 - **延后项。** 出站 mTLS 客户端证书（热加载）依赖 W-13 密钥热快照/轮换，文档中标为 W-13 依赖并保留配置/接口占位，未做伪实现；DPoP 仍属 P2，不在本迭代范围。
 
-## [Unreleased] — 部署形态与生命周期（W-12, P0-min）
+### 部署形态与生命周期（W-12, P0-min）
 
 ### English
 
@@ -614,7 +614,7 @@ leader-elected hosted service and singleflight (additive, default-off).**
 - **draining 指标。** `host_draining` 为无标签 gauge（0 服务中 / 1 排空），从已注册 `IMeter` 解析；未注册 meter 时回退空操作 meter。固定单序列，构建期不物化零值序列，服务中读 0，停机桥内翻转为 1。
 - **适配器齐备构建测试。** 用测试内最小 fake 注册五个共享端口；适配器齐备时 Distributed、Kubernetes 模式均可构建通过；缺失时仍一次列全缺口。
 
-## [Unreleased] — 三进程调用路径基线（M1）
+### 三进程调用路径基线（M1）
 
 ### English
 
@@ -638,7 +638,7 @@ leader-elected hosted service and singleflight (additive, default-off).**
 - **W-16 契约与基线。** `testing/contract-tests/tests/client_engine_protocol.rs` 对真实引擎锁定 h2c prior knowledge（`http2_only = true`）、默认明文 HTTP/1.1、TLS ALPN h2 与策略包装；`load-probe` 新增 `--outbound-only` / `--outbound-connections 8,32` 出站基线（`HttpClient → engine /api/echo`，1 KiB JSON echo，HTTP/1.1 池 vs h2c，输出 req/s 与 p50/p90/p99）。echo 探测请求体改为按 `#[frombody]` 绑定要求包在 `body` 键下。
 - **模块/轮廓 Host 薄接入（D-01 命名）。** `HostBuilder::module(module)` 注册任意 `rust_dix::IModule`，`HostBuilder::profile(profile)` 附加 `rust_dix::HostProfile`；二者写入既有 `register` 槽，启动时由 rust-dix 一次性报告缺失/被禁/重复能力。依赖 rust-dix 1.3（`IModule` / `HostProfile` / `Capability`）；1.3 发布前工作区通过 `[patch.crates-io]` 指向同级 checkout。
 
-## [Unreleased] — rust-ef 2.12 依赖对齐
+### rust-ef 2.12 依赖对齐
 
 ### English
 
@@ -648,7 +648,7 @@ leader-elected hosted service and singleflight (additive, default-off).**
 
 **配对版本从 `rust-ef` 2.11 抬到 2.12。** rust-ef 2.12.0 让 `bootstrap()` 幂等：先内省当前库，只创建缺失的表/索引/外键，已有表与数据保持不动；重启为 no-op，模型后续新增的实体/索引下次启动补齐。依赖范围改为 `rust-ef = "2.12"`（workspace 表 + `examples/adapters`、`examples/dmbit`、`examples/docbit`），三个示例锁文件抬到已发布的 2.12.0 制品。`examples/dmbit` 启动服务不再先判断空库再 bootstrap；`examples/docbit` 的无条件 bootstrap 重启安全。webx 无公开 API 变更、无迁移。
 
-## [Unreleased] — rust-ef 2.11 依赖对齐
+### rust-ef 2.11 依赖对齐
 
 ### English
 

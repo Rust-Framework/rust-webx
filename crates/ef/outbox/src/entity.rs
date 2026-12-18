@@ -109,8 +109,8 @@ pub struct InboxMessage {
     pub payload: String,
     /// Partition key the message arrived on, if declared.
     pub partition_key: Option<String>,
-    /// [`INBOX_STATE_PENDING`], [`INBOX_STATE_IN_PROGRESS`] or
-    /// [`INBOX_STATE_COMMITTED`].
+    /// `INBOX_STATE_PENDING`, `INBOX_STATE_IN_PROGRESS` or
+    /// `INBOX_STATE_COMMITTED`.
     #[required]
     #[max_length(16)]
     pub state: String,

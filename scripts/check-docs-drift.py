@@ -84,6 +84,7 @@ REFERENCE_ADAPTER_CRATES = {
     "rust-webx-auth-ef",
     "rust-webx-idempotency-ef",
     "rust-webx-outbox-ef",
+    "rust-webx-readiness-ef",
     "rust-webx-pay-ef",
 }
 TEST_CRATES = {"rust-webx-contract-tests"}

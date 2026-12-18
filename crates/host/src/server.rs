@@ -876,7 +876,7 @@ impl HostBuilder {
         self
     }
 
-    /// Register a named outbound client wrapped with both a [`CallPolicy`] and
+    /// Register a named outbound client wrapped with both a [`webx_client::CallPolicy`] and
     /// a service-token attachment.
     ///
     /// Layering (outermost first): token wrapper → policy client → transport.
@@ -1600,7 +1600,7 @@ impl HostBuilder {
     ///
     /// Authentication emits `auth.requests{scheme,outcome}` and
     /// `auth.duration{scheme}` through this meter. Without one the framework
-    /// uses [`NoopMeter`](webx_core::metrics::NoopMeter), so instrumentation is
+    /// uses [`NoopMeter`], so instrumentation is
     /// opt-in and has no cost until a meter is registered.
     ///
     /// ```ignore

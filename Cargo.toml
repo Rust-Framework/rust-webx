@@ -94,7 +94,7 @@ struct_marked_non_exhaustive = "allow"
 enum_marked_non_exhaustive = "allow"
 
 [workspace.package]
-version = "2.11.2"
+version = "2.12.0"
 edition = "2021"
 rust-version = "1.95"
 license = "MIT"
@@ -106,72 +106,72 @@ description = "rust-webx - A Rust WebApi framework inspired by ASP.NET Core, bui
 
 [workspace.dependencies]
 # Internal crates
-rust-webx-core = { version = "=2.11.2", path = "crates/core" }
-rust-webx-host = { version = "=2.11.2", path = "crates/host" }
-rust-webx-engine = { version = "=2.11.2", path = "crates/engine" }
-rust-webx-macros = { version = "=2.11.2", path = "crates/macros" }
-rust-webx = { version = "=2.11.2", path = "crates/webx" }
-rust-webx-spa = { version = "=2.11.2", path = "crates/spa" }
-rust-webx-build = { version = "=2.11.2", path = "crates/build" }
-rust-webx-openapi = { version = "=2.11.2", path = "crates/openapi" }
-rust-webx-outbox = { version = "=2.11.2", path = "crates/outbox" }
-rust-webx-outbox-ef = { version = "=2.11.2", path = "crates/ef/outbox" }
-rust-webx-readiness-ef = { version = "=2.11.2", path = "crates/ef/readiness" }
-rust-webx-ai = { version = "=2.11.2", path = "crates/ai/core" }
-rust-webx-oidc = { version = "=2.11.2", path = "crates/auth/oidc" }
-rust-webx-oauth2 = { version = "=2.11.2", path = "crates/auth/oauth2" }
-rust-webx-mfa = { version = "=2.11.2", path = "crates/auth/mfa" }
-rust-webx-webauthn = { version = "=2.11.2", path = "crates/auth/webauthn" }
-rust-webx-client = { version = "=2.11.2", path = "crates/client" }
-rust-webx-redis = { version = "=2.11.2", path = "crates/cache/redis" }
-rust-webx-nats = { version = "=2.11.2", path = "crates/queue/nats" }
-rust-webx-rabbitmq = { version = "=2.11.2", path = "crates/queue/rabbitmq" }
-rust-webx-kafka = { version = "=2.11.2", path = "crates/queue/kafka" }
-rust-webx-ai-gateway = { version = "=2.11.2", path = "crates/ai/gateway" }
-rust-webx-ai-redis = { version = "=2.11.2", path = "crates/ai/redis" }
+rust-webx-core = { version = "=2.12.0", path = "crates/core" }
+rust-webx-host = { version = "=2.12.0", path = "crates/host" }
+rust-webx-engine = { version = "=2.12.0", path = "crates/engine" }
+rust-webx-macros = { version = "=2.12.0", path = "crates/macros" }
+rust-webx = { version = "=2.12.0", path = "crates/webx" }
+rust-webx-spa = { version = "=2.12.0", path = "crates/spa" }
+rust-webx-build = { version = "=2.12.0", path = "crates/build" }
+rust-webx-openapi = { version = "=2.12.0", path = "crates/openapi" }
+rust-webx-outbox = { version = "=2.12.0", path = "crates/outbox" }
+rust-webx-outbox-ef = { version = "=2.12.0", path = "crates/ef/outbox" }
+rust-webx-readiness-ef = { version = "=2.12.0", path = "crates/ef/readiness" }
+rust-webx-ai = { version = "=2.12.0", path = "crates/ai/core" }
+rust-webx-oidc = { version = "=2.12.0", path = "crates/auth/oidc" }
+rust-webx-oauth2 = { version = "=2.12.0", path = "crates/auth/oauth2" }
+rust-webx-mfa = { version = "=2.12.0", path = "crates/auth/mfa" }
+rust-webx-webauthn = { version = "=2.12.0", path = "crates/auth/webauthn" }
+rust-webx-client = { version = "=2.12.0", path = "crates/client" }
+rust-webx-redis = { version = "=2.12.0", path = "crates/cache/redis" }
+rust-webx-nats = { version = "=2.12.0", path = "crates/queue/nats" }
+rust-webx-rabbitmq = { version = "=2.12.0", path = "crates/queue/rabbitmq" }
+rust-webx-kafka = { version = "=2.12.0", path = "crates/queue/kafka" }
+rust-webx-ai-gateway = { version = "=2.12.0", path = "crates/ai/gateway" }
+rust-webx-ai-redis = { version = "=2.12.0", path = "crates/ai/redis" }
 # Payment domain group (opt-in; the umbrella never links these).
-rust-webx-pay = { version = "=2.11.2", path = "crates/payment/core" }
-rust-webx-pay-stripe = { version = "=2.11.2", path = "crates/payment/stripe" }
-rust-webx-pay-alipay = { version = "=2.11.2", path = "crates/payment/alipay" }
-rust-webx-pay-wechatpay = { version = "=2.11.2", path = "crates/payment/wechatpay" }
-rust-webx-pay-paypal = { version = "=2.11.2", path = "crates/payment/paypal" }
-rust-webx-pay-adyen = { version = "=2.11.2", path = "crates/payment/adyen" }
-rust-webx-pay-square = { version = "=2.11.2", path = "crates/payment/square" }
+rust-webx-pay = { version = "=2.12.0", path = "crates/payment/core" }
+rust-webx-pay-stripe = { version = "=2.12.0", path = "crates/payment/stripe" }
+rust-webx-pay-alipay = { version = "=2.12.0", path = "crates/payment/alipay" }
+rust-webx-pay-wechatpay = { version = "=2.12.0", path = "crates/payment/wechatpay" }
+rust-webx-pay-paypal = { version = "=2.12.0", path = "crates/payment/paypal" }
+rust-webx-pay-adyen = { version = "=2.12.0", path = "crates/payment/adyen" }
+rust-webx-pay-square = { version = "=2.12.0", path = "crates/payment/square" }
 
 # ORM boundary (opt-in; core/umbrella never link rust-ef).
 # Transactional outbox starter (opt-in; own crate group).
 # Optional non-hyper listener backends (opt-in; core/umbrella never link quinn/h3).
-rust-webx-h3 = { version = "=2.11.2", path = "crates/transport/h3" }
+rust-webx-h3 = { version = "=2.12.0", path = "crates/transport/h3" }
 # Push provider adapters (opt-in; core/host/umbrella never link a provider SDK).
-rust-webx-apns = { version = "=2.11.2", path = "crates/push/apns" }
-rust-webx-fcm = { version = "=2.11.2", path = "crates/push/fcm" }
+rust-webx-apns = { version = "=2.12.0", path = "crates/push/apns" }
+rust-webx-fcm = { version = "=2.12.0", path = "crates/push/fcm" }
 
 
 
 # DI framework (crates.io — no local path required)
-# 2.10 pins rust-dix 1.2: `IServiceResolverExt::resolve_arc` was renamed to
-# `resolve` in 1.2, and webx 2.10 calls the new name. Older webx 2.9.x uses
+# 2.12 pairs with rust-dix 1.3 (`IModule`/`HostProfile`/`Capability`); 2.10
+# introduced the `resolve` rename from rust-dix 1.2. Older webx 2.9.x uses
 # `"1.0"` and resolves to 1.1 — do not loosen this back to "1.0" or a user's
 # `cargo update` will pair old webx calls with the new DI API and fail to build.
-rust-dix = "1.2"
+rust-dix = "1.3"
 # Shared contract layer (error carrier, pagination/cursor/OperationResult).
 # 2.9.1 re-exports these types; the 2.9.x definitions were deleted.
 rust-core = "0.1"
-rust-dix-macros = "1.0"
+rust-dix-macros = "1.3"
 
-# rust-ef ORM (paired/verified with rust-ef 2.12 in this release).
-# 2.12 makes `bootstrap()` idempotent: it creates whatever tables/indexes/FKs
-# are missing and leaves existing objects untouched; no webx API or schema
-# change is needed. Release order is rust-ef 2.12 first, then rust-webx.
-# See docs/design/compatibility.md §4.
+# rust-ef ORM (paired/verified with rust-ef 2.13 in this release).
+# 2.13 adds the migration readiness gate (`MigrationGate`) consumed by the
+# `rust-webx-readiness-ef` adapter and keeps `bootstrap()` idempotent; no webx
+# API or schema change is needed. Release order is rust-ef 2.13 first, then
+# rust-webx 2.12. See docs/design/compatibility.md §4.
 # rust-ef is Web-agnostic (no `webx` feature and no dependency on rust-webx);
 # applications map EFError at their boundary (reference adapters: examples/adapters/*/ef).
-rust-ef = "2.12"
-rust-ef-sqlite = "2.12"
+rust-ef = "2.13"
+rust-ef-sqlite = "2.13"
 # Optional providers for rust-webx-idempotency-ef's env-driven real-database idempotency
 # tests (`--features postgres,mysql`); never pulled into a default build.
-rust-ef-postgres = "2.12"
-rust-ef-mysql = "2.12"
+rust-ef-postgres = "2.13"
+rust-ef-mysql = "2.13"
 
 # External dependencies
 arc-swap = "1"
@@ -282,17 +282,3 @@ incremental = false
 
 [profile.bench]
 incremental = false
-
-# Local pairing for the current iteration (D-01): `HostBuilder::module` /
-# `HostBuilder::profile` use `IModule` / `HostProfile` / `Capability` introduced
-# in rust-dix 1.3. The crate is not published yet, so the workspace resolves the
-# sibling checkout. Remove this patch and bump `rust-dix` to "1.3" once
-# rust-dix 1.3 is published.
-[patch.crates-io]
-rust-dix = { path = "../rust-dix/crates/dix" }
-# rust-dix 1.3 resolves rust-core through its sibling checkout; patch rust-core
-# to the same source so every crate in this workspace shares one `AppError`
-# type (otherwise `From<RdiError>` sees two `rust_core` versions).
-rust-core = { path = "../rust-dix/crates/core" }
-# Keep the derive macros on the same 1.3.0 source as rust-dix itself.
-rust-dix-macros = { path = "../rust-dix/crates/macros" }

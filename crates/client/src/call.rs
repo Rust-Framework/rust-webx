@@ -23,7 +23,7 @@
 //!    `status`, `code`, `retryable` and `trace_id`.
 //! 7. **Observe** — `webx_client_*` metrics through [`IMeter`].
 
-use crate::client::{HttpClient, IHttpClient, OutboundRequest, OutboundResponse};
+use crate::client::{HttpClient, IHttpClient, OutboundRequest, OutboundResponse, ResponseStream};
 use crate::error::HttpClientError;
 use async_trait::async_trait;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -625,13 +625,26 @@ impl PolicyHttpClient {
             }
 
             let result = self.inner.execute(attempt_request).await;
-            let (is_retryable, retry_hint) = match &result {
-                Ok(response) => (
-                    response_retryable(response.status, retry_on),
-                    retry_after_hint(response),
-                ),
+            let (is_retryable, retry_hint, result) = match result {
+                Ok(response) => {
+                    let class_retryable = response_retryable(response.status, retry_on);
+                    // Peek the non-2xx body for an explicit problem+json
+                    // `retryable` flag; an explicit `false` suppresses retry
+                    // even when the status class would allow it. Responses
+                    // without the field keep the existing status-class decision.
+                    let (explicit, buffered) = if response.is_success() {
+                        (None, response)
+                    } else {
+                        peek_problem_retryable(response).await
+                    };
+                    let retryable = match explicit {
+                        Some(false) => false,
+                        _ => class_retryable,
+                    };
+                    (retryable, retry_after_hint(&buffered), Ok(buffered))
+                }
                 Err(error) => {
-                    let mapped = CallError::from_http_error_ref(error);
+                    let mapped = CallError::from_http_error_ref(&error);
                     let retryable = match &mapped {
                         CallError::Transport { kind, .. } => match kind {
                             TransportErrorKind::Connect => retry_on.contains(RetryClass::CONNECT),
@@ -640,7 +653,7 @@ impl PolicyHttpClient {
                         },
                         _ => false,
                     };
-                    (retryable, None)
+                    (retryable, None, Err(error))
                 }
             };
 
@@ -733,6 +746,28 @@ fn retry_after_hint(response: &OutboundResponse) -> Option<Duration> {
     parse_retry_after(value)
 }
 
+/// Read a non-2xx body to detect an explicit problem+json `retryable` flag,
+/// buffering the bytes back into the response so the caller still receives the
+/// body. Returns the explicit flag when the problem carried one (`None`
+/// otherwise, leaving the status-class decision untouched).
+async fn peek_problem_retryable(response: OutboundResponse) -> (Option<bool>, OutboundResponse) {
+    let body = response.body.collect(64 * 1024).await.unwrap_or_default();
+    // Read the extension member straight from the raw JSON: `ProblemDetails`
+    // requires `title`/`status`, but an upstream problem body may only carry
+    // the `retryable` flag. A missing or non-boolean field leaves `None`, so
+    // the status-class decision is untouched.
+    let explicit = serde_json::from_slice::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|value| value.get("retryable").and_then(|flag| flag.as_bool()));
+    let buffered = OutboundResponse {
+        status: response.status,
+        version: response.version,
+        headers: response.headers,
+        body: ResponseStream::from_bytes(body),
+    };
+    (explicit, buffered)
+}
+
 fn breaker_counts_failure(error: &CallError) -> bool {
     match error {
         CallError::Status { status, .. } => *status >= 500 || *status == 429,
@@ -774,13 +809,16 @@ async fn map_status_response(response: OutboundResponse) -> CallError {
         .map(str::to_string);
     let body = response.body.collect(64 * 1024).await.unwrap_or_default();
     let problem = serde_json::from_slice::<webx_core::problem::ProblemDetails>(&body).ok();
+    let raw = serde_json::from_slice::<serde_json::Value>(&body).ok();
     let code = problem
         .as_ref()
         .and_then(|problem| problem.code().map(str::to_string))
         .unwrap_or_else(|| default_code_for_status(status).to_string());
-    let retryable = problem
+    // Read the flag from the raw JSON so a minimal problem body (no
+    // `title`/`status` members) still reports its explicit decision.
+    let retryable = raw
         .as_ref()
-        .and_then(|problem| problem.retryable())
+        .and_then(|value| value.get("retryable").and_then(|flag| flag.as_bool()))
         .unwrap_or_else(|| status_is_retryable(status));
     let trace_id = problem
         .as_ref()

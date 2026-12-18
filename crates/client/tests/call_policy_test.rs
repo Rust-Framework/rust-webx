@@ -44,6 +44,7 @@ struct State {
     flaky_calls: AtomicUsize,
     status_calls: AtomicUsize,
     slow_calls: AtomicUsize,
+    problem_true_calls: AtomicUsize,
     seen: Mutex<Vec<Seen>>,
 }
 
@@ -116,6 +117,29 @@ async fn handle(
                 .status(503)
                 .body(full(Bytes::from_static(b"down")))
                 .expect("response builds"))
+        }
+        "/problem503_false" => {
+            state.status_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Response::builder()
+                .status(503)
+                .header("content-type", "application/problem+json")
+                .body(full(Bytes::from_static(br#"{"retryable":false}"#)))
+                .expect("response builds"))
+        }
+        "/problem503_true" => {
+            let call = state.problem_true_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if call <= 2 {
+                Ok(Response::builder()
+                    .status(503)
+                    .header("content-type", "application/problem+json")
+                    .body(full(Bytes::from_static(br#"{"retryable":true}"#)))
+                    .expect("response builds"))
+            } else {
+                Ok(Response::builder()
+                    .status(200)
+                    .body(full(format!("served-{call}")))
+                    .expect("response builds"))
+            }
         }
         "/problem" => Ok(Response::builder()
             .status(409)
@@ -494,6 +518,45 @@ async fn non_retryable_4xx_is_not_retried() {
         }
     ));
     assert_eq!(state.seen().len(), 1, "418 is not retried");
+}
+
+#[tokio::test]
+async fn explicit_retryable_false_suppresses_the_retry() {
+    let (base, state) = spawn_app().await;
+    let client = PolicyHttpClient::new(http_client(base), retrying_policy(3));
+
+    let error = client
+        .call(webx_client::OutboundRequest::get("/problem503_false").idempotency(Idempotency::Safe))
+        .await
+        .expect_err("503 marked non-retryable");
+    assert!(matches!(
+        error,
+        CallError::Status {
+            status: 503,
+            retryable: false,
+            ..
+        }
+    ));
+    assert_eq!(
+        state.status_calls.load(Ordering::SeqCst),
+        1,
+        "explicit false means no retry"
+    );
+}
+
+#[tokio::test]
+async fn explicit_retryable_true_keeps_the_retry_path() {
+    let (base, state) = spawn_app().await;
+    let client = PolicyHttpClient::new(http_client(base), retrying_policy(3));
+
+    let response = client
+        .call(webx_client::OutboundRequest::get("/problem503_true").idempotency(Idempotency::Safe))
+        .await
+        .expect("retried to success");
+    assert_eq!(response.status, 200);
+    let body = response.body.collect(1024).await.expect("body collects");
+    assert_eq!(&body[..], b"served-3");
+    assert_eq!(state.problem_true_calls.load(Ordering::SeqCst), 3);
 }
 
 #[tokio::test]

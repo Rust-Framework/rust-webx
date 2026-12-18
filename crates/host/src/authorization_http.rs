@@ -56,7 +56,8 @@ use webx_core::metrics::IMeter;
 use webx_core::resilience::{
     parse_retry_after, CircuitBreaker, CircuitBreakerPolicy, CircuitState, RetryClass, RetryPolicy,
 };
-use webx_core::secrets::ISecretStore;
+use webx_core::secret_rotation::ISecretSnapshot;
+use webx_core::secrets::{ISecretStore, SecretValue};
 use webx_core::time::IClock;
 
 use crate::server::HostBuilder;
@@ -142,6 +143,37 @@ impl fmt::Debug for SecretBearerSource {
             .debug_struct("SecretBearerSource")
             .field("name", &self.name)
             .field("provider", &"<secret-store>")
+            .finish()
+    }
+}
+
+/// A PDP bearer resolved from a hot rotating secret snapshot (W-13).
+///
+/// The snapshot is read per request; a rotated credential is picked up by the
+/// next decision check. A reload that failed to produce a new value keeps the
+/// previous generation through the snapshot itself.
+#[derive(Clone)]
+pub struct RotatingBearerSource {
+    snapshot: Arc<dyn ISecretSnapshot<SecretValue>>,
+}
+
+impl RotatingBearerSource {
+    /// Bind the source to a rotating secret snapshot.
+    pub fn new(snapshot: Arc<dyn ISecretSnapshot<SecretValue>>) -> Self {
+        Self { snapshot }
+    }
+
+    /// The live bearer value.
+    pub fn current(&self) -> Arc<SecretValue> {
+        self.snapshot.current()
+    }
+}
+
+impl fmt::Debug for RotatingBearerSource {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RotatingBearerSource")
+            .field("version", &self.snapshot.version())
             .finish()
     }
 }
@@ -529,6 +561,8 @@ pub struct HttpAuthorizationClient {
     meter: Option<Arc<dyn IMeter>>,
     /// Retry-amplification budget; `None` when retries are disabled.
     retry_budget: Option<RetryBudget>,
+    /// Additive rotating bearer snapshot; wins over the static/store source.
+    rotating_bearer: Option<Arc<RotatingBearerSource>>,
 }
 
 impl fmt::Debug for HttpAuthorizationClient {
@@ -582,7 +616,21 @@ impl HttpAuthorizationClient {
             breaker,
             meter: None,
             retry_budget,
+            rotating_bearer: None,
         })
+    }
+
+    /// Additive constructor: same fail-closed PDP client, but the bearer
+    /// credential is read from a rotating snapshot on every check.
+    pub fn new_with_rotating_bearer(
+        config: AuthorizationHttpConfig,
+        http: Arc<dyn IHttpClient>,
+        clock: Arc<dyn IClock>,
+        bearer: RotatingBearerSource,
+    ) -> Result<Self> {
+        let mut client = Self::new(config, http, clock)?;
+        client.rotating_bearer = Some(Arc::new(bearer));
+        Ok(client)
     }
 
     /// Attach a metrics meter (additive; counters/gauge are bounded labels).
@@ -664,6 +712,9 @@ impl HttpAuthorizationClient {
     /// missing/unavailable secret fails closed (`503`). The value never enters a
     /// log or `Debug`.
     async fn resolve_bearer(&self) -> Result<Option<String>> {
+        if let Some(rotating) = &self.rotating_bearer {
+            return Ok(Some(rotating.current().expose().to_string()));
+        }
         match &self.config.secret_bearer {
             Some(secret) => secret
                 .provider
@@ -1508,6 +1559,25 @@ mod tests {
         assert_eq!(config.decision_profile, DecisionProfile::StrictDecision);
         assert_eq!(config.fail_policy, FailPolicy::FailClosed);
         assert!(config.breaker.is_none());
+    }
+
+    #[test]
+    fn rotating_bearer_source_picks_up_the_latest_generation() {
+        use webx_core::secret_rotation::SecretSnapshot;
+        use webx_core::secrets::SecretValue;
+
+        let snapshot = Arc::new(SecretSnapshot::new(SecretValue::new("bearer-a")));
+        let source = RotatingBearerSource::new(
+            Arc::clone(&snapshot) as Arc<dyn ISecretSnapshot<SecretValue>>
+        );
+        assert_eq!(source.current().expose(), "bearer-a");
+
+        snapshot.set(SecretValue::new("bearer-b"));
+        assert_eq!(source.current().expose(), "bearer-b");
+        assert_eq!(
+            snapshot.previous().expect("retained generation").expose(),
+            "bearer-a"
+        );
     }
 
     #[test]

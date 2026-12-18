@@ -278,6 +278,56 @@ transport/SHM/RPC/dependency).**
   rust-ef 2.13。PostgreSQL 批量更新类型推断的逐行回退随该 rust-ef 版本发布；在此之前，
   跑 PG 真库测试需要本地打过补丁的 rust-ef 检出。
 
+## [Unreleased] — 密钥轮换与 mTLS 证书热加载（W-13 / W-03）
+
+### English
+
+**Secret rotation primitives and hot-reloadable mTLS client certificates (additive, default-off).**
+
+- **Core rotation seam.** New `ISecretProvider` port unifies env/file/store resolution behind a
+  trait; `StoreSecretProvider` adapts the existing `ISecretStore`, and `CommandSecretProvider` is a
+  fail-closed external-command placeholder. `ISecretSnapshot<T>` / `SecretSnapshot<T>` provide a hot,
+  immutable current/previous dual window with monotonic version, watch-based subscription and
+  low-cardinality `rotated_total` / `retained_total` counters. A failed reload keeps the old credential
+  and records a retention; a successful reload atomically promotes the old current to `previous`.
+  `SecretSource` carries only the source label and a truncated fingerprint; the startup summary and
+  `Debug` never print the material. `RotatingSecret` wraps a single-value rotating secret.
+- **mTLS client certificate hot reload.** Additive `ClientIdentity` / `ClientIdentitySnapshot` /
+  `HotReloadClientCertResolver` and `HttpClient::new_with_identity` read the latest certificate at
+  handshake time. A rotated certificate applies to newly established connections; pooled and in-flight
+  sessions keep their negotiated identity until drained. A failed parse retains the old certificate;
+  chain/key matching is validated by rustls with no verification downgrade. No new third-party
+  dependency.
+- **PDP bearer dynamic resolution.** `RotatingBearerSource` reads a rotating secret snapshot per
+  check through the additive `HttpAuthorizationClient::new_with_rotating_bearer` constructor; the
+  static and store-backed bearer paths are unchanged.
+- **Compatibility.** No public fields were added to existing public structs, existing public enums
+  gained no variants, and the static secret path keeps its exact previous behaviour. JWT signing-key,
+  JWKS verify-window and service-credential runtime wiring remain bounded follow-ups (see
+  `docs/design/secrets-rotation.md` §6).
+
+### 简体中文
+
+**密钥轮换原语与 mTLS 客户端证书热加载（加性、默认关闭）。**
+
+- **核心轮换接缝。** 新增 `ISecretProvider` 端口，把 env/file/store 解析统一到 trait 之后；
+  `StoreSecretProvider` 适配既有 `ISecretStore`，`CommandSecretProvider` 是 fail-closed 的外部
+  命令占位。`ISecretSnapshot<T>` / `SecretSnapshot<T>` 提供不可变的当前/上一代双窗口，带单调
+  版本号、watch 订阅与低基数 `rotated_total` / `retained_total` 计数。失败轮换保留旧凭据并
+  计数；成功轮换原子地把旧 current 晋升为 `previous`。`SecretSource` 只带来源标签与截断
+  指纹，启动摘要与 `Debug` 不打印材料。`RotatingSecret` 包装单值轮换密钥。
+- **mTLS 证书热加载。** 加性的 `ClientIdentity` / `ClientIdentitySnapshot` /
+  `HotReloadClientCertResolver` 与 `HttpClient::new_with_identity` 在握手时读取最新证书。
+  轮换对新建立的连接生效；池化与在途连接在排空前沿用协商身份。解析失败保留旧证书；链 /
+  密钥匹配由 rustls 校验，不降级校验。无新增第三方依赖。
+- **PDP bearer 动态解析。** `RotatingBearerSource` 经加性构造函数
+  `HttpAuthorizationClient::new_with_rotating_bearer` 每检查读取轮换快照；静态与 store 来源
+  路径不变。
+- **兼容性。** 既有公开 struct 未加公开字段，既有公开 enum 未加变体，静态密钥路径行为与此前
+  完全一致。JWT 签名密钥、JWKS 验签窗口与服务凭据的运行时装配为有界后续项（见
+  `docs/design/secrets-rotation.md` §6）。
+
+
 ## [Unreleased] — 协调平面：限流 / 原子预算 / fencing / 选主 / SingleFlight（W-08 / W-09）
 
 ### English

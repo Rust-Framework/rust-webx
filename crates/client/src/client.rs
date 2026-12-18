@@ -1,6 +1,7 @@
 //! Pooled HTTP client, request builder and streaming response body.
 
 use crate::call::Idempotency;
+use crate::client_identity::{ClientIdentitySnapshot, HotReloadClientCertResolver};
 use crate::error::HttpClientError;
 use crate::sse::SseStream;
 use async_trait::async_trait;
@@ -17,6 +18,7 @@ use hyper_util::client::legacy::connect::proxy::Tunnel;
 use hyper_util::client::legacy::connect::{Connect, HttpConnector};
 use hyper_util::client::legacy::Client as HyperClient;
 use hyper_util::rt::TokioExecutor;
+use rustls::client::ResolvesClientCert;
 use rustls::pki_types::{pem::PemObject, CertificateDer};
 use rustls::RootCertStore;
 use std::fmt;
@@ -26,6 +28,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::time::timeout;
@@ -730,6 +733,28 @@ impl HttpClient {
         name: impl Into<String>,
         options: HttpClientOptions,
     ) -> Result<Self, HttpClientError> {
+        Self::build_client(name, options, None)
+    }
+
+    /// Additive mTLS entry: same pool, timeouts and SSRF rules as
+    /// [`HttpClient::new`], but the client certificate is read from `identity`
+    /// at every handshake. A rotated certificate applies to connections
+    /// established after the snapshot update; already established pooled
+    /// sessions keep their negotiated identity until drained.
+    pub fn new_with_identity(
+        name: impl Into<String>,
+        options: HttpClientOptions,
+        identity: Arc<ClientIdentitySnapshot>,
+    ) -> Result<Self, HttpClientError> {
+        let resolver = Arc::new(HotReloadClientCertResolver::new(identity));
+        Self::build_client(name, options, Some(resolver))
+    }
+
+    fn build_client(
+        name: impl Into<String>,
+        options: HttpClientOptions,
+        identity: Option<Arc<dyn ResolvesClientCert>>,
+    ) -> Result<Self, HttpClientError> {
         let base: Uri = options.base_url.parse().map_err(|error| {
             HttpClientError::InvalidUrl(format!("{}: {error}", options.base_url))
         })?;
@@ -749,7 +774,7 @@ impl HttpClient {
         // to this inner connector; it must not reject the original https URI.
         http.enforce_http(false);
 
-        let tls = build_tls_config(&options)?;
+        let tls = build_tls_config(&options, identity)?;
         let builder = HttpsConnectorBuilder::new()
             .with_tls_config(tls)
             .https_or_http();
@@ -1111,8 +1136,12 @@ fn is_blocked_ipv4(ip: std::net::Ipv4Addr) -> bool {
 }
 
 /// Build the rustls client config: webpki roots, or a PEM bundle that replaces
-/// them (enterprise CA).
-fn build_tls_config(options: &HttpClientOptions) -> Result<rustls::ClientConfig, HttpClientError> {
+/// them (enterprise CA). When `identity` is present its resolver supplies the
+/// client certificate per handshake; the default path keeps no client auth.
+fn build_tls_config(
+    options: &HttpClientOptions,
+    identity: Option<Arc<dyn ResolvesClientCert>>,
+) -> Result<rustls::ClientConfig, HttpClientError> {
     // A workspace can enable both `ring` and `aws-lc-rs`; rustls then refuses
     // to pick a process provider automatically. The framework pins `ring`;
     // an application that installed its own provider first keeps it.
@@ -1153,7 +1182,9 @@ fn build_tls_config(options: &HttpClientOptions) -> Result<rustls::ClientConfig,
         None => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
     }
 
-    Ok(rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth())
+    let builder = rustls::ClientConfig::builder().with_root_certificates(roots);
+    Ok(match identity {
+        Some(resolver) => builder.with_client_cert_resolver(resolver),
+        None => builder.with_no_client_auth(),
+    })
 }

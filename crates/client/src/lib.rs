@@ -36,6 +36,7 @@
 
 pub mod call;
 mod client;
+mod client_identity;
 mod error;
 mod registry;
 mod service_token;
@@ -49,6 +50,7 @@ pub use client::{
     BodySource, HttpClient, HttpClientOptions, IHttpClient, OutboundRequest, OutboundResponse,
     ResponseStream,
 };
+pub use client_identity::{ClientIdentity, ClientIdentitySnapshot, HotReloadClientCertResolver};
 pub use error::HttpClientError;
 pub use registry::{HttpClientRegistry, IHttpClientFactory};
 pub use service_token::ServiceTokenHttpClient;

@@ -53,6 +53,7 @@ pub mod request_context;
 pub mod resilience;
 pub mod route;
 pub mod routing;
+pub mod secret_rotation;
 pub mod secrets;
 pub mod security;
 pub mod single_flight;
@@ -101,6 +102,7 @@ pub use routing::*;
 /// Incremental-update contract owned by `rust-core`; re-exported so business
 /// crates depend on one crate name (`webx_core::IPatchable`).
 pub use rust_core::IPatchable;
+pub use secret_rotation::*;
 pub use secrets::*;
 pub use security::*;
 pub use single_flight::*;

@@ -52,8 +52,10 @@ Rules:
 - Retries only for classes configured in `RetryPolicy::retry_on` (default:
   connect, timeout, 429, 502, 503, 504), only for `Safe` or `Key(k)` requests,
   only for buffered/replayable bodies, capped by `max_attempts` (≤ 4),
-  backoff `Retry-After` honored when present, and by a token-bucket retry
-  budget (success replenishes, each retry consumes one token; default 10%).
+  backoff `Retry-After` honored when present (parsed as delta-seconds or an
+  HTTP-date, clamped to the policy's `max_delay` so an oversized hint cannot
+  sleep indefinitely), and by a token-bucket retry budget (success replenishes,
+  each retry consumes one token; default 10%).
 - Backoff sleeps count against the remaining `RequestBudget`; exhaustion
   returns `BudgetExhausted`.
 - `Idempotency::Key(k)` sets `Idempotency-Key: k` when absent; every retry
@@ -94,6 +96,62 @@ slot (builder call order preserved) and rust-dix validates capabilities at
 provider build time, reporting missing/forbidden/duplicate capabilities together
 in one startup error. `ServiceCollection::module/profile` are the underlying
 collection entries.
+
+## Local `[patch.crates-io]` for rust-dix 1.3 (temporary)
+
+### Why the patch exists
+
+The M1 host bridge (`HostBuilder::module` / `HostBuilder::profile`) uses the
+`IModule`, `HostProfile` and `Capability` types that ship in **rust-dix 1.3**.
+rust-dix 1.3 is not published to crates.io yet; the workspace currently pins the
+sibling checkout (`../rust-dix`) through a `[patch.crates-io]` section in the
+root `Cargo.toml`:
+
+```toml
+[patch.crates-io]
+rust-dix = { path = "../rust-dix/crates/dix" }
+rust-core = { path = "../rust-dix/crates/core" }
+rust-dix-macros = { path = "../rust-dix/crates/macros" }
+```
+
+- `rust-dix` itself is the new DI framework crate; the patch points at the
+  1.3 checkout so `module`/`profile` resolve the new API.
+- `rust-core` (the shared error carrier `AppError`) is patched to the same
+  sibling source: rust-dix 1.3 depends on rust-core through its own checkout,
+  and patching it to the same source keeps one `AppError` type across this
+  workspace (otherwise `From<RdiError>` sees two `rust_core` versions and the
+  conversion does not match).
+- `rust-dix-macros` is patched to the matching 1.3.0 derive-macro source so
+  macros and the crate they derive for stay on one version.
+
+The workspace dependency declaration still reads `rust-dix = "1.2"` /
+`rust-dix-macros = "1.0"` / `rust-core = "0.1"`; the `[patch]` section only
+swaps the local source for that range. This mirrors the 2.10 pin comment in
+the same manifest: do not loosen the range until 1.3 is published.
+
+### Known limitation: a standalone clone does not build this branch
+
+Because the patch is a relative path (`../rust-dix`), checking out only this
+repository without the sibling `rust-dix` directory next to it fails to resolve
+`rust-dix` 1.3: `cargo build`/`cargo test` error on the patched dependency
+missing its path. This is expected for the iteration period, not a code bug;
+local development and CI for this branch must clone both repositories as
+siblings (`../rust-dix` and `../rust-webx`).
+
+### Cleanup once rust-dix 1.3 is published
+
+1. Publish rust-dix 1.3 (dix, core, macros) to crates.io.
+2. In the root `Cargo.toml`, delete the entire `[patch.crates-io]` section
+   (`rust-dix`, `rust-core`, `rust-dix-macros` path entries).
+3. Bump the workspace dependency ranges: `rust-dix` to `"1.3"`,
+   `rust-dix-macros` to `"1.3"` (and `rust-core` to the published 1.3-aligned
+   range if rust-dix 1.3 pulls that version), matching the actual published
+   versions.
+4. Run `cargo update -p rust-dix -p rust-core -p rust-dix-macros` to refresh
+   `Cargo.lock` against crates.io, then `cargo +1.99.1 check --workspace --all-targets`
+   and the test suite to confirm the published versions build cleanly.
+5. Remove this subsection and the "sibling checkout" note from the CHANGELOG
+   entry once the patch is gone.
 
 ## Protocol contract and baseline (W-16)
 

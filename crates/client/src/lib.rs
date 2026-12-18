@@ -18,8 +18,9 @@
 //!
 //! * one HTTP stack (`hyper` + `hyper-util` + `hyper-rustls`), not a second one;
 //! * request bodies are bytes for now — streaming uploads are a follow-up;
-//! * retries/circuit breaking are a follow-up (`rust-webx-client` exposes the
-//!   typed [`HttpClientError::is_connect`] signal they need).
+//! * retry/circuit-breaking/bulkhead policy lives in [`call`] (`CallPolicy`,
+//!   `PolicyHttpClient`), wrapping the existing [`HttpClient`] and leaving its
+//!   non-2xx-is-a-response convention intact.
 //!
 //! ```ignore
 //! let client = HttpClient::new("openai", HttpClientOptions::new("https://api.openai.com"))?;

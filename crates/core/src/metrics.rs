@@ -8,6 +8,8 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+pub mod contract;
+
 /// A counter that only increases.
 pub trait Counter: Send + Sync {
     /// Add `value`.

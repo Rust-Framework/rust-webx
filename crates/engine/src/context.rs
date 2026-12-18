@@ -59,6 +59,8 @@ pub struct EngineContext {
     /// `x-trace-id` response header carries and handlers read through
     /// `RequestContext::trace_id()`.
     trace_id: Option<String>,
+    /// Whitelist-filtered baggage parsed from the inbound `baggage` header.
+    baggage: Option<Arc<webx_core::baggage::Baggage>>,
     /// Client information resolved by the host's `ClientInfo` middleware.
     client_info: Option<webx_core::client_info::ClientInfo>,
     /// End-to-end budget for outbound calls made while handling this request.
@@ -181,6 +183,7 @@ impl EngineContext {
             claims: None,
             dispatch_runtime: None,
             trace_id: None,
+            baggage: None,
             client_info: None,
             request_budget: webx_core::time::RequestBudget::unlimited(),
             upgrade: None,
@@ -518,6 +521,14 @@ impl IHttpContext for EngineContext {
 
     fn set_trace_id(&mut self, trace_id: &str) {
         self.trace_id = Some(trace_id.to_string());
+    }
+
+    fn baggage(&self) -> Option<Arc<webx_core::baggage::Baggage>> {
+        self.baggage.clone()
+    }
+
+    fn set_baggage(&mut self, baggage: Option<Arc<webx_core::baggage::Baggage>>) {
+        self.baggage = baggage;
     }
 
     fn elapsed(&self) -> Option<std::time::Duration> {

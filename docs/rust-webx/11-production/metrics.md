@@ -163,6 +163,26 @@ order_seconds_sum{channel="web"} 0.42
 | `realtime_connection_closes_total{code}` | counter | 关闭码分布 |
 | `realtime_message_dispatch_seconds` | histogram | 消息即请求分发延迟 |
 
+## 审计指标（W-14）
+
+审计 sink 通过 `IMeter` 上报，无注册 meter 时全部走空操作：
+
+| 指标 | 类型 | 标签 | 含义 |
+|---|---|---|---|
+| `webx_audit_events_total` | counter | `outcome ∈ {accepted, dropped}` | 审计记录被接受 / 被有界队列丢弃 |
+| `webx_audit_queue_depth` | gauge | — | 当前排队待 drain 的审计记录数 |
+
+丢弃只在队列满时发生，按 `AuditDropPolicy` 选择丢新或逐出最旧；审计失败 / 慢持久化
+不影响业务成功路径。审计记录本身在入队前脱敏，秘密值不进指标、日志或报告。
+
+## 指标契约表
+
+框架自有系列的名称、类型、标签、有界 outcome 值域与基数纪律，集中登记在
+`crates/core/src/metrics/contract.rs` 的 `CONTRACTS` 静态表，并由契约测试锁定：
+名称唯一且 snake_case、counter 以 `_total` 结尾（三个历史 PDP 缓存计数器例外）、
+标签键在白名单内且不在敏感黑名单、`outcome`/`status` 标签必须有有界取值。
+新增系列必须先加契约条目并同批更新本文档。
+
 ## 执行器指标
 
 | 指标 | 类型 | 标签 |
@@ -218,6 +238,9 @@ let executor = GatewayExecutor::new(catalog, router)
 - 出站：`rust-webx-client` 在未显式设置 `traceparent` 时，用当前
   `RequestContext::trace_id()` 注入 `00-{trace_id}-{span}-01`；显式 header 优先。
 - 只有 32-hex trace id 才会注入；`x-request-id` 是任意字符串时跳过。
+- Baggage：入站 `baggage` 头经闭默认白名单过滤后存入请求上下文；出站在 `traceparent`
+  之后注入放行后的 `baggage` 头。白名单默认空，键 / 对数 / 值长有界，详见
+  [observability-contract.md](../../design/observability-contract.md) §9。
 
 ## 标签纪律
 

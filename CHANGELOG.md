@@ -2,6 +2,77 @@
 
 All notable changes to **rust-webx** are documented in this file.
 
+## [Unreleased] — 可观测与审计：指标契约 / outbound span / baggage 白名单 / 有界审计队列 / 启动报告（W-14 / D-04）
+
+### English
+
+**Observability and audit: metric contracts, `webx.outbound` span, closed-default baggage
+whitelist, bounded audit queue and the structured startup report (additive, default-off).**
+
+- **Metric contract.** Every framework-owned series is registered in a static `CONTRACTS`
+  table (`crates/core/src/metrics/contract.rs`): name, kind, producer side, labels, bounded
+  outcome values and cardinality. Contract tests lock unique snake_case names, the `_total`
+  counter suffix (legacy PDP cache counters excepted), allowed/blocked label keys, and bounded
+  outcome enums. No second metrics system is introduced; existing `IMeter` behaviour and the
+  `/metrics` output are unchanged.
+- **Outbound span.** Each outbound HTTP call is wrapped in a DEBUG `webx.outbound` span
+  (`target = webx.outbound`) with fields `client`, `attempt`, `outcome`, `retry_reason`.
+  `CallError::reason()` returns a stable failure class (`status`, `connect`, `timeout`,
+  `reset`, `tls`, `protocol`, `overloaded`, `budget`, `cancelled`, `decode`).
+- **Baggage propagation.** A closed-default `BaggageWhitelist` filters the inbound `baggage`
+  header; only explicitly allowed keys survive, bounded to 16 pairs, 64-byte keys, 128-byte
+  values, with `;properties` stripped and separators escaped. The filtered pairs ride the
+  existing request-context/traceparent machinery and are injected outbound after `traceparent`.
+- **Audit port.** New `IAuditSink` port with the disabled `NoopAuditSink` default. Records are
+  redacted before enqueue: sensitive keys are replaced wholesale; other values and `detail`
+  scrub Bearer tokens, JWT-shaped strings and cookie assignments. `BoundedAuditSink` queues
+  records behind a configurable capacity (default 1024) with `DropNewest`/`DropOldest` policy;
+  `spawn()` starts the drain worker, `new()` keeps one worker-free for deterministic tests,
+  `shutdown()` stops and flushes. Metrics: `webx_audit_events_total{outcome}` and
+  `webx_audit_queue_depth`. Audit failures never turn a successful business operation into a
+  failure.
+- **Startup report (D-04).** dix owns the `StartupReport` data shape, snapshot, JSON and log
+  summary; the host enriches it with listeners (`App.Urls`), probes (health registry snapshot),
+  secret-source fingerprints and warnings. Secret sources carry a source label and an opaque
+  truncated SHA-256 fingerprint only — no plaintext secret. After warmup the one-line summary
+  logs at INFO and the full JSON at DEBUG.
+- **Compatibility.** No new third-party transport or dependency. Existing public structs gained
+  no public fields, existing public enums no variants, and the default runtime path keeps its
+  previous behaviour. Cross-broker `traceparent` transport and the in-process OTel exporter remain
+  P2. See `docs/design/observability-contract.md` and `docs/design/red-team-w14-observability-audit.md`.
+
+### 简体中文
+
+**可观测与审计：指标契约、`webx.outbound` span、闭默认 baggage 白名单、有界审计队列与
+结构化启动报告（加性、默认关闭）。**
+
+- **指标契约。** 框架自有系列集中登记在静态 `CONTRACTS` 表（`crates/core/src/metrics/
+  contract.rs`）：名称、类型、来源侧、标签、有界 outcome 值域与基数纪律。契约测试锁定
+  名称唯一且 snake_case、counter 以 `_total` 结尾（三个历史 PDP 缓存计数器例外）、标签键
+  在白名单内且不在敏感黑名单、outcome/status 标签必须有有界取值。未引入第二套指标系统；
+  既有 `IMeter` 行为与 `/metrics` 输出不变。
+- **出站 span。** 每次出站 HTTP 调用由 DEBUG 级 `webx.outbound` span（`target =
+  webx.outbound`）包裹，字段 `client`、`attempt`、`outcome`、`retry_reason`。
+  `CallError::reason()` 给出稳定失败归类（`status` / `connect` / `timeout` / `reset` /
+  `tls` / `protocol` / `overloaded` / `budget` / `cancelled` / `decode`）。
+- **Baggage 传播。** 闭默认 `BaggageWhitelist` 过滤入站 `baggage` 头；仅显式放行的键
+  保留，对数 16、键长 64、值长 128 有界，剥离 `;properties`，分隔符转义。过滤后的对
+  复用既有请求上下文 / traceparent 机制，出站在 `traceparent` 之后注入。
+- **审计端口。** 新增 `IAuditSink` 端口，默认 `NoopAuditSink` 静默丢弃。记录入队前脱敏：
+  敏感键整值替换；其余值与 `detail` 抹除 Bearer 令牌、JWT 形态串与 Cookie 赋值。
+  `BoundedAuditSink` 队列容量可配（默认 1024），策略 `DropNewest` / `DropOldest`；
+  `spawn()` 起 drain worker，`new()` 无 worker 供确定性测试，`shutdown()` 退出并排空。
+  指标 `webx_audit_events_total{outcome}`、`webx_audit_queue_depth`。审计失败不影响业务
+  成功路径。
+- **启动报告（D-04）。** dix 拥有 `StartupReport` 结构、快照、JSON 与日志摘要；host 追加
+  监听端点（`App.Urls`）、探针（健康注册表快照）、秘密来源指纹与告警。秘密来源只带来源
+  标签与不透明截断 SHA-256 指纹，不含明文秘密。warmup 后一行摘要走 INFO，完整 JSON 走
+  DEBUG。
+- **兼容性。** 未新增第三方传输或依赖；既有公开 struct 未加公开字段、既有公开 enum 未加
+  变体，默认运行路径行为与既往一致。跨 broker `traceparent` 传输与进程内 OTel exporter
+  保持 P2。详见 `docs/design/observability-contract.md` 与
+  `docs/design/red-team-w14-observability-audit.md`。
+
 
 ## [Unreleased] — 实时集群：帧信封 / 节点去重 / 续传裁剪 / 准入 / 降级（W-10）
 
@@ -75,7 +146,6 @@ transport/SHM/RPC/dependency).**
   默认运行路径行为完全不变。Redis 活集成测试由 `WEBX_REDIS_URL` 门控，本迭代未连真实 Redis 运行；
   离线降级路径用不可达端口的 fake 连接验证。详见 `docs/design/realtime-cluster-w10.md`。
 
->>>>>>> 672260e (feat(realtime): W-10 cluster frame envelope, dedupe, resume trimming, admission and degradation)
 ## [Unreleased] — AI 聚合域 Redis 配额平面（W-11）
 
 ### English
@@ -140,7 +210,6 @@ transport/SHM/RPC/dependency).**
   enum 未加变体，默认运行路径行为不变；Redis 未被引入 `ai-core`。Redis 活集成测试由
   `WEBX_REDIS_URL` 门控，本迭代未连真实 Redis 运行。详见
   `docs/design/ai-redis-quota.md`。
-=======
 
 ## [Unreleased] — 协调平面：限流 / 原子预算 / fencing / 选主 / SingleFlight（W-08 / W-09）
 

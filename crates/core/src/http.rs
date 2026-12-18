@@ -494,6 +494,22 @@ pub trait IHttpContext: IClaimsExt + Send {
         self.set_trace_id(&trace_id);
     }
 
+    /// The whitelist-filtered baggage parsed from the inbound `baggage` header.
+    ///
+    /// Handlers and outbound clients read it through
+    /// [`RequestContext::baggage`](crate::request_context::RequestContext::baggage).
+    /// The default is `None` so alternative context implementations keep
+    /// compiling; such hosts simply carry no baggage.
+    fn baggage(&self) -> Option<Arc<crate::baggage::Baggage>> {
+        None
+    }
+
+    /// Record filtered baggage for this request.
+    ///
+    /// Called by the tracing middleware after parsing the inbound `baggage`
+    /// header through the whitelist. The default is a no-op.
+    fn set_baggage(&mut self, _baggage: Option<Arc<crate::baggage::Baggage>>) {}
+
     /// End-to-end remaining time budget for outbound calls made while handling
     /// this request.
     ///

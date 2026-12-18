@@ -389,8 +389,10 @@ fn generate_dispatch_fn(
                 // value that is written to the `x-trace-id` response header.
                 let trace_id = ::webx::RequestContext::trace_id()
                     .or_else(|| ctx.trace_id().map(|id| ::std::sync::Arc::<str>::from(id)));
+                let baggage = ::webx::RequestContext::baggage()
+                    .or_else(|| ctx.baggage());
 
-                ::webx::RequestContext::run_with_trace(identity, trace_id, async move {
+                ::webx::RequestContext::run_with_trace_and_baggage(identity, trace_id, baggage, async move {
                     // One declaration on the request struct decides every field's
                     // source; failures come back as a 400 with `errors` per field.
                     let request: #ty =

@@ -30,6 +30,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use thiserror::Error;
+use tracing::Instrument;
 use webx_core::error::{default_code_for_status, status_is_retryable, Error, ErrorKind};
 use webx_core::metrics::IMeter;
 use webx_core::resilience::{
@@ -198,6 +199,24 @@ impl CallError {
             Self::BudgetExhausted => 504,
             Self::Cancelled => 499,
             Self::Decode(_) => 502,
+        }
+    }
+
+    /// Short stable failure class for the outbound span `retry_reason` attribute.
+    pub fn reason(&self) -> &'static str {
+        match self {
+            Self::Status { .. } => "status",
+            Self::Transport { kind, .. } => match kind {
+                TransportErrorKind::Connect => "connect",
+                TransportErrorKind::Timeout => "timeout",
+                TransportErrorKind::Reset => "reset",
+                TransportErrorKind::Tls => "tls",
+                TransportErrorKind::Protocol => "protocol",
+            },
+            Self::Overloaded { .. } => "overloaded",
+            Self::BudgetExhausted => "budget",
+            Self::Cancelled => "cancelled",
+            Self::Decode(_) => "decode",
         }
     }
 
@@ -573,6 +592,39 @@ impl PolicyHttpClient {
     }
 
     async fn run_attempts(
+        &self,
+        request: OutboundRequest,
+    ) -> Result<(OutboundResponse, u32), (CallError, u32)> {
+        let span = tracing::debug_span!(
+            target: "webx.outbound",
+            "webx.outbound",
+            client = %self.name,
+            attempt = tracing::field::Empty,
+            outcome = tracing::field::Empty,
+            retry_reason = tracing::field::Empty,
+        );
+        let result = self
+            .run_attempts_inner(request)
+            .instrument(span.clone())
+            .await;
+
+        let attempts = match &result {
+            Ok((_, attempts)) => *attempts,
+            Err((_, attempts)) => *attempts,
+        };
+        let outcome = match &result {
+            Ok((response, _)) => outcome_label_for_status(response.status),
+            Err((error, _)) => outcome_label_for_error(error),
+        };
+        span.record("attempt", attempts);
+        span.record("outcome", outcome);
+        if let Err((error, _)) = &result {
+            span.record("retry_reason", error.reason());
+        }
+        result
+    }
+
+    async fn run_attempts_inner(
         &self,
         request: OutboundRequest,
     ) -> Result<(OutboundResponse, u32), (CallError, u32)> {

@@ -13,8 +13,10 @@
 
 pub mod action;
 pub mod app;
+pub mod audit;
 pub mod auth;
 pub mod authorization;
+pub mod baggage;
 pub mod budget;
 pub mod cache;
 pub mod client_info;

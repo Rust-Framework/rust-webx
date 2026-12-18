@@ -42,15 +42,18 @@ impl IEndpoint for RequestEndpoint {
             .claims()
             .map(|claims| Arc::new(webx_core::auth::IdentityUser::from_claims(claims)));
         let trace_id = ctx.trace_id().map(Arc::<str>::from);
+        let baggage = ctx.baggage();
         // Build the handler future *inside* the scope: a custom endpoint that
         // reads RequestContext while constructing its future must see the same
         // identity/trace the request carries.
-        let outcome =
-            webx_core::request_context::RequestContext::run_with_trace(identity, trace_id, async {
-                (self.handler)(ctx).await
-            })
-            .instrument(span.clone())
-            .await;
+        let outcome = webx_core::request_context::RequestContext::run_with_trace_and_baggage(
+            identity,
+            trace_id,
+            baggage,
+            async { (self.handler)(ctx).await },
+        )
+        .instrument(span.clone())
+        .await;
         span.record("status", u64::from(ctx.response().status()));
         outcome
     }
@@ -226,8 +229,12 @@ impl IEndpoint for StubEndpoint {
             .claims()
             .map(|claims| Arc::new(webx_core::auth::IdentityUser::from_claims(claims)));
         let trace_id = ctx.trace_id().map(Arc::<str>::from);
-        let outcome =
-            webx_core::request_context::RequestContext::run_with_trace(identity, trace_id, async {
+        let baggage = ctx.baggage();
+        let outcome = webx_core::request_context::RequestContext::run_with_trace_and_baggage(
+            identity,
+            trace_id,
+            baggage,
+            async {
                 if !self.authorize(ctx).await? {
                     return Ok(());
                 }
@@ -248,9 +255,10 @@ impl IEndpoint for StubEndpoint {
                 )
                 .await;
                 Ok(())
-            })
-            .instrument(span.clone())
-            .await;
+            },
+        )
+        .instrument(span.clone())
+        .await;
         span.record("status", u64::from(ctx.response().status()));
         outcome
     }
@@ -308,16 +316,21 @@ impl webx_engine::RouteTarget for DirectRouteTarget {
             .claims()
             .map(|claims| Arc::new(webx_core::auth::IdentityUser::from_claims(claims)));
         let trace_id = ctx.trace_id().map(Arc::<str>::from);
-        let outcome =
-            webx_core::request_context::RequestContext::run_with_trace(identity, trace_id, async {
+        let baggage = ctx.baggage();
+        let outcome = webx_core::request_context::RequestContext::run_with_trace_and_baggage(
+            identity,
+            trace_id,
+            baggage,
+            async {
                 if !self.auth.authorize(ctx).await? {
                     return Ok(());
                 }
                 let result = (self.dispatch)(ctx as &mut dyn IHttpContext, self.encoder).await?;
                 ctx.write_endpoint_result(result).await
-            })
-            .instrument(span.clone())
-            .await;
+            },
+        )
+        .instrument(span.clone())
+        .await;
         span.record("status", u64::from(ctx.response().status()));
         outcome
     }

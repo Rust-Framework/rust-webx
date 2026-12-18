@@ -10,6 +10,8 @@ tokio::task_local! {
     static IDENTITY: Option<Arc<IdentityUser>>;
     /// The trace id of the current request, if the host assigned one.
     static TRACE_ID: Option<Arc<str>>;
+    /// The whitelist-filtered baggage carried by the current request.
+    static BAGGAGE: Option<Arc<crate::baggage::Baggage>>;
     /// The real-time connection a message is being processed for.
     static CONNECTION: Arc<crate::realtime::ConnectionContext>;
 }
@@ -83,8 +85,28 @@ impl RequestContext {
     where
         F: Future<Output = R>,
     {
+        Self::run_with_trace_and_baggage(identity, trace_id, None, f).await
+    }
+
+    /// Run an async block with `identity`, `trace_id` and filtered `baggage` in
+    /// scope.
+    ///
+    /// The HTTP adapter uses this to carry the whitelist-filtered
+    /// [`Baggage`](crate::baggage::Baggage) parsed from the inbound `baggage`
+    /// header; outbound clients read [`Self::baggage`] and serialize only the
+    /// retained pairs. Pass `None` for a request with no baggage (the default
+    /// for existing callers).
+    pub async fn run_with_trace_and_baggage<F, R>(
+        identity: Option<Arc<IdentityUser>>,
+        trace_id: Option<Arc<str>>,
+        baggage: Option<Arc<crate::baggage::Baggage>>,
+        f: F,
+    ) -> R
+    where
+        F: Future<Output = R>,
+    {
         let connection = Self::connection();
-        Self::scope_with_connection(identity, trace_id, connection, f).await
+        Self::scope_with_connection(identity, trace_id, baggage, connection, f).await
     }
 
     /// Run an async block for a real-time **message**, with the connection that
@@ -107,7 +129,7 @@ impl RequestContext {
         CONNECTION
             .scope(
                 connection,
-                IDENTITY.scope(identity, TRACE_ID.scope(trace_id, f)),
+                IDENTITY.scope(identity, TRACE_ID.scope(trace_id, BAGGAGE.scope(None, f))),
             )
             .await
     }
@@ -115,6 +137,7 @@ impl RequestContext {
     async fn scope_with_connection<F, R>(
         identity: Option<Arc<IdentityUser>>,
         trace_id: Option<Arc<str>>,
+        baggage: Option<Arc<crate::baggage::Baggage>>,
         connection: Option<Arc<crate::realtime::ConnectionContext>>,
         f: F,
     ) -> R
@@ -126,11 +149,21 @@ impl RequestContext {
                 CONNECTION
                     .scope(
                         connection,
-                        IDENTITY.scope(identity, TRACE_ID.scope(trace_id, f)),
+                        IDENTITY.scope(
+                            identity,
+                            TRACE_ID.scope(trace_id, BAGGAGE.scope(baggage, f)),
+                        ),
                     )
                     .await
             }
-            None => IDENTITY.scope(identity, TRACE_ID.scope(trace_id, f)).await,
+            None => {
+                IDENTITY
+                    .scope(
+                        identity,
+                        TRACE_ID.scope(trace_id, BAGGAGE.scope(baggage, f)),
+                    )
+                    .await
+            }
         }
     }
 
@@ -162,6 +195,15 @@ impl RequestContext {
     /// middleware.
     pub fn trace_id() -> Option<Arc<str>> {
         TRACE_ID.try_with(|trace| trace.clone()).ok().flatten()
+    }
+
+    /// The whitelist-filtered baggage of the current request, if any.
+    ///
+    /// `None` outside a request scope and for requests whose inbound `baggage`
+    /// header carried no allowed pair. Outbound clients serialize this value
+    /// into the `baggage` header; nothing else reads it.
+    pub fn baggage() -> Option<Arc<crate::baggage::Baggage>> {
+        BAGGAGE.try_with(|baggage| baggage.clone()).ok().flatten()
     }
 
     /// The current operator id (`IdentityUser::id`), if authenticated.

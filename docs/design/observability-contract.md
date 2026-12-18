@@ -158,7 +158,11 @@ token 过期等）时读 session 层信号（`IConnection::close_reason()`、`Ss
 
 - span 名、`target`、级别、父/子关系；
 - 字段名、字段类型、枚举取值；
-- 事件名（`event` 字段值）、事件字段与级别。
+- 事件名（`event` 字段值）、事件字段与级别；
+- 出站 span `webx.outbound` 的字段（`client`、`attempt`、`outcome`、`retry_reason`）；
+- baggage 白名单键名、键/值长度与对数上限；
+- 审计记录字段、脱敏规则与审计 sink 指标名；
+- D-04 启动报告字段、来源标签与指纹格式（不含明文秘密）。
 
 规则：
 
@@ -201,3 +205,91 @@ cargo clippy -p rust-webx-host --all-targets -- -D warnings
 `RequestContext::trace_id()` 一致；`auth.authenticate` → `http.route_match` →
 `http.handler` → `http.binding` 的父子层级与字段；SSE 与 WebSocket 的
 `connection.opened`/`connection.closed` 各一次且 `connection_id`/`trace_id` 一致。
+
+---
+
+## 9. Baggage 传播（白名单，closed-default）
+
+W3C `baggage` 是随 trace 同行的应用自定义键值对，是经典的标识泄露与内存增长通道。
+框架对它采用**闭默认白名单**：入站 `baggage` 头中的一对键值，只有在键被显式放行、
+且对数 / 键长 / 值长 / 字符都在界内时才保留；其余一律丢弃。
+
+| 约束 | 取值 |
+|---|---|
+| 对数上限 | 16 |
+| 键长度上限 | 64 |
+| 值长度上限 | 128 |
+| 白名单默认 | **空**：不放行任何键，除非应用 / 运维显式加入 |
+| 重复键 | 后写覆盖（last-wins）；`;properties` 剥离 |
+| 序列化 | 空格 / 逗号 / 分号 / 控制字符转义；只序列化放行后的对 |
+
+落点：
+
+- 解析 / 白名单 / 序列化：`crates/core/src/baggage.rs`（`BaggageWhitelist`、`Baggage`、
+  `ParsedBaggage`）。
+- 请求上下文持有：`crates/core/src/request_context.rs`（`BAGGAGE` task-local、
+  `run_with_trace_and_baggage`、`baggage()`）。
+- 入站解析：`crates/host/src/request_tracing.rs`（`with_baggage_keys` 注册白名单键；
+  invoke 时解析入站 `baggage` 头，经白名单后 `set_baggage`）。
+- 出站注入：`crates/client/src/client.rs`（`outgoing_baggage()`，在 `traceparent` 之后
+  注入出站 `baggage` 头）。
+
+**安全纪律**：session、user、tenant、request 等标识不得加入 baggage 白名单；是否放行
+某个键必须先评审其携带的内容。baggage 不引入新的传输或通道，复用既有 trace 上下文
+机制。
+
+## 10. 出站 span `webx.outbound`
+
+每个出站 HTTP 调用在 `target = "webx.outbound"` 上挂一个 DEBUG span，包裹整次尝试循环；
+单次尝试的失败类别由 `CallError::reason()` 给出稳定归类，供指标与日志聚合。
+
+| 字段 | 类型 | 语义 |
+|---|---|---|
+| `client` | string | 命名客户端（静态名，低基数） |
+| `attempt` | integer | 尝试序号（从 1 起） |
+| `outcome` | enum | `ok` / `business_4xx` / `retryable_5xx` / `rate_limited` / `timeout` / `transport` / `overloaded` / `budget` / `cancelled` |
+| `retry_reason` | enum | 触发重试的失败类别：`status` / `connect` / `timeout` / `reset` / `tls` / `protocol` / `overloaded` / `budget` / `cancelled` / `decode` |
+
+落点：`crates/client/src/call.rs`（`debug_span!` 包装 `run_attempts_inner`；`CallError::reason()`）。
+span 级别仍是契约：DEBUG，默认 INFO subscriber 不创建。
+
+## 11. 审计端口与有界队列（W-14）
+
+业务代码把一条安全 / 合规事件交给注入的 `IAuditSink`；端口契约要求 `record()` **非阻塞**：
+入队或丢弃后立即返回，落盘 / 外发在业务成功路径之外完成。sink 慢或失败绝不能把成功
+业务操作变成失败。
+
+- 记录结构：`AuditRecord { event, actor, tenant, trace_id, resource, action, detail, metadata }`。
+- 默认 sink：`NoopAuditSink`，静默丢弃；未注册实现时不创建记录、队列或 worker。
+- 脱敏（`redact_record`）：敏感键整值替换为 `***`；其余值与 `detail` 抹除 Bearer 令牌、
+  JWT 形态串与 Cookie 赋值。敏感键判定覆盖 token / secret / password / passwd / cookie /
+  authorization / auth / api_key / apikey / access_key / refresh_token / client_secret /
+  private_key / jwt，以及 `_key` / `_token` 后缀、`secret` 前缀。
+- 有界实现 `BoundedAuditSink`：容量可配（默认 1024），`AuditDropPolicy` 为
+  `DropNewest`（默认，丢新保旧）或 `DropOldest`（逐出最旧腾位）；`spawn()` 起 drain
+  worker，`new()` 无 worker 供确定性测试；`shutdown()` 通知 worker 退出并排空剩余队列。
+- 指标：`webx_audit_events_total{outcome ∈ {accepted, dropped}}`、`webx_audit_queue_depth`。
+  队列锁只在入队 / 逐出时持有，深度 / 计数在锁外刷新，避免非可重入互斥锁二次加锁自死锁。
+
+落点：`crates/core/src/audit.rs`。
+
+## 12. 启动报告（D-04）
+
+dix 拥有 `StartupReport` 数据结构、集合快照、JSON 序列化与日志摘要渲染；host 层在装配时
+把主机专属条目追加进去：监听端点、探针、秘密来源指纹、启动告警。报告**绝不**存放秘密
+明文：秘密来源只记录来源标签 + 可选不透明指纹（截断 SHA-256，`sha256:<16 hex>`）。
+
+| 报告条目 | 来源 |
+|---|---|
+| 端点 / 监听 | `App.Urls` 解析 scheme 与绑定地址 |
+| 探针 | `HealthCheckRegistry::snapshot()` 条目名 |
+| 秘密来源 | JWT 槽：内联密钥 → 标签 `jwt:secret` + 指纹；密钥文件 → `jwt:file:<file>`；无密钥 → `jwt:none` |
+| 告警 | 单机单副本、JWT 密钥短于 32 字节、未注册探针等 |
+| 迁移版本 | 由宿主在注册迁移段后写入；当前宿主配置节暂无迁移版本时保持 `None` |
+
+运行期行为：warmup 完成、启动探针转 200 前，INFO 输出一行 `log_summary()`，DEBUG 输出
+完整 JSON。摘要与 JSON 都只带标识、生命周期、计数与指纹。
+
+落点：`crates/dix/.../startup_report.rs`（dix 侧模型与渲染）；
+`crates/host/src/startup_report.rs`（host 装配与指纹）；`crates/host/src/server.rs`
+（`PreparedHost` 快照、`assemble` 装配、`run_on` 输出）。

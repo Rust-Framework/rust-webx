@@ -221,7 +221,9 @@ pub fn handler_impl(attr: TokenStream, item: TokenStream) -> TokenStream {
                 });
                 let __trace = ::webx::RequestContext::trace_id()
                     .or_else(|| ctx.trace_id().map(|id| ::std::sync::Arc::<str>::from(id)));
-                ::webx::RequestContext::run_with_trace(__identity, __trace, async move {
+                let __baggage = ::webx::RequestContext::baggage()
+                    .or_else(|| ctx.baggage());
+                ::webx::RequestContext::run_with_trace_and_baggage(__identity, __trace, __baggage, async move {
                     let __request: #req_ty =
                         ::webx::bind_request::<#req_ty>(&mut *ctx).await?;
                     #construct_handler

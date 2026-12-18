@@ -2,6 +2,8 @@
 
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use webx_core::baggage::{Baggage, BaggageWhitelist};
 use webx_core::error::Result;
 use webx_core::http::IHttpContext;
 use webx_core::middleware::IMiddleware;
@@ -11,14 +13,33 @@ static TRACE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub struct RequestTracing {
     pub log_all: bool,
+    /// Closed-default whitelist for inbound `baggage` keys. Empty: every
+    /// baggage pair is dropped.
+    baggage_whitelist: BaggageWhitelist,
 }
 
 impl RequestTracing {
     pub fn new() -> Self {
-        Self { log_all: true }
+        Self {
+            log_all: true,
+            baggage_whitelist: BaggageWhitelist::empty(),
+        }
     }
     pub fn errors_only() -> Self {
-        Self { log_all: false }
+        Self {
+            log_all: false,
+            baggage_whitelist: BaggageWhitelist::empty(),
+        }
+    }
+
+    /// Allow the listed baggage keys to propagate through this request.
+    pub fn with_baggage_keys<I, T>(mut self, keys: I) -> Self
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<String>,
+    {
+        self.baggage_whitelist = BaggageWhitelist::new(keys);
+        self
     }
 }
 
@@ -49,6 +70,15 @@ impl IMiddleware for RequestTracing {
         // joined with the access log line for this request.
         ctx.set_trace_id(&tid);
         ctx.response_mut().set_header("x-trace-id", &tid);
+
+        // Parse the inbound `baggage` header through the closed-default
+        // whitelist; retained pairs ride the request context to outbound calls.
+        if let Some(header) = ctx.request().header("baggage") {
+            let parsed = Baggage::parse(header, &self.baggage_whitelist);
+            if !parsed.baggage.is_empty() {
+                ctx.set_baggage(Some(Arc::new(parsed.baggage)));
+            }
+        }
         Ok(ControlFlow::Continue(()))
     }
 

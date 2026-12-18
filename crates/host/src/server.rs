@@ -174,6 +174,10 @@ pub struct Host {
     /// the series count stays fixed. Resolved from the registered meter, falling
     /// back to the no-op meter when none is registered.
     draining_gauge: Arc<dyn Gauge>,
+    /// D-04 structured startup report ( dix snapshot + host enrichment ).
+    /// Carries no secret material; secret sources keep a source label and an
+    /// opaque truncated fingerprint only.
+    startup_report: rust_dix::StartupReport,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -359,6 +363,8 @@ struct PreparedHost {
     /// Host shutdown token, created before the DI provider so it can be
     /// registered as a service instance.
     shutdown_token: CancellationToken,
+    /// D-04 dix base snapshot, enriched during assembly.
+    startup_report: rust_dix::StartupReport,
 }
 
 #[allow(clippy::type_complexity)]
@@ -1828,6 +1834,7 @@ impl HostBuilder {
             localizer,
             handler_cache,
             shutdown_token,
+            startup_report,
         } = prepared;
         let provider = svc
             .build_with(provider_options)
@@ -1846,6 +1853,7 @@ impl HostBuilder {
             endpoints,
             localizer,
             shutdown_token,
+            startup_report,
         )
     }
 
@@ -1873,6 +1881,7 @@ impl HostBuilder {
             localizer,
             handler_cache,
             shutdown_token,
+            startup_report,
         } = prepared;
         let provider = svc
             .build_async_with(provider_options)
@@ -1892,6 +1901,7 @@ impl HostBuilder {
             endpoints,
             localizer,
             shutdown_token,
+            startup_report,
         )
     }
 
@@ -2064,6 +2074,10 @@ impl HostBuilder {
             svc = cfg(svc, &options);
         }
 
+        // D-04: snapshot the dix startup report before the provider builds; the
+        // host layer enriches it during assembly.
+        let startup_report = svc.startup_report();
+
         // `/metrics` bridge: with metrics enabled, a bounded in-memory meter is
         // the default factory so business metrics emitted through `IMeter` show
         // up without extra wiring. An application `use_meter` registration wins
@@ -2214,6 +2228,7 @@ impl HostBuilder {
             localizer,
             handler_cache,
             shutdown_token,
+            startup_report,
         })
     }
 
@@ -2352,6 +2367,7 @@ impl HostBuilder {
         endpoints: Arc<dyn IEndpointCatalog>,
         localizer: Arc<dyn IStringLocalizer>,
         shutdown_token: CancellationToken,
+        startup_report: rust_dix::StartupReport,
     ) -> Result<Host> {
         // Per-host dispatch runtime (provider + handler registry).
         let dispatch_runtime = Arc::new(
@@ -3333,6 +3349,9 @@ impl HostBuilder {
             .map(|meter| meter.gauge("host_draining", &[]))
             .unwrap_or_else(|| Arc::new(NoopMeter).gauge("host_draining", &[]));
 
+        let startup_report =
+            crate::startup_report::build_report(startup_report, &options, &self.health_registry);
+
         Ok(Host {
             provider,
             dispatch_runtime,
@@ -3352,6 +3371,7 @@ impl HostBuilder {
             startup_completed,
             startup_warmups: Arc::new(self.startup_warmups),
             draining_gauge,
+            startup_report,
         })
     }
 
@@ -3503,6 +3523,12 @@ impl Host {
     /// Health/readiness registry shared with the probe endpoints.
     pub fn health_registry(&self) -> &Arc<HealthCheckRegistry> {
         &self.health_registry
+    }
+
+    /// D-04 structured startup report. The report contains no secret material;
+    /// secret sources keep a source label and an opaque truncated fingerprint.
+    pub fn startup_report(&self) -> &rust_dix::StartupReport {
+        &self.startup_report
     }
 
     /// Whether the host has entered graceful shutdown (draining).
@@ -3727,6 +3753,13 @@ impl Host {
                 run_guard.disarm();
                 return Err(err);
             }
+        }
+
+        // D-04: structured startup summary. One-line summary at INFO, the full
+        // JSON payload at DEBUG. The payload carries no secret material.
+        tracing::info!("{}", self.startup_report.log_summary());
+        if let Ok(json) = serde_json::to_string(&self.startup_report) {
+            tracing::debug!(startup_report = %json, "structured startup report");
         }
 
         // Hosted services are up and startup contributors are stable: the

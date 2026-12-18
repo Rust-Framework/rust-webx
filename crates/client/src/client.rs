@@ -163,6 +163,17 @@ fn outgoing_traceparent() -> Option<String> {
     ))
 }
 
+/// Serialize the whitelist-filtered baggage from the current request context
+/// for the outbound `baggage` header. `None` when the context carries no
+/// retained pair.
+fn outgoing_baggage() -> Option<String> {
+    let baggage = webx_core::request_context::RequestContext::baggage()?;
+    if baggage.is_empty() {
+        return None;
+    }
+    Some(baggage.serialize())
+}
+
 fn into_client_body(source: BodySource) -> ClientBody {
     match source {
         BodySource::Bytes(bytes) => {
@@ -871,6 +882,13 @@ impl IHttpClient for HttpClient {
             if let Some(value) = outgoing_traceparent() {
                 if let Ok(value) = HeaderValue::from_str(&value) {
                     merged.insert(HeaderName::from_static("traceparent"), value);
+                }
+            }
+        }
+        if !merged.contains_key("baggage") {
+            if let Some(value) = outgoing_baggage() {
+                if let Ok(value) = HeaderValue::from_str(&value) {
+                    merged.insert(HeaderName::from_static("baggage"), value);
                 }
             }
         }

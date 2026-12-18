@@ -85,6 +85,37 @@ leader-elected hosted service and singleflight (additive, default-off).**
   未加变体，默认运行路径行为完全不变。Redis 活集成测试由 `WEBX_REDIS_URL` 门控，本迭代
   未连真实 Redis 运行。详见 `docs/design/coordination-plane.md`。
 
+## [Unreleased] — 一致性与事件 + 发布型 outbox-ef 适配器（W-07 / W-15 / E-07）
+
+### English
+
+**Consistency primitives: broker relay, inbox port, partition ordering, protected DLQ replay; plus the published-reference `rust-webx-outbox-ef` adapter (additive, default-off, no new transport/SHM/RPC/dependency).**
+
+- **Event envelope.** `EventEnvelope` (`#[non_exhaustive]`) carries `event_id` / `event_name` / `version` / `tenant_id` / `partition_key` / `trace_id` / `payload`, built through a constructor and converted to the existing `EventMessage`. It does not replace the existing `IEventRequest` / `IEventHandler` model.
+- **Outbox broker relay mode.** `OutboxRelay::{Local, Broker}` (serde-bound) selects how the dispatcher delivers claimed rows. `Local` (framework default) dispatches to the process's registered handlers; `Broker` publishes to the registered `Arc<dyn IEventPublisher>`. Lease, exponential backoff and dead-letter semantics are preserved in both modes; broker mode leaves routing and consumer-side dead-letter policy to the broker consumer. A missing publisher fails with a readable internal error.
+- **Inbox port.** `IInboxStore` (`claim` / `commit` / `release` / `purge`) turns at-least-once delivery into effect-once consumption: a committed message or a live in-flight lease resolves to `InboxClaim::Duplicate` and is skipped. `InMemoryInbox` is the development/test double; `InboxProcessor` wires claim → handler → commit/release. The reusable `run_inbox_contract` suite covers first claim, in-flight duplicate, post-commit duplicate, expired-lease reclaim, release-then-reclaim and purge-keeps-pending.
+- **Partition-keyed ordering.** `KeyedRelay` groups claimed rows by `partition_key`: same-key rows stay sequential, different keys may run concurrently, and cross-key fan-out is bounded by `max_concurrent_partitions`; groups beyond the cap run after an in-flight group finishes. A partition task that panics leaves its rows leased for lease-expiry reclaim instead of silently completing.
+- **DLQ port and protected replay.** `IDeadLetterStore` lists dead-lettered rows and replays one back to pending; `IReplayAuthorizer` gates every replay, with `DenyAllReplayAuthorizer` as the safe default. `DeadLetterReplayService` is the only path that moves a row back to pending: it resolves the authorizer before touching the store, and a denied replay leaves the row untouched (`403 forbidden`). The framework ships no default HTTP replay route; the host/CLI binds the authorizer to its authenticated admin surface.
+- **Options.** `OutboxOptions` gains `relay: OutboxRelay` (default `Local`) and `max_concurrent_partitions: usize` (default 32), with `with_relay(..)` / `with_max_concurrent_partitions(..)` builders. Existing option defaults and behaviour are unchanged.
+- **W-15 `rust-webx-outbox-ef` reference adapter.** Promoted from the old `examples/adapters/outbox/ef` to root workspace crate `crates/ef/outbox` (`publish = false`, adapter convention: copied into a downstream service, never resolved as an external crates.io dependency). It provides the `webx_outbox` / `webx_inbox` entities, `OutboxDbContextExt` (`enqueue_outbox` / `enqueue_outbox_with_id` / `enqueue_outbox_wire` / `enqueue_outbox_wire_partitioned`), `InboxDbContextExt` (`claim_inbox` / `commit_inbox` / `release_inbox`), `EfOutbox` / `EfInbox` / `EfDeadLetterStore`, and `add_outbox_ef` registering the outbox/inbox/DLQ ports plus the dispatcher. SQLite integration and contract tests cover same-transaction enqueue, lease claim, inbox de-duplication, dead-letter and retention purge.
+- **Transaction UnitOfWork (E-07).** Producers enqueue on their own `DbContext`; the outbox row commits or rolls back with the business data. The worker resolves an owned context per storage operation and never crosses an await point on a context. One commit point per operation; no nested transactions (savepoints for FK flush); outbound calls stay after commit.
+- **Red-team review.** The consistency package was reviewed against duplicate-consumption idempotency, crash windows, lease/claim expiry, restart, DLQ replay authorization, partition ordering and concurrency, and failure-injection paths; conclusions, mitigations and known gaps are recorded in `docs/design/consistency-outbox-inbox.md`.
+- **Known gaps / residual risk.** Real PostgreSQL/MySQL inbox and outbox behaviour was not exercised in this pass (tests run on in-memory/SQLite); broker consumer-side DLQ is deferred to P2; lease expiry uses Unix seconds and cross-replica clock skew can reclaim a live lease early; the in-memory DLQ double does not requeue on replay.
+
+### 简体中文
+
+**一致性原语：Broker relay、inbox 端口、分区有序、受保护 DLQ 重放；并晋级发布型参考适配器 `rust-webx-outbox-ef`（全部加性、默认关闭；不新增传输/SHM/RPC/依赖）。**
+
+- **事件信封。** `EventEnvelope`（`#[non_exhaustive]`）携带 `event_id` / `event_name` / `version` / `tenant_id` / `partition_key` / `trace_id` / `payload`，经构造器构建并转换为既有 `EventMessage`；不替换现有 `IEventRequest` / `IEventHandler` 模型。
+- **Outbox Broker relay 模式。** `OutboxRelay::{Local, Broker}`（可由配置绑定）选择派发器交付已 claim 行的方式。`Local`（框架默认）分发到本进程注册的 handler；`Broker` 发布到注册的 `Arc<dyn IEventPublisher>`。两种模式都保留租约、指数退避与死信语义；Broker 模式把路由与消费侧死信策略归 broker 消费侧。未注册 publisher 时给出可读的内部错误。
+- **Inbox 端口。** `IInboxStore`（`claim` / `commit` / `release` / `purge`）把至少一次投递收敛为效果一次：已提交消息或活跃在途租约解析为 `InboxClaim::Duplicate` 并跳过。`InMemoryInbox` 为开发/测试替身；`InboxProcessor` 完成 claim → handler → commit/release 接线。可复用的 `run_inbox_contract` 套件覆盖首 claim、在途重复、提交后重复、租约过期回收、release 后重 claim、purge 保留 pending。
+- **分区键有序。** `KeyedRelay` 按 `partition_key` 分组：同 key 行串行保序，不同 key 可并发，跨 key 扇出受 `max_concurrent_partitions` 上限约束；超出上限的分组在在途分组结束后补跑。分区任务 panic 时其行保持租约等待过期回收，不静默 complete。
+- **DLQ 端口与受保护重放。** `IDeadLetterStore` 列出死信行并把一行重放回 pending；`IReplayAuthorizer` 为每次重放闸门，默认 `DenyAllReplayAuthorizer` 安全拒绝。`DeadLetterReplayService` 是把行移回 pending 的唯一路径：先过授权闸门再触达 store，拒绝时行不被改动（`403 forbidden`）。框架不默认提供 HTTP 重放路由，宿主/CLI 在已认证管理面绑定授权器。
+- **选项。** `OutboxOptions` 新增 `relay: OutboxRelay`（默认 `Local`）与 `max_concurrent_partitions: usize`（默认 32），配套 `with_relay(..)` / `with_max_concurrent_partitions(..)` 构造器；既有选项默认值与行为不变。
+- **W-15 `rust-webx-outbox-ef` 参考适配器。** 由旧 `examples/adapters/outbox/ef` 晋级为根 workspace crate `crates/ef/outbox`（`publish = false`，遵循适配器约定：复制进下游服务，不作为外部 crates.io 依赖解析）。提供 `webx_outbox` / `webx_inbox` 实体、`OutboxDbContextExt`（`enqueue_outbox` / `enqueue_outbox_with_id` / `enqueue_outbox_wire` / `enqueue_outbox_wire_partitioned`）、`InboxDbContextExt`（`claim_inbox` / `commit_inbox` / `release_inbox`）、`EfOutbox` / `EfInbox` / `EfDeadLetterStore`，以及一次注册 outbox/inbox/死信三端口与派发器的 `add_outbox_ef`。SQLite 集成与契约测试覆盖同事务入队、租约 claim、inbox 去重、死信与保留期清理。
+- **事务 UnitOfWork（E-07）。** 生产者在自己的 `DbContext` 上入队；outbox 行随业务数据一同提交/回滚。worker 每次存储操作解析 owned 上下文，上下文不跨 await 点。每个操作单提交点；不嵌套事务（FK 落库 flush 走 savepoint）；外部调用留在提交之后。
+- **红队审查。** 一致性包已对照重复消费幂等、崩溃窗口、租约/claim 过期、重启、DLQ 重放权限、分区有序与并发、故障注入失败路径逐项审查；结论、缓解措施与已知缺口记录在 `docs/design/consistency-outbox-inbox.md`。
+- **已知缺口 / 残留风险。** 本轮未跑真实 PostgreSQL/MySQL 的 inbox/outbox 行为（测试运行于内存/SQLite）；broker 消费侧 DLQ 延后至 P2；租约到期用 Unix 秒，跨副本时钟偏移可能提前回收活跃租约；内存 DLQ 替身重放不重新入队。
 ## [Unreleased] — 资源服务器与生产化 PDP（W-04 / W-05）
 
 ### English

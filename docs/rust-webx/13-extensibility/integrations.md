@@ -25,7 +25,9 @@
 | 端口 | 框架内默认实现 | 自动注册 | 参考适配器（`examples/adapters/`，非发布） |
 |---|---|---|---|
 | `IIdempotencyStore` | `InMemoryIdempotencyStore`（有界 + TTL + fence token） | `Idempotency.Enabled=true` 时取 DI 最后一个注册，没有才用内存 | `idempotency/ef` → `EfIdempotencyStore`（`webx_idempotency` 表，多实例） |
-| `IOutbox` | `InMemoryOutbox` + `OutboxDispatcher`（租约、退避、死信、保留期） | `add_outbox(store, OutboxOptions)`（`store` 传 `Arc<dyn IOutbox>`，用 `InMemoryOutbox` 即零配置） | `outbox/ef` → `add_outbox_ef`（EF 表 + 同事务 `enqueue_outbox`） |
+| `IOutbox` | `InMemoryOutbox` + `OutboxDispatcher`（租约、退避、死信、保留期） | `add_outbox(store, OutboxOptions)`（`store` 传 `Arc<dyn IOutbox>`，用 `InMemoryOutbox` 即零配置） | `crates/ef/outbox`（`rust-webx-outbox-ef`，非发布）→ `add_outbox_ef`（EF outbox/inbox/死信表 + 同事务 `enqueue_outbox` / `claim_inbox`） |
+| `IInboxStore` | `InMemoryInbox` + `InboxProcessor`（claim→处理→commit，重复投递效果一次） | 随 `add_outbox_ef` 注册；内存实现可显式装配 | 同上 `crates/ef/outbox` 的 `EfInbox` |
+| `IDeadLetterStore` | `InMemoryDeadLetter`（测试替身；重放不重新入队） | 随 `add_outbox_ef` 注册；重放走 `DeadLetterReplayService` + `IReplayAuthorizer` 闸门，默认 `DenyAll` | 同上 `crates/ef/outbox` 的 `EfDeadLetterStore` |
 | `ISessionStore`（jti 吊销） | `InMemorySessionStore` | 否（未注册 = 关闭吊销校验） | 无；下游实现吊销表；`WebSocketLimits::session_revalidation` 开启时用于长连接吊销复查 |
 | `ISessionRepository` / `IRefreshTokenStore` | `InMemorySessionRepository` / `InMemoryRefreshTokenStore` | 否 | `auth/ef` → `EfSessionRepository` / `EfRefreshTokenStore` |
 | `ITokenIssuer` | `JwtTokenIssuer` | 启用认证且 `Jwt.Secret` / `Jwt.SecretFile` 非空时 | 无 |
@@ -77,10 +79,11 @@ Host::builder()
 
 ### 3.2 复制参考适配器（要持久化时的默认选择）
 
-`examples/adapters/` 下的五个适配器是**参考实现**，不是依赖项：复制进你的仓库，改成你自己的 crate。
+`examples/adapters/` 下的适配器是**参考实现**，不是依赖项：复制进你的仓库，改成你自己的 crate。
+事务性 outbox 的 EF 参考适配器位于根 workspace 的 `crates/ef/outbox`（同样 `publish = false`）。
 
 ```bash
-cp -r examples/adapters/outbox/ef crates/my-service-outbox
+cp -r crates/ef/outbox crates/my-service-outbox
 ```
 
 复制后按顺序改四处：
@@ -128,36 +131,37 @@ async fn my_object_store_satisfies_the_contract() {
 - 其余端口暂时没有共享套件，框架用自身行为测试锁语义（例如幂等 store 的租约围栏、outbox 的租约与死信）。
   为某个端口新增共享套件时，套件与原实现同批进 `testing/contract-tests`，并让参考适配器一起跑。
 
-参考适配器自身也带测试（例如 `examples/adapters/outbox/ef/tests/`、`idempotency/ef/tests/`），
+参考适配器自身也带测试（例如 `crates/ef/outbox/tests/`、`examples/adapters/idempotency/ef/tests/`），
 复制后可以直接沿用；真实服务（Postgres/MySQL 等）的验证用 env-gated `#[ignore]` 测试，CI 单独跑。
 
 ## 4. outbox：框架派发器 + 适配器存储
 
 outbox 是"两层边界"的最好例子：**派发语义归框架，存储归下游**。
 
-| | 框架 `rust-webx-outbox`（已发布） | 参考适配器 `examples/adapters/outbox/ef`（非发布） |
+| | 框架 `rust-webx-outbox`（已发布） | 参考适配器 `crates/ef/outbox`（`rust-webx-outbox-ef`，非发布） |
 |---|---|---|
-| 端口与类型 | `IOutbox`、`OutboxEntry`、`OutboxOptions` | rust-ef 实体（`webx_outbox` 表） |
-| 存储 | `InMemoryOutbox`（单进程，重启即丢） | EF `DbContext`，多实例共享 |
-| 同事务入队 | 不适用（框架只做派发）；单进程生产用 `InMemoryOutbox::enqueue` | `enqueue_outbox`（只 `add` 到当前 Unit of Work） |
-| 派发 | `OutboxDispatcher`：租约领取、指数退避、死信、保留期清理 | 复用框架派发器，不重复实现 |
-| 装配 | `add_outbox(store, OutboxOptions)` | `add_outbox_ef(OutboxOptions)` |
+| 端口与类型 | `IOutbox`、`IInboxStore`、`IDeadLetterStore`、`IReplayAuthorizer`、`OutboxEntry`、`OutboxOptions` | rust-ef 实体（`webx_outbox`/`webx_inbox` 表） |
+| 存储 | `InMemoryOutbox`/`InMemoryInbox`/`InMemoryDeadLetter`（单进程，重启即丢） | EF `DbContext`，多实例共享 |
+| 同事务入队 | 不适用（框架只做派发）；单进程生产用 `InMemoryOutbox::enqueue` | `enqueue_outbox`（只 `add` 到当前 Unit of Work）；消费侧 `claim_inbox` 同事务占位 |
+| 派发 | `OutboxDispatcher`：租约领取、指数退避、死信、保留期清理；`KeyedRelay` 分区有序；`OutboxRelay::Broker` 可发布到 `IEventPublisher` | 复用框架派发器，不重复实现 |
+| 装配 | `add_outbox(store, OutboxOptions)` | `add_outbox_ef(OutboxOptions)`（一次注册 outbox/inbox/死信三端口） |
 | 依赖 | 不链接 `rust-ef` | 链接 `rust-ef` 与应用的数据库 |
 
 选型规则：
 
 - 单进程、测试、原型 → `add_outbox(Arc::new(InMemoryOutbox::new(6)), OutboxOptions::default())`；
-- 多实例 / 需要"业务与事件同生共死"→ 复制 `outbox/ef`（或自己实现 `IOutbox`）并 `add_outbox_ef`；
+- 多实例 / 需要"业务与事件同生共死"→ 复制 `crates/ef/outbox`（或自己实现 `IOutbox`/`IInboxStore`）并 `add_outbox_ef`；
 - 两者不要同时装：端口只有一个，`use_*` 语义是**后写胜**（后注册覆盖先注册）。
 
 派发器的重试/死信/租约语义、配置节与迁移细节见 [事务性 outbox](outbox.md)。
 
 ## 5. 不要依赖内部 `*-ef` crate
 
-`ai-ef` / `auth-ef` / `idempotency-ef` / `outbox-ef` / `pay-ef` 这五个适配器：
+下列适配器（`ai-ef` / `auth-ef` / `idempotency-ef` / `outbox-ef` / `pay-ef`）：
 
 - 全部 `publish = false`：**crates.io 上没有它们**，写进 `Cargo.toml` 只会在解析依赖时失败；
-- 没有版本对可钉：它们跟随 `examples/adapters/` 的示例仓演进，不参与框架发布序列；
+- 没有版本对可钉：它们不参与框架发布序列；`outbox-ef` 位于根 workspace 的 `crates/ef/outbox`，
+  其余在 `examples/adapters/`，复制进业务仓后随下游自己的模型演进；
 - 依赖它们等于把"参考实现"当 SDK：实现细节（表名、实体、租约列）随时可能为了示例清晰而修改。
 
 正确姿势只有两条：**在业务 crate 实现端口**，或**复制参考实现并归自己维护**（§3.2）。

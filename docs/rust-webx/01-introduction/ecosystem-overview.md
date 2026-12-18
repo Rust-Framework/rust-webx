@@ -78,7 +78,7 @@ graph BT
 | 只写独立中间件/契约库 | `rust-webx-core` | 契约层，见 [中间件](../07-middleware/INDEX.md) |
 | 静态资源 / SPA 托管 | 伞内 `spa`（无需额外依赖） | `SpaMiddleware` + History fallback；见 [OpenAPI 与 SPA](../11-production/openapi-spa.md) |
 | 出站 HTTP（调用第三方 API） | 伞已重导出传输类型；独立库可依赖 `rust-webx-client` | 命名客户端、连接池、流式/SSE；见 [出站 HTTP](../13-extensibility/integrations.md) |
-| 事务性 outbox | 伞内 `outbox`；落库参考实现另复制 `examples/adapters/outbox/ef` | 端口/派发器/内存实现；见 [事务性 outbox](../13-extensibility/outbox.md) |
+| 事务性 outbox | 伞内 `outbox`；落库参考实现为根 workspace `crates/ef/outbox`（`rust-webx-outbox-ef`，非发布） | 端口/派发器/内存实现；inbox 端口、Broker relay、分区有序、受保护 DLQ 重放；见 [事务性 outbox](../13-extensibility/outbox.md) |
 | 多实例实时（WebSocket 续传/在线态/广播） | `rust-webx-redis` + 支持广播的事件传输 | 续传、`IOnlinePresence`、Redis 缓存/事件传输；见 [多实例实时部署](../11-production/realtime-cluster.md)、[已知边界](../../design/known-boundaries.md) |
 | 事件传输 | `rust-webx-nats` / `rust-webx-rabbitmq` / `rust-webx-kafka` | 投递语义与广播支持差异见 [broker 能力矩阵](../../design/broker-capability-matrix.md) |
 | 登录/MFA/通行密钥 | `rust-webx-mfa` / `rust-webx-oauth2` / `rust-webx-oidc` / `rust-webx-webauthn` | 认证端口与 scheme 装配见 [认证与安全](../09-auth-security/INDEX.md) |

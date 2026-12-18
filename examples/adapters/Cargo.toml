@@ -1,7 +1,7 @@
 # Reference adapters: the `rust-ef` implementations behind the framework
-# ports (auth sessions, idempotency store, outbox store, payment webhook inbox,
-# AI usage ledger). They are ecosystem reference implementations, not part of
-# the release line: every member sets `publish = false`, so crates.io only sees
+# ports (auth sessions, idempotency store, payment webhook inbox, AI usage
+# ledger). They are ecosystem reference implementations, not part of the
+# release line: every member sets `publish = false`, so crates.io only sees
 # the contracts/ports from the root workspace. Copy a crate from here into a
 # downstream service instead of depending on it.
 [workspace]
@@ -9,7 +9,6 @@ resolver = "2"
 members = [
     "ai/ef",
     "auth/ef",
-    "outbox/ef",
     "payment/ef",
     "idempotency/ef",
 ]
@@ -35,7 +34,6 @@ rust-webx = { version = "=2.11.2", path = "../../crates/webx" }
 rust-webx-spa = { version = "=2.11.2", path = "../../crates/spa" }
 rust-webx-build = { version = "=2.11.2", path = "../../crates/build" }
 rust-webx-openapi = { version = "=2.11.2", path = "../../crates/openapi" }
-rust-webx-outbox = { version = "=2.11.2", path = "../../crates/outbox" }
 rust-webx-ai = { version = "=2.11.2", path = "../../crates/ai/core" }
 rust-webx-ai-ef = { version = "=2.11.2", path = "ai/ef" }
 rust-webx-auth-ef = { version = "=2.11.2", path = "auth/ef" }
@@ -63,8 +61,6 @@ rust-webx-pay-ef = { version = "=2.11.2", path = "payment/ef" }
 # crate that only re-exported the idempotency store is gone; depend on the
 # concrete adapter below.
 rust-webx-idempotency-ef = { version = "=2.11.2", path = "idempotency/ef" }
-# Transactional outbox starter (opt-in; own crate group).
-rust-webx-outbox-ef = { version = "=2.11.2", path = "outbox/ef" }
 # Optional non-hyper listener backends (opt-in; core/umbrella never link quinn/h3).
 rust-webx-h3 = { version = "=2.11.2", path = "../../crates/transport/h3" }
 

@@ -12,8 +12,7 @@ members = [
     "crates/openapi",
     # Transactional-outbox contract + dispatcher + in-memory store. The durable
     # store and the producer-side enqueue helper live in the unpublished
-    # reference adapter (`examples/adapters/outbox/ef`), so this crate never
-    # links an ORM.
+    # reference adapter (`crates/ef/outbox`), so this crate never links an ORM.
     "crates/outbox",
     # Bounded domain groups: new adapters go under the existing group instead
     # of adding another top-level `crates/<vendor>` entry. Enforced by
@@ -39,6 +38,7 @@ members = [
     # ORM boundary group: Web/ORM adapters live here, never in core/umbrella.
     # Outbox group: transactional-outbox starter over rust-ef.
     # Transport group: optional non-hyper listener backends (2.9 transport port).
+    "crates/ef/outbox",
     "crates/push/apns",
     "crates/push/fcm",
     "crates/transport/h3",
@@ -73,6 +73,9 @@ unsafe_code = "forbid"
 #    (upstream feedback §7). The documented construction path is `new(..)` plus
 #    the `with_*` builders; only struct-literal construction breaks. CHANGELOG
 #    `[2.9.1]` -> Breaking and `docs/design/compatibility.md` §3 record it.
+# 4. W-07: `OutboxEntry` gains optional `partition_key` (ordered delivery).
+#    The documented construction path is `InMemoryOutbox::enqueue_partitioned` /
+#    the adapter enqueue helpers; only struct-literal construction breaks.
 #
 # 2.8.0 also marks the idempotency value types `#[non_exhaustive]`
 # (`IdempotentResponse`, `IdempotencyLease`, `IdempotencyBegin`) so new state /
@@ -112,6 +115,7 @@ rust-webx-spa = { version = "=2.11.2", path = "crates/spa" }
 rust-webx-build = { version = "=2.11.2", path = "crates/build" }
 rust-webx-openapi = { version = "=2.11.2", path = "crates/openapi" }
 rust-webx-outbox = { version = "=2.11.2", path = "crates/outbox" }
+rust-webx-outbox-ef = { version = "=2.11.2", path = "crates/ef/outbox" }
 rust-webx-ai = { version = "=2.11.2", path = "crates/ai/core" }
 rust-webx-oidc = { version = "=2.11.2", path = "crates/auth/oidc" }
 rust-webx-oauth2 = { version = "=2.11.2", path = "crates/auth/oauth2" }

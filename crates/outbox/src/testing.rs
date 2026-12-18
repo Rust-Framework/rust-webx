@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
+use crate::inbox::{IInboxStore, InboxClaim};
 use crate::port::IOutbox;
 use crate::time::unix_now_secs;
 
@@ -232,4 +233,167 @@ async fn purge_removes_only_finished_rows<S: OutboxContractSeeder>(seeder: &S) {
     assert_eq!(remaining.len(), 1, "a pending row survives the purge");
     assert_eq!(remaining[0].id, "purge-pending");
     assert_eq!(store.purge(0).await.expect("purge"), 0);
+}
+
+/// Fixture used by [`run_inbox_contract`].
+///
+/// Each contract case gets a fresh seeder, so a store that keeps state between
+/// cases (the in-memory store) is isolated by construction.
+#[async_trait]
+pub trait InboxContractSeeder: Send + Sync {
+    /// Create the schema/connection state the case needs (no-op for in-memory).
+    async fn prepare(&self);
+
+    /// The store under test.
+    fn store(&self) -> Arc<dyn IInboxStore>;
+}
+
+/// Run the full [`IInboxStore`] contract.
+pub async fn run_inbox_contract<S: InboxContractSeeder>(make: impl Fn() -> S) {
+    {
+        let seeder = make();
+        seeder.prepare().await;
+        claim_first_starts(&seeder).await;
+    }
+    {
+        let seeder = make();
+        seeder.prepare().await;
+        commit_then_claim_is_duplicate(&seeder).await;
+    }
+    {
+        let seeder = make();
+        seeder.prepare().await;
+        expired_lease_reclaims(&seeder).await;
+    }
+    {
+        let seeder = make();
+        seeder.prepare().await;
+        release_then_claim_starts(&seeder).await;
+    }
+    {
+        let seeder = make();
+        seeder.prepare().await;
+        purge_keeps_pending(&seeder).await;
+    }
+}
+
+/// The first claim for a pair owns the message; a live duplicate is skipped.
+async fn claim_first_starts<S: InboxContractSeeder>(seeder: &S) {
+    let store = seeder.store();
+    let now = unix_now_secs();
+    let claim = store
+        .claim("consumer", "evt-1", 60, now)
+        .await
+        .expect("claim");
+    assert_eq!(claim, InboxClaim::Started);
+
+    let again = store
+        .claim("consumer", "evt-1", 60, now)
+        .await
+        .expect("second claim");
+    assert_eq!(
+        again,
+        InboxClaim::Duplicate,
+        "a live lease blocks a duplicate"
+    );
+}
+
+/// A committed message is a duplicate on every later claim.
+async fn commit_then_claim_is_duplicate<S: InboxContractSeeder>(seeder: &S) {
+    let store = seeder.store();
+    let now = unix_now_secs();
+    assert_eq!(
+        store
+            .claim("consumer", "evt-2", 60, now)
+            .await
+            .expect("claim"),
+        InboxClaim::Started
+    );
+    store.commit("consumer", "evt-2").await.expect("commit");
+
+    let later = store
+        .claim("consumer", "evt-2", 60, now + 60)
+        .await
+        .expect("claim after commit");
+    assert_eq!(
+        later,
+        InboxClaim::Duplicate,
+        "a committed message must not re-run"
+    );
+    store
+        .commit("consumer", "evt-2")
+        .await
+        .expect("re-commit is a no-op");
+}
+
+/// After the lease expires a crash-recovered message can be claimed again.
+async fn expired_lease_reclaims<S: InboxContractSeeder>(seeder: &S) {
+    let store = seeder.store();
+    let now = unix_now_secs();
+    assert_eq!(
+        store
+            .claim("consumer", "evt-3", 60, now)
+            .await
+            .expect("claim"),
+        InboxClaim::Started
+    );
+
+    let expired = store
+        .claim("consumer", "evt-3", 60, now + 60)
+        .await
+        .expect("claim after expiry");
+    assert_eq!(
+        expired,
+        InboxClaim::Started,
+        "an expired lease lets another attempt reclaim the message"
+    );
+}
+
+/// Releasing a failed attempt lets a later delivery claim the message again.
+async fn release_then_claim_starts<S: InboxContractSeeder>(seeder: &S) {
+    let store = seeder.store();
+    let now = unix_now_secs();
+    assert_eq!(
+        store
+            .claim("consumer", "evt-4", 60, now)
+            .await
+            .expect("claim"),
+        InboxClaim::Started
+    );
+    store.release("consumer", "evt-4").await.expect("release");
+
+    assert_eq!(
+        store
+            .claim("consumer", "evt-4", 60, now)
+            .await
+            .expect("claim after release"),
+        InboxClaim::Started
+    );
+}
+
+/// `purge` removes old committed rows and keeps pending/in-flight ones.
+async fn purge_keeps_pending<S: InboxContractSeeder>(seeder: &S) {
+    let store = seeder.store();
+    let now = unix_now_secs();
+    store
+        .claim("consumer", "evt-old", 60, now)
+        .await
+        .expect("claim old");
+    store
+        .commit("consumer", "evt-old")
+        .await
+        .expect("commit old");
+    store
+        .claim("consumer", "evt-pending", 60, now)
+        .await
+        .expect("claim pending");
+
+    let removed = store.purge(now + 1).await.expect("purge");
+    assert_eq!(removed, 1, "only the committed old row is purged");
+
+    let pending = store
+        .claim("consumer", "evt-pending", 60, now)
+        .await
+        .expect("claim pending");
+    assert_eq!(pending, InboxClaim::Duplicate, "the in-flight row survives");
 }

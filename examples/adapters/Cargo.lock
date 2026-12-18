@@ -2274,29 +2274,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rust-webx"
-version = "2.11.2"
-dependencies = [
- "async-trait",
- "bytes",
- "hyper",
- "inventory",
- "jsonwebtoken",
- "rust-dix",
- "rust-dix-macros",
- "rust-webx-client",
- "rust-webx-core",
- "rust-webx-host",
- "rust-webx-macros",
- "rust-webx-openapi",
- "rust-webx-outbox",
- "rust-webx-spa",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
 name = "rust-webx-ai"
 version = "2.11.2"
 dependencies = [
@@ -2484,53 +2461,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "rust-webx-macros"
-version = "2.11.2"
-dependencies = [
- "proc-macro2",
- "quote",
- "regex",
- "syn 2.0.119",
-]
-
-[[package]]
 name = "rust-webx-openapi"
 version = "2.11.2"
 dependencies = [
  "inventory",
  "rust-webx-core",
  "serde_json",
-]
-
-[[package]]
-name = "rust-webx-outbox"
-version = "2.11.2"
-dependencies = [
- "async-trait",
- "rust-dix",
- "rust-webx-core",
- "rust-webx-host",
- "serde",
- "tracing",
-]
-
-[[package]]
-name = "rust-webx-outbox-ef"
-version = "2.11.2"
-dependencies = [
- "async-trait",
- "rust-dix",
- "rust-ef",
- "rust-ef-sqlite",
- "rust-webx",
- "rust-webx-core",
- "rust-webx-host",
- "rust-webx-outbox",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
- "uuid",
 ]
 
 [[package]]

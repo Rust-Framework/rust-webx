@@ -51,9 +51,8 @@ FRAMEWORK = {
     "webx",
     "build",
     # Outbox contract/dispatcher/in-memory store: framework-side, ORM-free. The
-    # durable store and producer enqueue helper live in
-    # `examples/adapters/outbox/ef` (the unpublished `rust-webx-outbox-ef`
-    # reference adapter, outside this workspace).
+    # durable store and producer enqueue helper live in the `crates/ef/outbox`
+    # reference adapter (publish = false, copied into downstream services).
     "outbox",
 }
 GROUPS = {"ai", "auth", "cache", "queue", "payment", "ef", "transport", "push"}
@@ -207,14 +206,20 @@ def main() -> int:
     # `crates/` is the published surface. A `publish = false` package there is
     # release pollution: it would be shipped in the repository's framework
     # layout but can never appear on crates.io (and publish.sh ignores it).
+    # The `ef` group is the documented exception: those are reference ORM
+    # adapters copied into downstream services, not published framework crates
+    # (the framework never resolves them as external dependencies).
     for name, (member, data) in sorted(manifests.items()):
         publishable = data["package"].get("publish", True) is not False
-        root_segment = Path(member).parts[0]
+        parts = Path(member).parts
+        root_segment = parts[0]
         if root_segment == "crates" and not publishable:
-            errors.append(
-                f"{name} ({member}): non-published crate under crates/; "
-                "crates/ is the published surface — move it to testing/"
-            )
+            group = parts[1] if len(parts) >= 2 else ""
+            if group != "ef":
+                errors.append(
+                    f"{name} ({member}): non-published crate under crates/; "
+                    "crates/ is the published surface — move it to testing/"
+                )
         if root_segment in TESTING and publishable:
             errors.append(
                 f"{name} ({member}): testing/ packages must set publish = false"

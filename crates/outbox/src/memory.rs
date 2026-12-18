@@ -43,6 +43,8 @@ pub struct OutboxRecord {
     pub last_error: Option<String>,
     /// Row creation time (Unix seconds).
     pub created_at: i64,
+    /// Partition key for ordered delivery, if the producer declared one.
+    pub partition_key: Option<String>,
 }
 
 impl OutboxRecord {
@@ -62,6 +64,7 @@ struct Row {
     dead_lettered_at: Option<i64>,
     last_error: Option<String>,
     created_at: i64,
+    partition_key: Option<String>,
 }
 
 /// A `Mutex`-backed [`IOutbox`] for development and tests.
@@ -88,6 +91,18 @@ impl InMemoryOutbox {
     /// already exists (the existing row is left untouched, mirroring the
     /// producer-side unique key).
     pub fn enqueue(&self, id: &str, event_name: &str, payload: &str) -> bool {
+        self.enqueue_partitioned(id, event_name, payload, None)
+    }
+
+    /// Append a pending row with an explicit partition key for ordered
+    /// delivery; see [`OutboxEntry::partition_key`].
+    pub fn enqueue_partitioned(
+        &self,
+        id: &str,
+        event_name: &str,
+        payload: &str,
+        partition_key: Option<&str>,
+    ) -> bool {
         let mut rows = self.lock();
         if rows.contains_key(id) {
             return false;
@@ -105,6 +120,7 @@ impl InMemoryOutbox {
                 dead_lettered_at: None,
                 last_error: None,
                 created_at: now,
+                partition_key: partition_key.map(|key| key.to_string()),
             },
         );
         true
@@ -125,6 +141,7 @@ impl InMemoryOutbox {
                 dead_lettered_at: row.dead_lettered_at,
                 last_error: row.last_error.clone(),
                 created_at: row.created_at,
+                partition_key: row.partition_key.clone(),
             })
             .collect()
     }
@@ -142,6 +159,7 @@ impl InMemoryOutbox {
             dead_lettered_at: row.dead_lettered_at,
             last_error: row.last_error.clone(),
             created_at: row.created_at,
+            partition_key: row.partition_key.clone(),
         })
     }
 
@@ -182,6 +200,7 @@ impl IOutbox for InMemoryOutbox {
                     event_name: row.event_name.clone(),
                     payload: row.payload.clone(),
                     attempts: row.attempts,
+                    partition_key: row.partition_key.clone(),
                 });
             }
         }

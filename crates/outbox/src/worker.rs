@@ -19,10 +19,11 @@ use async_trait::async_trait;
 use rust_dix::{ScopeFactory, ServiceProvider};
 use webx_core::error::{Error, Result};
 use webx_core::hosted::PeriodicBackgroundService;
-use webx_core::mediator::{EventDispatcher, EventHandlerCache};
+use webx_core::mediator::{EventDispatcher, EventHandlerCache, IEventPublisher};
 
 use crate::options::OutboxOptions;
 use crate::port::IOutbox;
+use crate::relay::{KeyedRelay, OutboxRelay};
 use crate::time::unix_now_secs;
 
 /// Minimum time between retention cleanups (a full delete on every tick would be
@@ -79,12 +80,28 @@ impl OutboxDispatcher {
             return Ok(());
         }
 
+        // Broker relay publishes rows to the registered transport; local relay
+        // dispatches to the process's registered handlers. Broker mode is an
+        // explicit opt-in (`OutboxOptions::with_relay(OutboxRelay::Broker)`).
+        let publisher: Option<Arc<dyn IEventPublisher>> = match self.options.relay() {
+            OutboxRelay::Local => None,
+            OutboxRelay::Broker => Some(scope.get::<dyn IEventPublisher>().map_err(|error| {
+                Error::internal(format!(
+                    "outbox broker relay needs Arc<dyn IEventPublisher> registered: {error}"
+                ))
+            })?),
+        };
+
         let dispatcher =
             EventDispatcher::with_cache(Arc::clone(&self.provider), Arc::clone(&self.handlers));
+
+        // Local-only permanent dead-letter: an event with no registered handler
+        // can never succeed, so it is dead-lettered instead of retrying until
+        // the retention window ends. Broker mode leaves routing to the broker
+        // consumer, which owns its own dead-letter policy.
+        let mut actionable = Vec::with_capacity(entries.len());
         for entry in entries {
-            if !dispatcher.has_event(&entry.event_name) {
-                // An unregistered event can never succeed: dead-letter it instead
-                // of retrying until the retention window ends.
+            if publisher.is_none() && !dispatcher.has_event(&entry.event_name) {
                 tracing::warn!(
                     outbox_id = %entry.id,
                     event = %entry.event_name,
@@ -101,7 +118,26 @@ impl OutboxDispatcher {
                     .await?;
                 continue;
             }
-            match dispatcher.dispatch(&entry.to_message()).await {
+            actionable.push(entry);
+        }
+
+        let relay = KeyedRelay::new(self.options.max_concurrent_partitions());
+        let outcomes = relay
+            .process(actionable, move |entry| match &publisher {
+                Some(publisher) => {
+                    let message = entry.to_message();
+                    let publisher = Arc::clone(publisher);
+                    Box::pin(async move { publisher.publish(message).await })
+                }
+                None => {
+                    let dispatcher = dispatcher.clone();
+                    Box::pin(async move { dispatcher.dispatch(&entry.to_message()).await })
+                }
+            })
+            .await;
+
+        for (entry, result) in outcomes {
+            match result {
                 Ok(()) => outbox.complete(&entry.id).await?,
                 Err(error) => {
                     outbox

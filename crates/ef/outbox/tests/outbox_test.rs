@@ -11,13 +11,13 @@ use rust_ef::db_context::{DbContext, DbContextOptionsBuilder};
 use rust_ef::error::EFError;
 use rust_ef::prelude::*;
 use rust_ef_sqlite::DbContextOptionsBuilderExt as _;
+use rust_webx_outbox_ef::{
+    register_consistency_model, OutboxDbContextExt, OutboxDispatcher, OutboxEfServiceCollectionExt,
+    OutboxMessage, OutboxOptions,
+};
 use webx::*;
 use webx_core::mediator::IEventRequest;
 use webx_outbox::{IOutbox, OutboxContractSeeder};
-use webx_outbox_ef::{
-    register_outbox_model, OutboxDbContextExt, OutboxDispatcher, OutboxEfServiceCollectionExt,
-    OutboxMessage, OutboxOptions,
-};
 
 static DELIVERED: AtomicUsize = AtomicUsize::new(0);
 
@@ -75,7 +75,7 @@ fn in_memory_options() -> Arc<rust_ef::db_context::DbContextOptions> {
 
 async fn prepare(options: &Arc<rust_ef::db_context::DbContextOptions>) {
     let mut ctx = DbContext::from_options(options).expect("context");
-    register_outbox_model(&mut ctx);
+    register_consistency_model(&mut ctx);
     ctx.bootstrap().await.expect("bootstrap schema");
 }
 
@@ -84,7 +84,7 @@ fn provider(options: Arc<rust_ef::db_context::DbContextOptions>) -> Arc<rust_dix
     ServiceCollection::new()
         .scoped::<DbContext>(move |_| {
             let mut ctx = DbContext::from_options(&scoped).expect("context");
-            register_outbox_model(&mut ctx);
+            register_consistency_model(&mut ctx);
             Arc::new(ctx)
         })
         .add_outbox_ef(OutboxOptions::default().disabled())
@@ -151,7 +151,7 @@ impl OutboxContractSeeder for EfSeeder {
 
     async fn seed(&self, id: &str, event_name: &str, payload: &str) {
         let mut ctx = DbContext::from_options(&self.options).expect("context");
-        register_outbox_model(&mut ctx);
+        register_consistency_model(&mut ctx);
         ctx.enqueue_outbox_wire(id, event_name, payload)
             .expect("enqueue");
         ctx.save_changes().await.expect("save outbox row");

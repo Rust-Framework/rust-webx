@@ -8,14 +8,17 @@ authors.workspace = true
 homepage.workspace = true
 repository.workspace = true
 documentation.workspace = true
+# Reference adapter, not published to crates.io: downstream services copy this
+# crate into their own repository and rename the package/entities/migrations
+# there. The framework never resolves this crate as an external dependency.
 publish = false
-description = "Transactional outbox for rust-webx events: same-transaction enqueue and a durable lease-based store over rust-ef, driving the framework dispatcher"
+description = "Transactional outbox + inbox durable adapter for rust-webx over rust-ef (reference adapter)"
 readme = "README.md"
-keywords = ["web", "outbox", "events", "rust-ef"]
+keywords = ["web", "orm", "outbox", "inbox", "rust-ef"]
 categories = ["web-programming", "database"]
 
 [lib]
-name = "webx_outbox_ef"
+name = "rust_webx_outbox_ef"
 
 [dependencies]
 rust-webx-core.workspace = true
@@ -32,7 +35,9 @@ uuid.workspace = true
 [dev-dependencies]
 rust-webx.workspace = true
 rust-ef-sqlite.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+inventory.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 
 [lints]
 workspace = true

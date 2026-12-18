@@ -89,14 +89,17 @@ CI 的 `Examples` job 用 `examples/${{ matrix.app }}/Cargo.toml` 逐个跑
 | `ai/ef` | `IUsageSink` | 用量账本（`ai_usage_events`）+ outbox/rollup workers |
 | `auth/ef` | `ISessionRepository` / `IRefreshTokenStore` | 会话表与 refresh token 表 |
 | `idempotency/ef` | `IIdempotencyStore` | `webx_idempotency` 表、租约围栏、清理服务 |
-| `outbox/ef` | `IOutbox`（EF 存储） | 同事务 `enqueue_outbox` + `add_outbox_ef` |
 | `payment/ef` | 支付回调 inbox | 唯一去重、重试、死信 |
+
+> 事务性 outbox 的 EF 参考适配器已晋级到根 workspace：`rust-webx-outbox-ef`
+> 位于 `crates/ef/outbox`（同样 `publish = false`，复制进业务仓后改名/实体/迁移归下游），
+> 契约与语义见 [consistency-outbox-inbox.md](../docs/design/consistency-outbox-inbox.md)。
 
 **它们是参考实现，不是依赖项**：
 
 - crates.io 上没有制品（`publish = false`），业务 `Cargo.toml` 里写这些包名会解析失败；
 - 需要持久化时**复制**到自己的仓库并改名：
-  `cp -r examples/adapters/outbox/ef crates/my-service-outbox`，随后包名、实体、表、迁移都归你；
+  `cp -r examples/adapters/idempotency/ef crates/my-service-idempotency`，随后包名、实体、表、迁移都归你；
 - 也可以只实现端口、不复制任何代码，但必须跑 `testing/contract-tests` 的端口契约
   （对象存储 / 媒体面 / 事件传输），参考适配器自带测试可作模板；
 - 参考实现的真库测试是 env-gated（`RUST_EF_PG_URL` / `RUST_EF_MYSQL_URL`），默认 SQLite 即可跑通。

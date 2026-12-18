@@ -31,6 +31,12 @@ pub struct OutboxEntry {
     pub payload: String,
     /// Failed attempts before this claim.
     pub attempts: i32,
+    /// Partition key for ordered delivery.
+    ///
+    /// Rows sharing the same key are processed in enqueue order; rows with
+    /// different keys may run concurrently. `None` means the row has no
+    /// partition affinity and may share the dispatcher's default ordering.
+    pub partition_key: Option<String>,
 }
 
 impl OutboxEntry {

@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::relay::OutboxRelay;
+
 /// Transactional outbox worker options.
 ///
 /// Bind from configuration (`HostBuilder::add_options::<OutboxOptions>("Outbox")`
@@ -25,6 +27,14 @@ pub struct OutboxOptions {
     pub retry_base_seconds: i64,
     /// Keep delivered/dead rows for this many days (`0` disables cleanup).
     pub retention_days: u64,
+    /// Relay the dispatcher uses to deliver claimed rows. Defaults to
+    /// [`OutboxRelay::Local`] (in-process handler dispatch); broker relay is an
+    /// explicit opt-in.
+    pub relay: OutboxRelay,
+    /// Maximum partitions processed concurrently by the dispatcher. Rows on
+    /// the same partition stay sequential; partitions beyond the cap wait for an
+    /// in-flight group to finish.
+    pub max_concurrent_partitions: usize,
 }
 
 impl Default for OutboxOptions {
@@ -37,6 +47,8 @@ impl Default for OutboxOptions {
             max_attempts: 6,
             retry_base_seconds: 2,
             retention_days: 7,
+            relay: OutboxRelay::Local,
+            max_concurrent_partitions: 32,
         }
     }
 }
@@ -84,5 +96,27 @@ impl OutboxOptions {
         i64::try_from(self.retention_days)
             .unwrap_or(i64::MAX / 86_400)
             .saturating_mul(86_400)
+    }
+
+    /// Relay the dispatcher delivers through.
+    pub fn relay(&self) -> OutboxRelay {
+        self.relay
+    }
+
+    /// Maximum partitions processed concurrently (at least 1).
+    pub fn max_concurrent_partitions(&self) -> usize {
+        self.max_concurrent_partitions.max(1)
+    }
+
+    /// Select the relay mode (broker relay is opt-in).
+    pub fn with_relay(mut self, relay: OutboxRelay) -> Self {
+        self.relay = relay;
+        self
+    }
+
+    /// Bound the concurrent partition fan-out.
+    pub fn with_max_concurrent_partitions(mut self, partitions: usize) -> Self {
+        self.max_concurrent_partitions = partitions;
+        self
     }
 }

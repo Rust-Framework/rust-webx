@@ -158,14 +158,14 @@ HTTP 数据面端点、非 OpenAI 适配器与租户级路由后续加入。
 | `add_outbox` / `add_outbox_with` | 注册 `Arc<dyn IOutbox>` + 派发器：`add_outbox(store, OutboxOptions)`，需要容器构建存储时用 `add_outbox_with` |
 | `InMemoryOutbox` | 单进程/测试用存储（作为 `store` 传给 `add_outbox`） |
 
-- **存储归下游**：数据库表、同事务入队、租户字段属于数据适配；参考实现是
-  `examples/adapters/outbox/ef`（`publish = false`，复制后 `add_outbox_ef`）；
-- **表由应用实体声明**：`webx_outbox` 由官方 rust-ef 迁移生成，`bootstrap` 仅测试；
+- **存储归下游**：数据库表、同事务入队、租户字段属于数据适配；参考适配器是
+  `crates/ef/outbox`（`rust-webx-outbox-ef`，`publish = false`，复制后 `add_outbox_ef`）；
+- **表由应用实体声明**：`webx_outbox`/`webx_inbox` 由官方 rust-ef 迁移生成，`bootstrap` 仅测试；
 - **与事件传输分工**：outbox 保证本地事务与事件同生共死；跨进程投递交给 `IEventPublisher`。
 
 ## examples/adapters — 参考适配器（非发布）
 
-`examples/adapters/` 是独立 workspace（自带 lockfile），五个与 ORM/数据库耦合的持久化适配器都在这里，
+`examples/adapters/` 是独立 workspace（自带 lockfile），与 ORM/数据库耦合的持久化适配器都在这里，
 全部 `publish = false`：
 
 | 适配器 | 实现的端口 | 说明 |
@@ -173,8 +173,12 @@ HTTP 数据面端点、非 OpenAI 适配器与租户级路由后续加入。
 | `ai/ef` | `IUsageSink` | 用量账本（`ai_usage_events`）+ outbox/rollup workers |
 | `auth/ef` | `ISessionRepository` / `IRefreshTokenStore` | 会话表与 refresh token 表 |
 | `idempotency/ef` | `IIdempotencyStore` | `webx_idempotency` 表、租约围栏、清理服务 |
-| `outbox/ef` | `IOutbox`（EF 存储） | 同事务 `enqueue_outbox` + `add_outbox_ef` |
 | `payment/ef` | 回调 inbox | 唯一去重、重试、死信 |
+
+> 事务性 outbox 的 EF 参考适配器 `rust-webx-outbox-ef` 位于 `crates/ef/outbox`（同样
+> `publish = false`），实现 `IOutbox`/`IInboxStore`/`IDeadLetterStore`，提供同事务
+> `enqueue_outbox`、`claim_inbox` 与 `add_outbox_ef`；设计见
+> [consistency-outbox-inbox.md](../../design/consistency-outbox-inbox.md)。
 
 - **定位是参考实现**：可复制不可依赖——复制进业务仓后包名、实体、迁移都归下游；
 - **不发布**：不在 crates.io，不参与 semver 检查，也不在发布顺序里；

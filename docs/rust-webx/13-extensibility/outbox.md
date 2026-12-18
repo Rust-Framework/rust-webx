@@ -13,11 +13,13 @@ dispatcher tick   → 派发事件 → delivered_at  / 重试 / 死信
 ```
 
 框架把它拆成**两层**：派发语义（端口、派发器、重试/死信/保留期）在已发布的 `rust-webx-outbox`；
-"事件行存哪里、跟哪个事务一起提交"是数据适配，归下游——参考实现在 `examples/adapters/outbox/ef`。
+"事件行存哪里、跟哪个事务一起提交"是数据适配，归下游——参考适配器在 `crates/ef/outbox`
+（`rust-webx-outbox-ef`，非发布）。一致性面（inbox 端口、Broker relay、分区有序、DLQ 受保护重放）
+的设计与红队结论见 [consistency-outbox-inbox.md](../../design/consistency-outbox-inbox.md)。
 
-| | 框架 `rust-webx-outbox`（已发布） | 参考适配器 `examples/adapters/outbox/ef`（非发布） |
+| | 框架 `rust-webx-outbox`（已发布） | 参考适配器 `crates/ef/outbox`（非发布） |
 |---|---|---|
-| 提供 | `IOutbox`、`OutboxEntry`、`OutboxOptions`、`OutboxDispatcher`、`InMemoryOutbox` | rust-ef 实体（`webx_outbox` 表）、`enqueue_outbox`、`add_outbox_ef` |
+| 提供 | `IOutbox`、`IInboxStore`、`IDeadLetterStore`、`IReplayAuthorizer`、`OutboxEntry`、`OutboxOptions`、`OutboxDispatcher`、`InboxProcessor`、`KeyedRelay`、`InMemoryOutbox` | rust-ef 实体（`webx_outbox`/`webx_inbox` 表）、`enqueue_outbox`、`claim_inbox`、`add_outbox_ef` |
 | 存储 | 进程内内存表（重启即丢） | 数据库表，多实例共享 |
 | 事务 | 无（入队写入内存表，不参与业务事务） | 与业务行同一 Unit of Work 提交/回滚 |
 | 装配 | `add_outbox(store, OutboxOptions::default())`（或用 `add_outbox_with`） | 复制后 `add_outbox_ef(OutboxOptions::default())` |
@@ -57,7 +59,7 @@ Host::builder()
 ## 2. 用参考适配器（EF 存储、同事务）
 
 ```bash
-cp -r examples/adapters/outbox/ef crates/my-service-outbox
+cp -r crates/ef/outbox crates/my-service-outbox
 ```
 
 复制后改包名/导入名与实体，然后三步接入：
@@ -114,6 +116,8 @@ Host::builder()
 | `max_attempts` | `6` | 失败多少次后进死信 |
 | `retry_base_seconds` | `2` | 指数退避基数（2s、4s、8s…，封顶 `base * 2^10`） |
 | `retention_days` | `7` | 已投递/死信行保留天数（`0` = 不清理） |
+| `relay` | `Local` | 派发模式：`Local` 进程内 handler 分发；`Broker` 发布到注册的 `IEventPublisher`（显式 opt-in） |
+| `max_concurrent_partitions` | `32` | 分区键并发上限：同 key 串行，不同 key 并发，超出上限的分组排队补跑 |
 
 需要配置节时用 `add_options::<OutboxOptions>("Outbox")` 绑定（键名跟随字段的 serde 命名），
 存储相关配置（连接串/池）仍归应用的 DbContext，不在 outbox 选项里。
@@ -134,25 +138,26 @@ Host::builder()
 
 ## 5. 迁移与表
 
-`webx_outbox` 表由参考适配器的实体声明（`id` 主键、`event_name`/`next_attempt_at` 索引），
-用官方 rust-ef 迁移工具生成 DDL；生产安装走 `bootstrap`（2.12 起幂等）或迁移脚本，`ensure_created` 仅用于测试。
-框架 crate 不声明任何表，也不在运行期建表。
+`webx_outbox`/`webx_inbox` 表由参考适配器的实体声明（`id` 主键、`event_name`/`next_attempt_at`
+索引），用官方 rust-ef 迁移工具生成 DDL；生产安装走 `bootstrap`（2.12 起幂等）或迁移脚本，
+`ensure_created` 仅用于测试。框架 crate 不声明任何表，也不在运行期建表。
 
 ## 6. 测试
 
 ```bash
-cargo test --workspace --manifest-path examples/adapters/Cargo.toml
+cargo test -p rust-webx-outbox -p rust-webx-outbox-ef
 ```
 
-参考适配器的测试覆盖：同事务入队 + 租约 claim + 死信 + 保留期清理（SQLite）；多实例/真库场景
-用 env-gated 测试，在 nightly 单独跑。框架侧 `cargo test -p rust-webx-outbox` 覆盖端口契约与
-派发器语义（租约、退避、死信）。
+参考适配器的测试覆盖：同事务入队 + 租约 claim + inbox 契约 + 死信 + 保留期清理（SQLite）；
+多实例/真库场景用 env-gated 测试，在 nightly 单独跑。框架侧 `cargo test -p rust-webx-outbox`
+覆盖端口契约与派发器语义（租约、退避、死信、分区有序）。
 
 ## 7. 边界
 
 - 不是消息队列：跨节点"发布出去"仍由 broker 适配器完成；outbox 只保证**本地事务与事件同生共死**，
   跨进程投递交给事件传输（`IEventPublisher`）。
-- 按键序：不保证全局顺序；同一业务键的顺序需要应用侧串行（例如同一行只允许一个未完成事件）。
+- 按键序：不保证全局顺序；声明同一 `partition_key` 的行在派发器内串行保序，不同 key 可并发；
+  无分区键的行归同一“无亲和”分组。
 - 重复 id 入队返回 `UniqueViolation`（EF 存储），调用方可视为"已入队"（确定性 id 使生产者重试幂等）。
 - 接入方式（默认实现 / 复制参考适配器 / 自己实现端口 + 契约测试）的总览见
   [端口与适配器（下游接入）](integrations.md)。

@@ -62,6 +62,16 @@ pub trait OutboxDbContextExt {
         event_name: &str,
         payload_json: &str,
     ) -> EFResult<()>;
+
+    /// Queue an already-encoded wire event with a partition key for ordered
+    /// delivery; see [`OutboxEntry::partition_key`].
+    fn enqueue_outbox_wire_partitioned(
+        &mut self,
+        id: &str,
+        event_name: &str,
+        payload_json: &str,
+        partition_key: Option<&str>,
+    ) -> EFResult<()>;
 }
 
 impl OutboxDbContextExt for DbContext {
@@ -93,6 +103,16 @@ impl OutboxDbContextExt for DbContext {
         event_name: &str,
         payload_json: &str,
     ) -> EFResult<()> {
+        self.enqueue_outbox_wire_partitioned(id, event_name, payload_json, None)
+    }
+
+    fn enqueue_outbox_wire_partitioned(
+        &mut self,
+        id: &str,
+        event_name: &str,
+        payload_json: &str,
+        partition_key: Option<&str>,
+    ) -> EFResult<()> {
         if id.trim().is_empty() || id.len() > 36 {
             return Err(EFError::model_validation(
                 "outbox id must be 1-36 characters",
@@ -109,6 +129,13 @@ impl OutboxDbContextExt for DbContext {
                  elsewhere and enqueue a reference"
             )));
         }
+        if let Some(key) = partition_key {
+            if key.is_empty() || key.len() > 128 {
+                return Err(EFError::model_validation(
+                    "outbox partition key must be 1-128 characters",
+                ));
+            }
+        }
         let now = unix_now_secs();
         self.add(OutboxMessage {
             id: id.to_string(),
@@ -121,6 +148,7 @@ impl OutboxDbContextExt for DbContext {
             dead_lettered_at: None,
             last_error: None,
             created_at: now,
+            partition_key: partition_key.map(str::to_string),
         });
         Ok(())
     }
@@ -200,6 +228,7 @@ impl IOutbox for EfOutbox {
                     event_name: row.event_name,
                     payload: row.payload,
                     attempts: row.attempts,
+                    partition_key: row.partition_key,
                 });
             }
         }

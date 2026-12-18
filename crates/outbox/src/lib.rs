@@ -7,7 +7,7 @@
 //! transaction as the business change**. That atomicity belongs next to the
 //! connection/`DbContext` that owns the transaction, so the producer-side
 //! enqueue helper ships with the storage adapter (for example
-//! [`rust-webx-outbox-ef`](https://docs.rs/rust-webx-outbox-ef)) and not here.
+//! `rust-webx-outbox-ef` in `crates/ef/outbox`) and not here.
 //!
 //! This crate owns everything that is independent of a database:
 //!
@@ -44,19 +44,30 @@
 //! Host::builder().add_outbox(Arc::new(InMemoryOutbox::new(3)), OutboxOptions::default());
 //! ```
 
+mod dlq;
+mod envelope;
+mod inbox;
 mod memory;
 mod options;
 mod port;
 mod register;
+mod relay;
 pub mod testing;
 mod time;
 mod worker;
 
+pub use dlq::{
+    DeadLetterEntry, DeadLetterReplayService, DenyAllReplayAuthorizer, IDeadLetterStore,
+    IReplayAuthorizer, InMemoryDeadLetter,
+};
+pub use envelope::EventEnvelope;
+pub use inbox::{IInboxStore, InMemoryInbox, InboxClaim, InboxProcessor};
 pub use memory::{InMemoryOutbox, OutboxRecord};
 pub use options::OutboxOptions;
 pub use port::{IOutbox, OutboxEntry};
 pub use register::{OutboxHostBuilderExt, OutboxServiceCollectionExt};
-pub use testing::{run_contract, OutboxContractSeeder};
+pub use relay::{KeyedRelay, OutboxRelay};
+pub use testing::{run_contract, run_inbox_contract, InboxContractSeeder, OutboxContractSeeder};
 pub use worker::OutboxDispatcher;
 
 #[cfg(test)]

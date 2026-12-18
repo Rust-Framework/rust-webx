@@ -42,15 +42,18 @@ examples/adapters/
 ├── ai/ef/                     # rust-webx-ai-ef    用量账本参考实现
 ├── auth/ef/                   # rust-webx-auth-ef  会话/refresh 存储参考实现
 ├── idempotency/ef/            # rust-webx-idempotency-ef  幂等 store 参考实现
-├── outbox/ef/                 # rust-webx-outbox-ef       outbox EF 存储参考实现
 └── payment/ef/                # rust-webx-pay-ef          回调 inbox 参考实现
 ```
+
+> 事务性 outbox 的 EF 参考适配器 `rust-webx-outbox-ef` 位于根 workspace 的
+> `crates/ef/outbox`（同样 `publish = false`），实现 `IOutbox`/`IInboxStore`/`IDeadLetterStore`；
+> 设计见 [consistency-outbox-inbox.md](consistency-outbox-inbox.md)。
 
 定位是**参考实现：可复制，不可依赖**。
 
 - **为什么移出发布序列**：这些 crate 必须精确跟随 `rust-ef` 和下游数据库；表结构、迁移、租户字段
   又必须由下游业务模型决定。把它们发成 crate，等于把"某家的数据适配"塞进框架发布面；
-- **复制即归属**：下游 `cp -r examples/adapters/outbox/ef crates/my-service-outbox` 后，包名、实体、
+- **复制即归属**：下游 `cp -r crates/ef/outbox crates/my-service-outbox` 后，包名、实体、
   表、迁移全部由下游自己的仓库决定，随业务演进，不需要等框架发版；
 - **不承诺 API 稳定**：参考实现为了示例清晰可以改表名/列/注册函数签名，下游不应把它当 SDK；
 - **仍然受完整测试约束**：参考实现自带测试（含 env-gated 真库测试），复制后可以直接沿用。
@@ -60,7 +63,7 @@ examples/adapters/
 | 参考适配器 | 实现的端口 | 依赖 | 发布 | 下游用法 |
 |---|---|---|---|---|
 | `idempotency/ef` | `IIdempotencyStore` | `rust-webx` + `rust-ef` | 否 | 复制进业务仓，或自己实现端口 |
-| `outbox/ef` | `IOutbox`（EF 存储） | 同上 | 否 | 复制后 `add_outbox_ef` |
+| `crates/ef/outbox` | `IOutbox` / `IInboxStore` / `IDeadLetterStore`（EF 存储） | `rust-webx` + `rust-webx-outbox` + `rust-ef` | 否 | 复制后 `add_outbox_ef` |
 | `payment/ef` | 回调 inbox（`IPaymentEventHandler`） | `rust-webx` + `rust-webx-pay` + `rust-ef` | 否 | 复制后 `add_payment_inbox_with_handler` |
 | `auth/ef` | `ISessionRepository` / `IRefreshTokenStore` | `rust-webx` + `rust-ef` | 否 | 复制后注册 store |
 | `ai/ef` | `IUsageSink`（+ 账本 outbox/rollup worker） | `rust-webx` + `rust-webx-ai` + `rust-ef` | 否 | 复制后 `EfUsageSink` |
@@ -87,7 +90,8 @@ examples/adapters/
 | `crates/push/` | apns / fcm | 移动推送协议适配器（`IPushSender`）；WebPush 适配器待办，端口已支持 |
 | `crates/payment/` | core / stripe / alipay / wechatpay / paypal / adyen / square | 支付领域：端口与供应商协议适配器 |
 | `crates/outbox/` | `rust-webx-outbox` | 事务性 outbox 的端口、派发器与内存实现（不链接 rust-ef） |
-| `examples/adapters/<domain>/ef` | ai / auth / idempotency / outbox / payment | 非发布参考实现：与 ORM/数据库耦合的数据适配 |
+| `crates/ef/` | `outbox` | ORM 边界参考适配器（`rust-webx-outbox-ef`，`publish = false`，复制进下游服务） |
+| `examples/adapters/<domain>/ef` | ai / auth / idempotency / payment | 非发布参考实现：与 ORM/数据库耦合的数据适配 |
 | `examples/{docbit,dmbit,imbit}` | 参考应用 | 各自独立 workspace，验收框架能力 |
 | `testing/` | contract-tests 等 | 非发布测试工具；`crates/` 只允许可发布 crate |
 
@@ -96,15 +100,17 @@ examples/adapters/
 - 框架 crate 与 umbrella **不得**依赖任何领域组 crate（适配器必须 opt-in）；
 - 领域组 crate 只依赖 `rust-webx-core`/`rust-webx-client`/`rust-webx-host` 的端口；
   只有 `ai/gateway` 这类应用表面允许依赖 umbrella；
-- `examples/adapters/*` 可以依赖 `rust-webx` + `rust-ef`（示例需要），但**没有任何框架 crate 反向依赖它们**；
-- 根 workspace 与 `cargo test --workspace` 都不含 `rust-ef`；参考适配器单独
+- `examples/adapters/*` 与 `crates/ef/outbox` 可以依赖 `rust-webx` + `rust-ef`（示例/适配需要），
+  但**没有任何框架 crate 反向依赖它们**；
+- 运行时框架 crate（umbrella/core/host/engine）不链接 `rust-ef`；`rust-webx-outbox-ef` 作为
+  opt-in 适配器随根 workspace 一起构建测试，其余 examples 适配器单独
   `cargo test --workspace --manifest-path examples/adapters/Cargo.toml`；
 - 需要契约套件的适配器（broker、对象存储、媒体面）通过相对 `path` 复用 `testing/contract-tests`，
   不复制契约套件；参考适配器提供自己端口的行为测试，作为下游复制后的模板。
 
 门禁：`scripts/check-crate-layout.py`（CI Lint 调用 `scripts/check-crate-layout.sh`）校验成员分类、
-孤儿 crate、框架→领域反向依赖、umbrella 是否链接适配器，以及 **`crates/` 只含可发布 crate、
-非发布的测试工具必须位于 `testing/`、参考适配器必须 `publish = false`**；放错位置即 CI 失败。
+孤儿 crate、框架→领域反向依赖、umbrella 是否链接适配器，以及 **`crates/` 除 `ef` 组参考适配器
+（`publish = false`）外只含可发布 crate、非发布的测试工具必须位于 `testing/`**；放错位置即 CI 失败。
 
 ## 5. 契约测试门禁
 

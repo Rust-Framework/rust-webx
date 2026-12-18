@@ -3,9 +3,10 @@
 
 The project publishes from **one workspace**: the root workspace (`crates/**`).
 The `rust-ef` reference adapters (`examples/adapters/`: ai-ef, auth-ef,
-idempotency-ef, outbox-ef, pay-ef) are ecosystem reference implementations, not
-release artifacts: every member sets `publish = false`, so nothing under
-`examples/` is published by `publish.sh` or the tag-triggered `publish.yml`.
+idempotency-ef, pay-ef; plus `crates/ef/outbox`: outbox-ef) are ecosystem
+reference implementations, not release artifacts: every member sets
+`publish = false`, so nothing under `examples/` or `crates/ef/` is published
+by `publish.sh` or the tag-triggered `publish.yml`.
 
 Those two release paths duplicate the order on purpose (a workflow must not
 depend on a shell function), but they must not drift or silently drop a crate:
@@ -35,8 +36,8 @@ import tomllib
 from pathlib import Path
 
 # Only the published root workspace is checked; paths are relative to the
-# repository root. `examples/adapters/` is unpublished (`publish = false`) and
-# therefore never part of the release lists.
+# repository root. Reference adapters (`examples/adapters/`, `crates/ef/`) are
+# unpublished (`publish = false`) and therefore never part of the release lists.
 WORKSPACES = ("Cargo.toml",)
 DEPENDENCY_SECTIONS = ("dependencies", "build-dependencies", "dev-dependencies")
 

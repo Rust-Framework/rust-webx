@@ -4,9 +4,10 @@
 #
 # `rust-webx` (umbrella), `rust-webx-core`, `rust-webx-host` and
 # `rust-webx-engine` are the runtime surface. The ORM adapter crates
-# (`rust-webx-idempotency-ef`, `-auth-ef`, `-outbox-ef`, `-pay-ef`, `-ai-ef`) are
-# opt-in reference adapters (examples/adapters, unpublished) and are allowed to
-# depend on both sides; they must never leak into the core feature graph.
+# (`rust-webx-idempotency-ef`, `-auth-ef`, `-pay-ef`, `-ai-ef` in
+# examples/adapters; `rust-webx-outbox-ef` in crates/ef/outbox) are opt-in
+# reference adapters (unpublished) and are allowed to depend on both sides;
+# they must never leak into the core feature graph.
 # Feedback §37 defines the target: no `webx ↔ ef` edge; only reference adapters
 # may link both.
 #

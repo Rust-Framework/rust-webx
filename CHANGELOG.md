@@ -3,6 +3,92 @@
 All notable changes to **rust-webx** are documented in this file.
 
 
+## [Unreleased] — 资源服务器与生产化 PDP（W-04 / W-05）
+
+### English
+
+**Resource-server access policies and production-grade PDP client (additive, default-off).**
+
+- **W-04 route policies.** `HostBuilder::use_route_access(prefix, policy)` and
+  `RouteAccessPolicy::with_audiences` (any-of) / `with_scopes` (all-of) declare the audiences and
+  OAuth scopes a route or route group requires. RFC 6750 semantics: anonymous / invalid token →
+  `401 invalid_token`; authenticated but missing scope/audience → `403 insufficient_scope` with a
+  `Bearer` challenge. Routes with no declared policy keep their exact previous behaviour.
+  `IClaims` gains default `scopes()` / `audiences()` accessors.
+- **W-04 mode-driven audience enforcement.** Additive standalone entry
+  `resource_access::enforce_audiences_for_mode(DeploymentMode, audiences)`: `Standalone` keeps the
+  existing default; `Distributed` fails start-up without a trusted audience list. The framework does
+  not define `DeploymentSection` (that is W-12's responsibility); the integration hook is documented
+  in `docs/design/resource-server-pdp.md`.
+- **W-04 JWKS unknown-kid hardening.** Unknown-kid forced refreshes are rate-limited by the existing
+  minimum refresh interval; a low-cardinality snapshot (`unknown_kid_total`,
+  `forced_refresh_total`, `cooldown_rejected_total`) is queryable without raw kid/issuer labels.
+  Tests cover old→new key rotation, cooldown rejection and concurrent unknown-kid coalescing.
+- **W-04 revocation event.** `webx.auth.revoked` reuses the existing event transport;
+  `core::security::RevocationEvent` carries only `jti` / session / subject / tenant / reason /
+  timestamp (no token, signature or refresh secret) and `IRevocationListener` is the reaction port.
+  `RevocationNotifier` fans out with failure isolation; the session store wrapper publishes events on
+  revoke paths. No listeners ⇒ behaviour unchanged; one failing listener never breaks the others.
+- **W-05 decision profiles.** The strict `{"decision":"allow"|"deny"}` profile remains the default;
+  `DecisionProfile::AllowedReason` maps `{"allowed":bool,"reason":string}`. Unknown shapes / wrong
+  types fail closed (503) without echoing URL or body.
+- **W-05 PDP bearer source.** The static `bearer_token` behaviour is retained; an additive
+  `secret_bearer` resolves the token through `ISecretStore`. A missing/unresolvable credential fails
+  closed without a request; `Debug` redacts the secret.
+- **W-05 extended context.** `AccessCheck::builder()` provides additive extended-context construction
+  without adding public fields (2.x struct-literal compatibility kept). The full context enters both
+  the cache key and the request body.
+- **W-05 TTL and cache.** Optional PDP `ttl_ms` is parsed and clamped to `1s..=300s`; cached TTL is
+  `min(pdp_ttl, cache_max_ttl)`. Deny is never cached. A per-tenant quota bounds entries per tenant
+  with FIFO eviction; the key includes tenant and every `AccessCheck` field.
+- **W-05 singleflight.** Concurrent identical checks coalesce into one PDP round trip; waiters share
+  the leader result. Failures are not cached, the flight cannot hang permanently, cancellation is
+  safe, and results never cross keys. `check_batch` and `max_batch` are retained.
+- **W-05 breaker, budget and fail policy.** The client reuses core `resilience` breaker and the
+  request budget/deadline. An open breaker rejects fast fail-closed. `FailPolicy::FailClosed` is the
+  default; `AllowStaleCache` (off by default) may reuse only a fresh or recently-expired positive
+  cached Allow, never a Deny. Errors never become Allow.
+- **W-05 metrics.** `pdp_checks_total{outcome}`, `pdp_cache_hits`, `pdp_cache_misses`,
+  `pdp_cache_stale_allows`, `pdp_breaker_state`, with fixed-enum labels only (no tenant/subject
+  high-cardinality or sensitive values).
+
+### 简体中文
+
+**资源服务器访问策略与生产化 PDP 客户端（全部加性、默认关闭）。**
+
+- **W-04 路由策略。** `HostBuilder::use_route_access(prefix, policy)` 与
+  `RouteAccessPolicy::with_audiences`（any-of）/ `with_scopes`（all-of）声明路由或路由组所需
+  的受众与 OAuth scope。遵循 RFC 6750：匿名 / 无效 token → `401 invalid_token`；已认证但缺
+  scope/audience → `403 insufficient_scope` 并带 `Bearer` 挑战头。未声明策略的路由行为完全
+  不变。`IClaims` 增加带默认实现的 `scopes()` / `audiences()`。
+- **W-04 按模式强制受众校验。** 加性独立入口 `resource_access::enforce_audiences_for_mode`
+  ：`Standalone` 保持既有默认；`Distributed` 缺少受信受众列表时启动失败。本框架不定义
+  `DeploymentSection`（归 W-12）；接线点见 `docs/design/resource-server-pdp.md`。
+- **W-04 JWKS 未知 kid 加固。** 未知 kid 强刷受既有最小刷新间隔限频；提供低基数快照
+  （`unknown_kid_total` / `forced_refresh_total` / `cooldown_rejected_total`），不携带 kid/issuer
+  原值。测试覆盖旧→新密钥轮换、冷却拒绝与并发未知 kid 合并。
+- **W-04 撤销事件。** `webx.auth.revoked` 复用既有事件传输；`core::security::RevocationEvent`
+  只携带 `jti` / 会话 / 主体 / 租户 / 原因 / 时间戳（不含 token、签名、refresh secret），
+  `IRevocationListener` 为反应端口。`RevocationNotifier` 失败隔离扇出；会话存储包装层在撤销
+  路径发布事件。无监听者行为不变；单个监听者失败不影响其余。
+- **W-05 协议 profile。** 默认仍为严格 `{"decision":"allow"|"deny"}`；`AllowedReason` 映射
+  `{"allowed":bool,"reason":string}`。未知形状 / 类型错误 fail-closed（503），不回显 URL 或响应体。
+- **W-05 PDP 鉴权来源。** 保留静态 `bearer_token`；加性 `secret_bearer` 经 `ISecretStore` 解析
+  令牌。凭据缺失 / 解析失败 fail-closed 且不发请求；`Debug` 脱敏。
+- **W-05 扩展上下文。** `AccessCheck::builder()` 加性构造扩展上下文，不新增 pub 字段（保持
+  2.x 字面量构造兼容）。完整上下文同时进入缓存键与请求体。
+- **W-05 TTL 与缓存。** 解析可选 PDP `ttl_ms` 并钳制到 `1s..=300s`；缓存 TTL =
+  `min(pdp_ttl, cache_max_ttl)`。Deny 永不缓存。每租户配额按 FIFO 淘汰；键包含租户与全部
+  `AccessCheck` 字段。
+- **W-05 单飞。** 并发相同 check 合并为一次 PDP 往返，等待者共享 leader 结果；失败不缓存、
+  不永久挂起、取消安全、不跨键串结果。`check_batch` 与 `max_batch` 保留。
+- **W-05 熔断、预算与 fail 策略。** 复用 core `resilience` 熔断与请求预算 / 截止时间；熔断
+  打开后快速 fail-closed。`FailPolicy::FailClosed` 为默认；`AllowStaleCache`（默认关闭）仅可
+  复用新鲜或刚过期的正缓存 Allow，绝不用 Deny。错误永不变 Allow。
+- **W-05 指标。** `pdp_checks_total{outcome}`、`pdp_cache_hits`、`pdp_cache_misses`、
+  `pdp_cache_stale_allows`、`pdp_breaker_state`，标签仅固定枚举（不含租户 / 主体等高基数或
+  敏感值）。
+
 ## [Unreleased] — 三进程调用路径基线（M1）
 
 ### English

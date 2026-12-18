@@ -77,6 +77,83 @@ pub enum AccessDecision {
     Deny,
 }
 
+/// Additive builder for [`AccessCheck`].
+///
+/// The struct stays a plain data type so existing downstream struct-literal
+/// construction keeps compiling (2.x compat). Extension attributes go through
+/// the ordered `context` map, which the HTTP adapter includes both in the
+/// request body and in the canonical cache key.
+///
+/// ```ignore
+/// let check = AccessCheck::builder()
+///     .subject("alice")
+///     .tenant_id("acme")
+///     .permission("orders.read")
+///     .context("region", "eu")
+///     .build();
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AccessCheckBuilder {
+    subject: String,
+    tenant_id: Option<String>,
+    permission: String,
+    resource: Option<String>,
+    context: BTreeMap<String, String>,
+}
+
+impl AccessCheckBuilder {
+    /// Subject id (user or service account) the decision is about.
+    pub fn subject(mut self, subject: impl Into<String>) -> Self {
+        self.subject = subject.into();
+        self
+    }
+
+    /// Optional tenant scope. `None` means "not tenant-scoped", which is a
+    /// different question from an empty tenant.
+    pub fn tenant_id(mut self, tenant_id: Option<String>) -> Self {
+        self.tenant_id = tenant_id;
+        self
+    }
+
+    /// Permission code the subject needs, in the PDP's vocabulary.
+    pub fn permission(mut self, permission: impl Into<String>) -> Self {
+        self.permission = permission.into();
+        self
+    }
+
+    /// Optional resource identifier the permission applies to.
+    pub fn resource(mut self, resource: Option<String>) -> Self {
+        self.resource = resource;
+        self
+    }
+
+    /// Add one ordered context attribute. Repeated keys overwrite the earlier
+    /// value; the map stays ordered for a stable cache key.
+    pub fn context(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.context.insert(key.into(), value.into());
+        self
+    }
+
+    /// Build the [`AccessCheck`].
+    pub fn build(self) -> AccessCheck {
+        AccessCheck {
+            subject: self.subject,
+            tenant_id: self.tenant_id,
+            permission: self.permission,
+            resource: self.resource,
+            context: self.context,
+        }
+    }
+}
+
+impl AccessCheck {
+    /// Start a builder for this check's fields (additive; the struct itself
+    /// keeps its existing public fields and literal construction).
+    pub fn builder() -> AccessCheckBuilder {
+        AccessCheckBuilder::default()
+    }
+}
+
 /// Port for an external policy decision point.
 ///
 /// Implementations must return `Err` when the PDP is unavailable or its answer

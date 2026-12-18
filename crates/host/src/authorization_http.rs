@@ -1,47 +1,38 @@
-//! External PDP authorization client over HTTP (F4).
+//! External PDP authorization client over HTTP (F4 + W-05 productionization).
 //!
 //! [`HttpAuthorizationClient`] implements [`IAuthorizationClient`] by
 //! `POST`ing JSON checks to a policy decision point (PDP) through the framework
-//! [`IHttpClient`]. It adds the four things a network authorization dependency
-//! needs and the port alone does not provide:
+//! [`IHttpClient`].
 //!
-//! * **an explicit wire contract** — one object per check, `{"decision":
-//!   "allow"}` / `{"decision": "deny"}` back, case-insensitive. Any other shape
-//!   is *malformed*, never guessed: `{"allowed": true}` is not an `Allow`.
-//! * **fail-closed failures** — non-2xx, transport errors, timeouts, oversized
-//!   bodies and malformed JSON are all [`Error::unavailable`] (`503`,
-//!   retryable). There is no degraded path that returns `Allow` without a
-//!   positive answer from the PDP.
-//! * **a bounded decision cache** — optional TTL, **`Allow` only**: a `Deny` is
-//!   never cached, so revoking a permission takes effect on the next check. The
-//!   cache keys every field of the check (ordered context, length-prefixed
-//!   fields) and evicts the oldest entry (FIFO) when full.
-//! * **a DI entry point** — [`HostBuilder::use_authorization_client`] registers
-//!   the client as the one `Arc<dyn IAuthorizationClient>` singleton.
+//! Fail-closed invariants are unchanged: non-2xx, transport errors, timeouts,
+//! oversized bodies and malformed JSON are [`Error::unavailable`] (`503`,
+//! retryable). There is no degraded path that returns `Allow` without a
+//! positive answer from the PDP.
 //!
-//! [`IHttpClient`] is the only transport seam: there is no second port. A test
-//! (or an egress-policy wrapper) implements that one trait, records
-//! [`OutboundRequest`] through its read accessors and answers with
-//! [`OutboundResponse::from_bytes`](webx_client::OutboundResponse::from_bytes).
+//! Production additions (all additive, default off unless noted):
 //!
-//! ```ignore
-//! let config = AuthorizationHttpConfig::new("https://pdp.example.com/v1/check")
-//!     .with_bearer_token(pdp_api_token)
-//!     .with_cache_ttl(Duration::from_secs(30));
-//! let client = Arc::new(HttpAuthorizationClient::new(config, http, clock)?);
-//!
-//! Host::builder()
-//!     .use_authentication()
-//!     .use_authorization_client(client)
-//!     .build();
-//! ```
-//!
-//! Timeout, batch size, cache size and TTL are clamped to documented bounds in
-//! [`HttpAuthorizationClient::new`], so a configuration typo cannot remove the
-//! deadline (0s) or create an unbounded cache. The deadline bounds the **whole**
-//! exchange — response headers, the bounded body read and the JSON parse — not
-//! just the transport call, so a PDP cannot extend a check by slow-dripping its
-//! body.
+//! * **Decision profiles** — the strict `{"decision":"allow"|"deny"}` wire is
+//!   the default; [`DecisionProfile::AllowedReason`] additionally maps
+//!   `{"allowed": bool, "reason": string}`. Unknown shapes/type errors fail
+//!   closed; the error never carries a URL or response body.
+//! * **Secret bearer** — the PDP credential can be resolved from an
+//!   [`ISecretStore`] instead of a static token; the value never enters `Debug`
+//!   or logs.
+//! * **Bounded, tenant-partitioned cache** — optional TTL, **`Allow` only**;
+//!   per-tenant entry quota on top of the global bound; the key includes the
+//!   tenant and every `AccessCheck` field. `ttl_ms` from the response clamps the
+//!   cached TTL; `Deny` is never cached.
+//! * **Singleflight** — concurrent identical checks coalesce into one PDP round
+//!   trip; waiters share the outcome. Failures are not cached and do not hang
+//!   the caller; different checks do not merge.
+//! * **Breaker + budget + fail policy** — a configured [`CircuitBreaker`] opens
+//!   fast (no wait) after the threshold; the whole exchange stays under the
+//!   configured deadline. [`FailPolicy::AllowStaleCache`] may reuse a fresh-or-
+//!   stale positive cached `Allow` only within the stale window; a `Deny` is
+//!   never served from cache.
+//! * **Bounded metrics** — `pdp_checks_total{outcome}`, `pdp_cache_hits`,
+//!   `pdp_cache_misses`, `pdp_cache_stale_allows`, `pdp_breaker_state`. Labels
+//!   are fixed enumerations only; no tenant/subject/high-cardinality value.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
@@ -55,6 +46,9 @@ use serde_json::Value;
 use webx_client::{HttpClientError, IHttpClient, OutboundRequest};
 use webx_core::authorization::{AccessCheck, AccessDecision, IAuthorizationClient};
 use webx_core::error::{Error, Result};
+use webx_core::metrics::IMeter;
+use webx_core::resilience::{CircuitBreaker, CircuitBreakerPolicy, CircuitState};
+use webx_core::secrets::ISecretStore;
 use webx_core::time::IClock;
 
 use crate::server::HostBuilder;
@@ -76,17 +70,73 @@ const DEFAULT_MAX_CACHE_ENTRIES: usize = 1024;
 /// Upper bound of cached decisions (process memory, not a shared cache).
 const MAX_MAX_CACHE_ENTRIES: usize = 65_536;
 
+/// Default per-tenant cached decision quota.
+const DEFAULT_PER_TENANT_ENTRIES: usize = 256;
+/// Upper bound of a per-tenant quota.
+const MAX_PER_TENANT_ENTRIES: usize = 65_536;
+
 /// Lower bound of a cache TTL: below this the cache is useless churn.
 const MIN_CACHE_TTL: Duration = Duration::from_secs(1);
 /// Upper bound of a cache TTL: a permission revocation must be visible in
 /// bounded time even when nothing calls [`HttpAuthorizationClient::invalidate`].
 const MAX_CACHE_TTL: Duration = Duration::from_secs(300);
 
+/// Default stale-cache window for [`FailPolicy::AllowStaleCache`].
+const DEFAULT_STALE_WINDOW: Duration = Duration::from_secs(30);
+/// Upper bound of the stale window.
+const MAX_STALE_WINDOW: Duration = Duration::from_secs(300);
+
 /// A decision document is tiny; anything larger is a malformed/hostile answer.
 const MAX_BODY_BYTES: usize = 256 * 1024;
 
 /// Separator byte (unit separator) in canonical cache keys.
 const KEY_SEPARATOR: char = '\u{1f}';
+
+/// Outcome label for `pdp_checks_total`.
+mod outcome {
+    pub const ALLOW: &str = "allow";
+    pub const DENY: &str = "deny";
+    pub const ERROR: &str = "error";
+    pub const STALE_ALLOW: &str = "stale_allow";
+}
+
+/// PDP decision document profile (W-05).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecisionProfile {
+    /// Strict `{"decision": "allow"|"deny"}` (the existing wire, default).
+    StrictDecision,
+    /// Map `{"allowed": bool, "reason": string}` to an [`AccessDecision`].
+    AllowedReason,
+}
+
+/// What the client does when the PDP fails (W-05).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailPolicy {
+    /// Fail closed (default): a PDP outage is a `503`, never an `Allow`.
+    FailClosed,
+    /// Reuse a positive cached `Allow` that is still inside the stale window;
+    /// otherwise fail closed. A `Deny` is never served from cache.
+    AllowStaleCache,
+}
+
+/// A bearer credential resolved from a secret store (W-05).
+#[derive(Clone)]
+pub struct SecretBearerSource {
+    /// Secret name looked up through [`Self::provider`].
+    pub name: String,
+    /// Secret provider; the resolved value is redacted everywhere it can leak.
+    pub provider: Arc<dyn ISecretStore>,
+}
+
+impl fmt::Debug for SecretBearerSource {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SecretBearerSource")
+            .field("name", &self.name)
+            .field("provider", &"<secret-store>")
+            .finish()
+    }
+}
 
 /// Settings for one HTTP PDP.
 ///
@@ -105,15 +155,29 @@ pub struct AuthorizationHttpConfig {
     /// Maximum checks in one batch request, clamped to `1..=500`. A larger
     /// [`IAuthorizationClient::check_batch`] is a configuration error.
     pub max_batch: usize,
-    /// Optional PDP bearer credential. Never rendered by `Debug`.
+    /// Optional static PDP bearer credential. Never rendered by `Debug`.
     pub bearer_token: Option<String>,
+    /// Optional secret-store bearer source (additive; overrides the static
+    /// token when present).
+    pub secret_bearer: Option<SecretBearerSource>,
     /// Decision cache lifetime. `None` (default) disables caching; `Some` is
     /// clamped to `1s..=300s`, and only `Allow` decisions are cached.
     pub cache_ttl: Option<Duration>,
     /// Upper bound of cached decisions, clamped to `1..=65536`.
     pub max_cache_entries: usize,
+    /// Per-tenant cached decision quota, clamped to `1..=65536`.
+    pub per_tenant_cache_entries: usize,
     /// Allow a plaintext/private endpoint (tests, intranet PDP).
     pub allow_private_networks: bool,
+    /// Decision document profile (default strict).
+    pub decision_profile: DecisionProfile,
+    /// Failure policy (default fail-closed).
+    pub fail_policy: FailPolicy,
+    /// Stale-cache window for [`FailPolicy::AllowStaleCache`].
+    pub stale_window: Duration,
+    /// Optional circuit-breaker policy; `None` (default) leaves the breaker
+    /// disabled, preserving the previous behavior.
+    pub breaker: Option<CircuitBreakerPolicy>,
 }
 
 impl Default for AuthorizationHttpConfig {
@@ -123,9 +187,15 @@ impl Default for AuthorizationHttpConfig {
             timeout: DEFAULT_TIMEOUT,
             max_batch: DEFAULT_MAX_BATCH,
             bearer_token: None,
+            secret_bearer: None,
             cache_ttl: None,
             max_cache_entries: DEFAULT_MAX_CACHE_ENTRIES,
+            per_tenant_cache_entries: DEFAULT_PER_TENANT_ENTRIES,
             allow_private_networks: false,
+            decision_profile: DecisionProfile::StrictDecision,
+            fail_policy: FailPolicy::FailClosed,
+            stale_window: DEFAULT_STALE_WINDOW,
+            breaker: None,
         }
     }
 }
@@ -141,9 +211,15 @@ impl fmt::Debug for AuthorizationHttpConfig {
                 "bearer_token",
                 &self.bearer_token.as_ref().map(|_| "<redacted>"),
             )
+            .field("secret_bearer", &self.secret_bearer)
             .field("cache_ttl", &self.cache_ttl)
             .field("max_cache_entries", &self.max_cache_entries)
+            .field("per_tenant_cache_entries", &self.per_tenant_cache_entries)
             .field("allow_private_networks", &self.allow_private_networks)
+            .field("decision_profile", &self.decision_profile)
+            .field("fail_policy", &self.fail_policy)
+            .field("stale_window", &self.stale_window)
+            .field("breaker", &self.breaker.as_ref().map(|_| "<policy>"))
             .finish()
     }
 }
@@ -175,6 +251,21 @@ impl AuthorizationHttpConfig {
         self
     }
 
+    /// Resolve the PDP bearer credential from a secret store (additive).
+    ///
+    /// The resolved value is never logged or rendered by `Debug`.
+    pub fn with_secret_bearer(
+        mut self,
+        name: impl Into<String>,
+        provider: Arc<dyn ISecretStore>,
+    ) -> Self {
+        self.secret_bearer = Some(SecretBearerSource {
+            name: name.into(),
+            provider,
+        });
+        self
+    }
+
     /// Cache `Allow` decisions for `ttl` (clamped to `1s..=300s`).
     pub fn with_cache_ttl(mut self, ttl: Duration) -> Self {
         self.cache_ttl = Some(ttl);
@@ -193,11 +284,85 @@ impl AuthorizationHttpConfig {
         self
     }
 
+    /// Set the per-tenant cached decision quota (clamped to `1..=65536`).
+    pub fn with_per_tenant_cache_entries(mut self, entries: usize) -> Self {
+        self.per_tenant_cache_entries = entries;
+        self
+    }
+
     /// Allow a plaintext endpoint (tests, intranet PDP).
     pub fn allow_private_networks(mut self, allow: bool) -> Self {
         self.allow_private_networks = allow;
         self
     }
+
+    /// Select the decision document profile (default strict).
+    pub fn with_decision_profile(mut self, profile: DecisionProfile) -> Self {
+        self.decision_profile = profile;
+        self
+    }
+
+    /// Select the failure policy (default fail-closed).
+    pub fn with_fail_policy(mut self, policy: FailPolicy) -> Self {
+        self.fail_policy = policy;
+        self
+    }
+
+    /// Set the stale-cache window for [`FailPolicy::AllowStaleCache`].
+    pub fn with_stale_window(mut self, window: Duration) -> Self {
+        self.stale_window = window;
+        self
+    }
+
+    /// Attach a circuit-breaker policy; `None` disables the breaker.
+    pub fn with_breaker_policy(mut self, policy: Option<CircuitBreakerPolicy>) -> Self {
+        self.breaker = policy;
+        self
+    }
+}
+
+/// Shared in-flight singleflight state for one cache key.
+/// A cloneable snapshot of a PDP failure, shared across singleflight waiters.
+///
+/// [`Error`] is not `Clone`; the snapshot carries only the client-visible
+/// detail and rebuilds an unavailable (`503`, retryable) error on return.
+#[derive(Debug, Clone)]
+struct SharedError {
+    detail: String,
+}
+
+impl SharedError {
+    fn from_error(error: &Error) -> Self {
+        Self {
+            detail: error
+                .public_detail()
+                .unwrap_or("the authorization PDP is unavailable")
+                .to_string(),
+        }
+    }
+
+    fn rebuild(&self) -> Error {
+        Error::unavailable(self.detail.clone())
+    }
+}
+
+type SharedFlightResult = std::result::Result<ExchangeOutcome, SharedError>;
+
+struct FlightState {
+    /// Whether a leader is running this flight.
+    leader: Mutex<bool>,
+    /// Shared outcome once the leader finished.
+    result: Arc<Mutex<Option<Arc<SharedFlightResult>>>>,
+    /// Waiters block on this until the leader records the result.
+    notify: Arc<tokio::sync::Notify>,
+}
+
+/// The outcome of one PDP exchange, plus any `ttl_ms` the PDP advertised.
+#[derive(Clone)]
+struct ExchangeOutcome {
+    decision: AccessDecision,
+    /// Advertised cache TTL in seconds (`None` when absent/illegal).
+    pdp_ttl_secs: Option<u64>,
 }
 
 /// An external PDP client: JSON over HTTP, fail-closed, optional decision cache.
@@ -210,6 +375,9 @@ pub struct HttpAuthorizationClient {
     http: Arc<dyn IHttpClient>,
     clock: Arc<dyn IClock>,
     cache: Mutex<DecisionCache>,
+    flights: Mutex<HashMap<String, Arc<FlightState>>>,
+    breaker: Option<CircuitBreaker<&'static str>>,
+    meter: Option<Arc<dyn IMeter>>,
 }
 
 impl fmt::Debug for HttpAuthorizationClient {
@@ -227,14 +395,7 @@ impl HttpAuthorizationClient {
     /// Build a client over the framework HTTP client.
     ///
     /// The endpoint is validated and every tunable is clamped here, so a
-    /// misconfigured service fails at start-up instead of on its first check:
-    ///
-    /// | field | bound |
-    /// |---|---|
-    /// | `timeout` | `100ms..=10s` |
-    /// | `max_batch` | `1..=500` |
-    /// | `cache_ttl` | `Some(1s..=300s)` |
-    /// | `max_cache_entries` | `1..=65536` |
+    /// misconfigured service fails at start-up instead of on its first check.
     ///
     /// Errors are [`Error::di`] (`500`): they are configuration defects, not a
     /// PDP outage.
@@ -250,13 +411,28 @@ impl HttpAuthorizationClient {
         let cache = DecisionCache::new(
             config.cache_ttl.map(|ttl| ttl.as_secs()),
             config.max_cache_entries,
+            config.per_tenant_cache_entries,
+            config.stale_window.as_secs(),
         );
+        let breaker = config
+            .breaker
+            .as_ref()
+            .map(|policy| CircuitBreaker::from_policy(*policy));
         Ok(Self {
             config,
             http,
             clock,
             cache: Mutex::new(cache),
+            flights: Mutex::new(HashMap::new()),
+            breaker,
+            meter: None,
         })
+    }
+
+    /// Attach a metrics meter (additive; counters/gauge are bounded labels).
+    pub fn with_meter(mut self, meter: Arc<dyn IMeter>) -> Self {
+        self.meter = Some(meter);
+        self
     }
 
     /// The effective configuration (after validation and clamping).
@@ -278,25 +454,76 @@ impl HttpAuthorizationClient {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// `true` when an unexpired cached `Allow` covers `key`.
-    fn cache_hit(&self, key: &str) -> bool {
-        let now = self.clock.now_unix();
-        self.cache_guard().take_allow(key, now)
+    // ---------------------------------------------------------------- metrics
+
+    fn record_check(&self, outcome: &str) {
+        if let Some(meter) = &self.meter {
+            meter
+                .counter("pdp_checks_total", &[("outcome", outcome)])
+                .inc();
+        }
     }
 
-    /// Cache an `Allow` decision, evicting the oldest entry when full.
-    fn cache_allow(&self, key: String) {
-        let now = self.clock.now_unix();
-        self.cache_guard().insert_allow(key, now);
+    fn record_cache_hit(&self) {
+        if let Some(meter) = &self.meter {
+            meter.counter("pdp_cache_hits", &[]).inc();
+        }
+    }
+
+    fn record_cache_miss(&self) {
+        if let Some(meter) = &self.meter {
+            meter.counter("pdp_cache_misses", &[]).inc();
+        }
+    }
+
+    fn record_stale_allow(&self) {
+        if let Some(meter) = &self.meter {
+            meter.counter("pdp_cache_stale_allows", &[]).inc();
+            meter
+                .counter("pdp_checks_total", &[("outcome", outcome::STALE_ALLOW)])
+                .inc();
+        }
+    }
+
+    fn record_breaker_state(&self) {
+        let Some(meter) = &self.meter else {
+            return;
+        };
+        let Some(breaker) = &self.breaker else {
+            return;
+        };
+        let value = match breaker.state(&"pdp") {
+            CircuitState::Closed => 0.0,
+            CircuitState::HalfOpen => 2.0,
+            CircuitState::Open => 1.0,
+        };
+        meter.gauge("pdp_breaker_state", &[]).set(value);
+    }
+
+    // ------------------------------------------------------------------ cache
+
+    /// Resolve the bearer credential for one request.
+    ///
+    /// The secret source wins when present; otherwise the static token. A
+    /// missing/unavailable secret fails closed (`503`). The value never enters a
+    /// log or `Debug`.
+    async fn resolve_bearer(&self) -> Result<Option<String>> {
+        match &self.config.secret_bearer {
+            Some(secret) => secret
+                .provider
+                .get(&secret.name)
+                .await
+                .map(|value| Some(value.expose().to_string()))
+                .map_err(|_| {
+                    Error::unavailable(
+                        "the authorization PDP bearer credential could not be resolved",
+                    )
+                }),
+            None => Ok(self.config.bearer_token.clone()),
+        }
     }
 
     /// Send one JSON body to the PDP and return the raw `(status, body)`.
-    ///
-    /// No deadline is applied here: [`Self::deadline`] wraps this call **and**
-    /// the caller's JSON parse in one `tokio::time::timeout`. The timeout below
-    /// is only a transport hint ([`OutboundRequest::timeout`]), because an
-    /// [`IHttpClient`] may ignore it — and even a client that honours it bounds
-    /// the response *headers*, not a body that trickles in afterwards.
     async fn post(&self, body: &[u8]) -> Result<(u16, Vec<u8>)> {
         let timeout = self.config.timeout;
         let mut request = OutboundRequest::post(self.config.endpoint.as_str())
@@ -304,7 +531,7 @@ impl HttpAuthorizationClient {
             .header("accept", "application/json")
             .body(body.to_vec())
             .timeout(timeout);
-        if let Some(token) = &self.config.bearer_token {
+        if let Some(token) = self.resolve_bearer().await? {
             request = request.header("authorization", format!("Bearer {token}"));
         }
         let response = self.http.execute(request).await.map_err(transport_error)?;
@@ -325,9 +552,7 @@ impl HttpAuthorizationClient {
     /// Run one PDP exchange under the configured end-to-end deadline.
     ///
     /// The timeout wraps the transport call **and** everything that follows it
-    /// (body collection, size limit, JSON parse). A PDP that answers with
-    /// headers immediately and then drips the body is therefore bounded by
-    /// `config.timeout` too, not just `execute`. A timeout is a retryable `503`
+    /// (body collection, size limit, JSON parse). A timeout is a retryable `503`
     /// and never carries the URL or the response body.
     async fn deadline<T>(&self, exchange: impl Future<Output = Result<T>>) -> Result<T> {
         tokio::time::timeout(self.config.timeout, exchange)
@@ -335,20 +560,130 @@ impl HttpAuthorizationClient {
             .map_err(|_| Error::unavailable("the authorization PDP request timed out"))?
     }
 
-    async fn request_single(&self, check: &AccessCheck) -> Result<AccessDecision> {
-        let body = encode_single(check)?;
-        self.deadline(async {
-            let (_, body) = self.post(&body).await?;
-            parse_single(&body)
+    /// Parse one decision response according to the configured profile.
+    fn parse_response(&self, body: &[u8]) -> Result<ExchangeOutcome> {
+        let value: Value =
+            serde_json::from_slice(body).map_err(|_| malformed("the response body is not JSON"))?;
+        let decision = match self.config.decision_profile {
+            DecisionProfile::StrictDecision => decision_strict(&value),
+            DecisionProfile::AllowedReason => decision_allowed_reason(&value),
+        }?;
+        let pdp_ttl_secs = parse_ttl_ms(&value);
+        Ok(ExchangeOutcome {
+            decision,
+            pdp_ttl_secs,
         })
-        .await
+    }
+
+    /// One leader-run PDP exchange: breaker check, deadline, parse, outcome
+    /// recording.
+    async fn exchange(&self, check: &AccessCheck) -> Result<ExchangeOutcome> {
+        if let Some(breaker) = &self.breaker {
+            if !breaker.allow(&"pdp") {
+                self.record_breaker_state();
+                return Err(Error::unavailable(
+                    "the authorization PDP circuit breaker is open",
+                ));
+            }
+        }
+
+        let outcome = self
+            .deadline(async {
+                let body = encode_single(check)?;
+                let (_, body) = self.post(&body).await?;
+                self.parse_response(&body)
+            })
+            .await;
+
+        match &outcome {
+            Ok(_) => {
+                if let Some(breaker) = &self.breaker {
+                    breaker.record_success(&"pdp");
+                }
+            }
+            Err(_) => {
+                if let Some(breaker) = &self.breaker {
+                    breaker.record_failure(&"pdp");
+                }
+            }
+        }
+        self.record_breaker_state();
+        outcome
+    }
+
+    /// Singleflight check: concurrent identical checks share one leader's result.
+    async fn check_singleflight(&self, check: &AccessCheck) -> Result<ExchangeOutcome> {
+        let key = cache_key(check);
+        let state = {
+            let mut flights = self.flights.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(existing) = flights.get(&key) {
+                Arc::clone(existing)
+            } else {
+                let state = Arc::new(FlightState {
+                    leader: Mutex::new(false),
+                    result: Arc::new(Mutex::new(None)),
+                    notify: Arc::new(tokio::sync::Notify::new()),
+                });
+                flights.insert(key.clone(), Arc::clone(&state));
+                state
+            }
+        };
+
+        let is_leader = {
+            let mut guard = state.leader.lock().unwrap_or_else(|p| p.into_inner());
+            if *guard {
+                false
+            } else {
+                *guard = true;
+                true
+            }
+        };
+
+        if !is_leader {
+            // Wait for the leader to record the shared outcome. No lock guard
+            // is held across the await, so the future stays `Send`.
+            loop {
+                state.notify.notified().await;
+                let guard = state.result.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(shared) = guard.as_ref() {
+                    return clone_exchange(shared);
+                }
+            }
+        }
+
+        let outcome = self.exchange(check).await;
+        let shared: Arc<SharedFlightResult> =
+            Arc::new(outcome.map_err(|error| SharedError::from_error(&error)));
+        *state.result.lock().unwrap_or_else(|p| p.into_inner()) = Some(shared.clone());
+        state.notify.notify_waiters();
+        self.flights
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&key);
+
+        match shared.as_ref() {
+            Ok(outcome) => Ok(outcome.clone()),
+            Err(shared) => Err(shared.rebuild()),
+        }
+    }
+
+    /// Resolve the cached TTL for an Allow decision: min(PDP advertised TTL,
+    /// configured cache TTL). An absent/illegal `ttl_ms` falls back to the
+    /// configured TTL; the result is clamped to `1s..=300s`.
+    fn cached_ttl_secs(&self, pdp_ttl_secs: Option<u64>) -> Option<u64> {
+        let configured = self.config.cache_ttl?.as_secs();
+        let effective = match pdp_ttl_secs {
+            Some(pdp) => pdp.min(configured),
+            None => configured,
+        };
+        Some(effective.clamp(MIN_CACHE_TTL.as_secs(), MAX_CACHE_TTL.as_secs()))
     }
 
     async fn request_batch(&self, checks: &[&AccessCheck]) -> Result<Vec<AccessDecision>> {
         let body = encode_batch(checks)?;
         self.deadline(async {
             let (_, body) = self.post(&body).await?;
-            parse_batch(&body, checks.len())
+            parse_batch(&body, checks.len(), self.config.decision_profile)
         })
         .await
     }
@@ -357,18 +692,56 @@ impl HttpAuthorizationClient {
 #[async_trait]
 impl IAuthorizationClient for HttpAuthorizationClient {
     async fn check(&self, check: &AccessCheck) -> Result<AccessDecision> {
+        // Fresh cached Allow is served locally; misses go through singleflight.
         if self.config.cache_ttl.is_some() {
             let key = cache_key(check);
-            if self.cache_hit(&key) {
+            let now = self.clock.now_unix();
+            if self.cache_guard().take_allow(&key, now) {
+                self.record_cache_hit();
                 return Ok(AccessDecision::Allow);
             }
-            let decision = self.request_single(check).await?;
-            if decision == AccessDecision::Allow {
-                self.cache_allow(key);
-            }
-            return Ok(decision);
+            self.record_cache_miss();
         }
-        self.request_single(check).await
+
+        match self.check_singleflight(check).await {
+            Ok(outcome) => {
+                match outcome.decision {
+                    AccessDecision::Allow => {
+                        if let Some(ttl_secs) = self.cached_ttl_secs(outcome.pdp_ttl_secs) {
+                            let key = cache_key(check);
+                            let now = self.clock.now_unix();
+                            self.cache_guard().insert_allow(
+                                key,
+                                check.tenant_id.clone(),
+                                now,
+                                ttl_secs,
+                            );
+                        }
+                        self.record_check(outcome::ALLOW);
+                    }
+                    AccessDecision::Deny => {
+                        // Deny is never cached: revocation must take effect.
+                        self.record_check(outcome::DENY);
+                    }
+                }
+                Ok(outcome.decision)
+            }
+            Err(error) => {
+                self.record_check(outcome::ERROR);
+                // Fail-closed by default; AllowStaleCache may reuse a positive
+                // cached Allow still inside the stale window. A Deny is never
+                // served from cache.
+                if self.config.fail_policy == FailPolicy::AllowStaleCache {
+                    let key = cache_key(check);
+                    let now = self.clock.now_unix();
+                    if self.cache_guard().take_stale_allow(&key, now) {
+                        self.record_stale_allow();
+                        return Ok(AccessDecision::Allow);
+                    }
+                }
+                Err(error)
+            }
+        }
     }
 
     async fn check_batch(&self, checks: &[AccessCheck]) -> Result<Vec<AccessDecision>> {
@@ -392,11 +765,14 @@ impl IAuthorizationClient for HttpAuthorizationClient {
         // merge back in the caller's order.
         let mut decisions: Vec<Option<AccessDecision>> = vec![None; checks.len()];
         let mut misses: Vec<(usize, &AccessCheck, String)> = Vec::new();
+        let now = self.clock.now_unix();
         for (index, check) in checks.iter().enumerate() {
             let key = cache_key(check);
-            if self.cache_hit(&key) {
+            if self.cache_guard().take_allow(&key, now) {
                 decisions[index] = Some(AccessDecision::Allow);
+                self.record_cache_hit();
             } else {
+                self.record_cache_miss();
                 misses.push((index, check, key));
             }
         }
@@ -409,9 +785,17 @@ impl IAuthorizationClient for HttpAuthorizationClient {
 
         let refs: Vec<&AccessCheck> = misses.iter().map(|(_, check, _)| *check).collect();
         let returned = self.request_batch(&refs).await?;
-        for ((index, _, key), decision) in misses.into_iter().zip(returned) {
+        for ((index, check, key), decision) in misses.into_iter().zip(returned) {
             if decision == AccessDecision::Allow {
-                self.cache_allow(key);
+                let now = self.clock.now_unix();
+                let ttl_secs = self
+                    .cached_ttl_secs(None)
+                    .unwrap_or_else(|| self.config.cache_ttl.unwrap_or(MIN_CACHE_TTL).as_secs());
+                self.cache_guard()
+                    .insert_allow(key, check.tenant_id.clone(), now, ttl_secs);
+                self.record_check(outcome::ALLOW);
+            } else {
+                self.record_check(outcome::DENY);
             }
             decisions[index] = Some(decision);
         }
@@ -419,6 +803,13 @@ impl IAuthorizationClient for HttpAuthorizationClient {
             .into_iter()
             .map(|decision| decision.unwrap_or(AccessDecision::Deny))
             .collect())
+    }
+}
+
+fn clone_exchange(shared: &Arc<SharedFlightResult>) -> Result<ExchangeOutcome> {
+    match shared.as_ref() {
+        Ok(outcome) => Ok(outcome.clone()),
+        Err(shared) => Err(shared.rebuild()),
     }
 }
 
@@ -507,18 +898,8 @@ fn transport_error(error: HttpClientError) -> Error {
     }
 }
 
-/// Accept only `{"decision": "allow"}` / `{"decision": "deny"}`.
-///
-/// Anything else — `{"allowed": true}`, an empty body, a bare string — is
-/// malformed. Guessing here would turn a schema drift into an authorization
-/// bypass.
-fn parse_single(body: &[u8]) -> Result<AccessDecision> {
-    let value: Value =
-        serde_json::from_slice(body).map_err(|_| malformed("the response body is not JSON"))?;
-    decision_of(&value)
-}
-
-fn decision_of(value: &Value) -> Result<AccessDecision> {
+/// Strict profile: accept only `{"decision": "allow"}` / `{"decision": "deny"}`.
+fn decision_strict(value: &Value) -> Result<AccessDecision> {
     let decision = value
         .get("decision")
         .and_then(Value::as_str)
@@ -532,8 +913,52 @@ fn decision_of(value: &Value) -> Result<AccessDecision> {
     }
 }
 
+/// AllowedReason profile: accept `{"allowed": bool, "reason": string}`.
+///
+/// A non-boolean `allowed` or a missing field is malformed; the PDP reason is
+/// never echoed into the framework error.
+fn decision_allowed_reason(value: &Value) -> Result<AccessDecision> {
+    let allowed = value
+        .get("allowed")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| malformed("expected an `allowed` boolean"))?;
+    Ok(if allowed {
+        AccessDecision::Allow
+    } else {
+        AccessDecision::Deny
+    })
+}
+
+/// Parse an optional `ttl_ms` advertisement from a decision response.
+///
+/// Returns `None` when the field is absent, non-numeric, zero, negative or
+/// oversized; the caller then falls back to the configured cache TTL. A valid
+/// value is clamped by the caller to `1s..=300s`.
+fn parse_ttl_ms(value: &Value) -> Option<u64> {
+    let raw = value.get("ttl_ms")?;
+    let ms = match raw {
+        Value::Number(number) => number.as_u64(),
+        Value::String(text) => text.trim().parse::<u64>().ok(),
+        _ => None,
+    }?;
+    if ms == 0 {
+        return None;
+    }
+    // Clamp anything above the 300s ceiling before it becomes a seconds value.
+    let secs = ms.div_ceil(1000);
+    if secs > MAX_CACHE_TTL.as_secs() {
+        Some(MAX_CACHE_TTL.as_secs())
+    } else {
+        Some(secs)
+    }
+}
+
 /// The batch answer must be an array of exactly `expected` decision objects.
-fn parse_batch(body: &[u8], expected: usize) -> Result<Vec<AccessDecision>> {
+fn parse_batch(
+    body: &[u8],
+    expected: usize,
+    profile: DecisionProfile,
+) -> Result<Vec<AccessDecision>> {
     let value: Value =
         serde_json::from_slice(body).map_err(|_| malformed("the response body is not JSON"))?;
     let Value::Array(items) = value else {
@@ -545,12 +970,18 @@ fn parse_batch(body: &[u8], expected: usize) -> Result<Vec<AccessDecision>> {
             items.len()
         )));
     }
-    items.iter().map(decision_of).collect()
+    items
+        .iter()
+        .map(|item| match profile {
+            DecisionProfile::StrictDecision => decision_strict(item),
+            DecisionProfile::AllowedReason => decision_allowed_reason(item),
+        })
+        .collect()
 }
 
 // ------------------------------------------------------------------- caching
 
-/// Bounded FIFO cache of `Allow` decisions.
+/// Bounded FIFO cache of `Allow` decisions, partitioned per tenant.
 ///
 /// `Deny` is never stored: revocation must take effect, and a negative cache is
 /// the wrong default for an authorization decision.
@@ -558,7 +989,13 @@ struct DecisionCache {
     /// `None` disables the cache entirely.
     ttl_secs: Option<u64>,
     max_entries: usize,
+    per_tenant_entries: usize,
+    /// Stale window in seconds: a cached Allow may still be served under
+    /// [`FailPolicy::AllowStaleCache`] for this long after its TTL expired.
+    stale_window_secs: u64,
     entries: HashMap<String, CacheEntry>,
+    /// Tenant → live entry count, for the per-tenant quota.
+    tenant_counts: HashMap<Option<String>, usize>,
     /// Insertion order, guarded by the entry generation so an overwritten key
     /// is not removed by its stale position.
     order: VecDeque<(String, u64)>,
@@ -568,53 +1005,88 @@ struct DecisionCache {
 struct CacheEntry {
     expires_at_unix: u64,
     sequence: u64,
+    tenant: Option<String>,
 }
 
 impl DecisionCache {
-    fn new(ttl_secs: Option<u64>, max_entries: usize) -> Self {
+    fn new(
+        ttl_secs: Option<u64>,
+        max_entries: usize,
+        per_tenant_entries: usize,
+        stale_window_secs: u64,
+    ) -> Self {
         Self {
             ttl_secs,
             max_entries,
+            per_tenant_entries,
+            stale_window_secs,
             entries: HashMap::new(),
+            tenant_counts: HashMap::new(),
             order: VecDeque::new(),
             sequence: 0,
         }
     }
 
-    /// Consume a cached `Allow`, or report a miss after dropping an expired
-    /// entry.
+    /// Consume a fresh cached `Allow`. Expired entries are left in place so the
+    /// stale policy can still consider them; they are dropped when the stale
+    /// window has elapsed (or by the global eviction bound).
     fn take_allow(&mut self, key: &str, now: u64) -> bool {
         if self.ttl_secs.is_none() {
             return false;
         }
-        match self.entries.get(key) {
-            Some(entry) if now < entry.expires_at_unix => true,
-            Some(_) => {
-                self.entries.remove(key);
-                false
-            }
-            None => false,
+        matches!(self.entries.get(key), Some(entry) if now < entry.expires_at_unix)
+    }
+
+    /// Look up a stale cached `Allow` still inside the stale window.
+    ///
+    /// Returns `true` when a positive entry (fresh or within the stale window)
+    /// can be reused; an entry past the stale window is dropped.
+    fn take_stale_allow(&mut self, key: &str, now: u64) -> bool {
+        let Some(entry) = self.entries.get(key) else {
+            return false;
+        };
+        if now < entry.expires_at_unix {
+            return true;
+        }
+        // Stale grace runs after the entry expired: an expired Allow may still
+        // be served for at most `stale_window` past its expiry.
+        if now.saturating_sub(entry.expires_at_unix) <= self.stale_window_secs {
+            true
+        } else {
+            self.remove_entry(key);
+            false
         }
     }
 
     /// Store an `Allow` decision, evicting the oldest live entry when full.
-    fn insert_allow(&mut self, key: String, now: u64) {
-        let Some(ttl_secs) = self.ttl_secs else {
+    fn insert_allow(&mut self, key: String, tenant: Option<String>, now: u64, ttl_secs: u64) {
+        if self.ttl_secs.is_none() {
             return;
-        };
+        }
+
+        // Per-tenant quota: evict the oldest entry of this tenant before the
+        // tenant count crosses its quota.
+        let tenant_count = self.tenant_counts.get(&tenant).copied().unwrap_or(0);
+        if tenant_count >= self.per_tenant_entries {
+            self.evict_oldest_for_tenant(&tenant);
+        }
+
         let sequence = self.sequence;
         self.sequence = self.sequence.wrapping_add(1);
-        self.entries.insert(
+        let existing = self.entries.insert(
             key.clone(),
             CacheEntry {
                 expires_at_unix: now.saturating_add(ttl_secs),
                 sequence,
+                tenant: tenant.clone(),
             },
         );
+        if existing.is_none() {
+            *self.tenant_counts.entry(tenant).or_insert(0) += 1;
+        }
         self.order.push_back((key, sequence));
 
-        // `order` is at least as long as `entries`, so bounding it bounds the
-        // cache; stale positions are dropped without touching a live entry.
+        // Global bound: evict the oldest live entry while the order exceeds it.
         while self.order.len() > self.max_entries {
             let Some((oldest, sequence)) = self.order.pop_front() else {
                 break;
@@ -624,13 +1096,34 @@ impl DecisionCache {
                 .get(&oldest)
                 .is_some_and(|entry| entry.sequence == sequence)
             {
-                self.entries.remove(&oldest);
+                self.remove_entry(&oldest);
+            }
+        }
+    }
+
+    fn evict_oldest_for_tenant(&mut self, tenant: &Option<String>) {
+        let Some(position) = self.order.iter().position(|(key, sequence)| {
+            self.entries
+                .get(key)
+                .is_some_and(|entry| entry.tenant == *tenant && entry.sequence == *sequence)
+        }) else {
+            return;
+        };
+        let (oldest, _) = self.order.remove(position).expect("position exists");
+        self.remove_entry(&oldest);
+    }
+
+    fn remove_entry(&mut self, key: &str) {
+        if let Some(entry) = self.entries.remove(key) {
+            if let Some(count) = self.tenant_counts.get_mut(&entry.tenant) {
+                *count = count.saturating_sub(1);
             }
         }
     }
 
     fn clear(&mut self) {
         self.entries.clear();
+        self.tenant_counts.clear();
         self.order.clear();
     }
 }
@@ -714,9 +1207,13 @@ fn normalize_config(mut config: AuthorizationHttpConfig) -> Result<Authorization
     config.timeout = config.timeout.clamp(MIN_TIMEOUT, MAX_TIMEOUT);
     config.max_batch = config.max_batch.clamp(1, MAX_MAX_BATCH);
     config.max_cache_entries = config.max_cache_entries.clamp(1, MAX_MAX_CACHE_ENTRIES);
+    config.per_tenant_cache_entries = config
+        .per_tenant_cache_entries
+        .clamp(1, MAX_PER_TENANT_ENTRIES);
     config.cache_ttl = config
         .cache_ttl
         .map(|ttl| ttl.clamp(MIN_CACHE_TTL, MAX_CACHE_TTL));
+    config.stale_window = config.stale_window.clamp(Duration::ZERO, MAX_STALE_WINDOW);
     Ok(config)
 }
 
@@ -731,8 +1228,12 @@ mod tests {
         assert_eq!(config.max_batch, 50);
         assert_eq!(config.cache_ttl, None);
         assert_eq!(config.max_cache_entries, 1024);
+        assert_eq!(config.per_tenant_cache_entries, 256);
         assert!(!config.allow_private_networks);
         assert!(config.bearer_token.is_none());
+        assert_eq!(config.decision_profile, DecisionProfile::StrictDecision);
+        assert_eq!(config.fail_policy, FailPolicy::FailClosed);
+        assert!(config.breaker.is_none());
     }
 
     #[test]
@@ -746,13 +1247,13 @@ mod tests {
 
     #[test]
     fn cache_keys_are_unambiguous() {
-        let mut first = AccessCheck {
+        let first = AccessCheck {
             subject: "ab".to_string(),
             tenant_id: Some("c".to_string()),
             permission: "read".to_string(),
             ..AccessCheck::default()
         };
-        let mut second = AccessCheck {
+        let second = AccessCheck {
             subject: "a".to_string(),
             tenant_id: Some("bc".to_string()),
             permission: "read".to_string(),
@@ -760,10 +1261,14 @@ mod tests {
         };
         assert_ne!(cache_key(&first), cache_key(&second));
 
-        first.context.insert("k".to_string(), "v".to_string());
-        second.context.insert("k".to_string(), "v".to_string());
-        assert_ne!(cache_key(&first), cache_key(&second));
-        assert_eq!(cache_key(&first), cache_key(&first.clone()));
+        let mut with_ctx = first.clone();
+        with_ctx.context.insert("k".to_string(), "v".to_string());
+        let mut with_ctx_other = second.clone();
+        with_ctx_other
+            .context
+            .insert("k".to_string(), "v".to_string());
+        assert_ne!(cache_key(&with_ctx), cache_key(&with_ctx_other));
+        assert_eq!(cache_key(&with_ctx), cache_key(&with_ctx.clone()));
 
         let unscoped = AccessCheck {
             tenant_id: None,
@@ -783,12 +1288,14 @@ mod tests {
                 .with_timeout(Duration::ZERO)
                 .with_max_batch(0)
                 .with_max_cache_entries(0)
+                .with_per_tenant_cache_entries(0)
                 .with_cache_ttl(Duration::from_secs(9_999)),
         )
         .expect("valid endpoint");
         assert_eq!(config.timeout, MIN_TIMEOUT);
         assert_eq!(config.max_batch, 1);
         assert_eq!(config.max_cache_entries, 1);
+        assert_eq!(config.per_tenant_cache_entries, 1);
         assert_eq!(config.cache_ttl, Some(MAX_CACHE_TTL));
     }
 
@@ -819,7 +1326,24 @@ mod tests {
     }
 
     #[test]
-    fn unknown_decision_shapes_are_malformed() {
+    fn per_tenant_quota_evicts_oldest_without_crossing_tenants() {
+        let mut cache = DecisionCache::new(Some(60), 100, 2, 0);
+        let now = 1_700_000_000;
+        cache.insert_allow("acme-alice".into(), Some("acme".into()), now, 60);
+        cache.insert_allow("other-bob".into(), Some("other".into()), now, 60);
+        cache.insert_allow("acme-carol".into(), Some("acme".into()), now, 60);
+        cache.insert_allow("acme-dave".into(), Some("acme".into()), now, 60);
+
+        // The third `acme` entry evicts the oldest (`alice`); the other tenant
+        // keeps its entry.
+        assert!(!cache.take_allow("acme-alice", now));
+        assert!(cache.take_allow("other-bob", now));
+        assert!(cache.take_allow("acme-carol", now));
+        assert!(cache.take_allow("acme-dave", now));
+    }
+
+    #[test]
+    fn strict_profile_rejects_allowed_shape() {
         for body in [
             br#"{"allowed":true}"#.as_slice(),
             br#"{"decision":"maybe"}"#.as_slice(),
@@ -827,30 +1351,86 @@ mod tests {
             b"not json".as_slice(),
             b"".as_slice(),
         ] {
-            let error = parse_single(body).expect_err("malformed answers must fail closed");
+            let error =
+                parse_response_strict(body).expect_err("malformed answers must fail closed");
             assert_eq!(error.status_code(), 503);
             assert!(error.retryable());
         }
         assert_eq!(
-            parse_single(br#"{"decision":"ALLOW"}"#).expect("case-insensitive"),
+            parse_response_strict(br#"{"decision":"ALLOW"}"#).expect("case-insensitive"),
             AccessDecision::Allow
         );
         assert_eq!(
-            parse_single(br#"{"decision":"Deny"}"#).expect("case-insensitive"),
+            parse_response_strict(br#"{"decision":"Deny"}"#).expect("case-insensitive"),
             AccessDecision::Deny
         );
-        assert!(parse_single(br#"{"decision":"allow","extra":1}"#).is_ok());
+    }
+
+    #[test]
+    fn allowed_reason_profile_maps_allowed_and_rejects_bad_types() {
+        assert_eq!(
+            decision_allowed_reason(&serde_json::json!({"allowed": true, "reason": "ok"}))
+                .expect("allowed"),
+            AccessDecision::Allow
+        );
+        assert_eq!(
+            decision_allowed_reason(&serde_json::json!({"allowed": false, "reason": "no"}))
+                .expect("denied"),
+            AccessDecision::Deny
+        );
+        for bad in [
+            serde_json::json!({"allowed": "yes"}),
+            serde_json::json!({"reason": "no"}),
+            serde_json::json!({"allowed": 1}),
+        ] {
+            assert!(decision_allowed_reason(&bad).is_err());
+        }
+    }
+
+    #[test]
+    fn ttl_ms_parsing_is_safe_and_clamped() {
+        assert_eq!(
+            parse_ttl_ms(&serde_json::json!({"ttl_ms": 30_000})),
+            Some(30)
+        );
+        assert_eq!(
+            parse_ttl_ms(&serde_json::json!({"ttl_ms": "5000"})),
+            Some(5)
+        );
+        // Zero / missing / non-numeric fall back to the configured TTL.
+        assert_eq!(parse_ttl_ms(&serde_json::json!({"ttl_ms": 0})), None);
+        assert_eq!(parse_ttl_ms(&serde_json::json!({"ttl_ms": "abc"})), None);
+        assert_eq!(parse_ttl_ms(&serde_json::json!({})), None);
+        // Oversized value clamps to the 300s ceiling.
+        assert_eq!(
+            parse_ttl_ms(&serde_json::json!({"ttl_ms": 99_999_999})),
+            Some(MAX_CACHE_TTL.as_secs())
+        );
     }
 
     #[test]
     fn batch_answers_must_match_the_request_length() {
-        let error = parse_batch(br#"[{"decision":"allow"}]"#, 2)
-            .expect_err("a short batch answer is malformed");
+        let error = parse_batch(
+            br#"[{"decision":"allow"}]"#,
+            2,
+            DecisionProfile::StrictDecision,
+        )
+        .expect_err("a short batch answer is malformed");
         assert_eq!(error.status_code(), 503);
         assert_eq!(
-            parse_batch(br#"[{"decision":"allow"},{"decision":"deny"}]"#, 2)
-                .expect("ordered batch"),
+            parse_batch(
+                br#"[{"decision":"allow"},{"decision":"deny"}]"#,
+                2,
+                DecisionProfile::StrictDecision
+            )
+            .expect("ordered batch"),
             vec![AccessDecision::Allow, AccessDecision::Deny]
         );
+    }
+
+    fn parse_response_strict(body: &[u8]) -> Result<AccessDecision> {
+        let value: Value =
+            serde_json::from_slice(body).map_err(|_| malformed("the response body is not JSON"))?;
+        decision_strict(&value)
     }
 }

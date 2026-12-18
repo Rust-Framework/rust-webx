@@ -201,7 +201,10 @@ impl IRequestHandler<PayInvoiceRequest, InvoiceDto> for PayInvoiceHandler {
 - 不要建角色/权限目录：框架只声明端口与适配器，权限模型、角色层级与决策逻辑属于 PDP 侧；
   框架也不提供决策实现。
 
-判定与边界见 [federated-auth.md](../../design/federated-auth.md)。
+判定与边界见 [federated-auth.md](../../design/federated-auth.md)；W-04 路由级
+audience/scope 策略、JWKS 冷却、撤销事件与 W-05 PDP 生产化（profile、密钥来源、单飞、
+熔断、配额、指标）的语义与约束见
+[resource-server-pdp.md](../../design/resource-server-pdp.md)。
 
 ## 小结
 

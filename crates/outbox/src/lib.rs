@@ -62,9 +62,9 @@ pub use dlq::{
 };
 pub use envelope::EventEnvelope;
 pub use inbox::{IInboxStore, InMemoryInbox, InboxClaim, InboxProcessor};
-pub use memory::{InMemoryOutbox, OutboxRecord};
-pub use options::OutboxOptions;
-pub use port::{IOutbox, OutboxEntry};
+pub use memory::{InMemoryOutbox, OutboxPartitionView, OutboxRecord};
+pub use options::{OutboxOptions, OutboxRelayOptions};
+pub use port::{IOutbox, OutboxEntry, PartitionedOutboxEntry};
 pub use register::{OutboxHostBuilderExt, OutboxServiceCollectionExt};
 pub use relay::{KeyedRelay, OutboxRelay};
 pub use testing::{run_contract, run_inbox_contract, InboxContractSeeder, OutboxContractSeeder};
@@ -105,8 +105,11 @@ mod tests {
         let _ = std::any::type_name::<InMemoryOutbox>();
         let _ = std::any::type_name::<OutboxDispatcher>();
         let _ = std::any::type_name::<OutboxOptions>();
+        let _ = std::any::type_name::<OutboxRelayOptions>();
         let _ = std::any::type_name::<OutboxEntry>();
+        let _ = std::any::type_name::<PartitionedOutboxEntry>();
         let _ = std::any::type_name::<OutboxRecord>();
+        let _ = std::any::type_name::<OutboxPartitionView>();
         fn assert_trait<T: ?Sized>() {}
         assert_trait::<dyn IOutbox>();
         fn assert_host_ext<T: OutboxHostBuilderExt>() {}

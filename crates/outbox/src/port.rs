@@ -31,18 +31,38 @@ pub struct OutboxEntry {
     pub payload: String,
     /// Failed attempts before this claim.
     pub attempts: i32,
-    /// Partition key for ordered delivery.
-    ///
-    /// Rows sharing the same key are processed in enqueue order; rows with
-    /// different keys may run concurrently. `None` means the row has no
-    /// partition affinity and may share the dispatcher's default ordering.
-    pub partition_key: Option<String>,
 }
 
 impl OutboxEntry {
     /// Build the wire message dispatched to the event handlers.
     pub fn to_message(&self) -> EventMessage {
         EventMessage::new(&self.event_name, self.payload.as_bytes().to_vec())
+    }
+}
+
+/// A claimed outbox row together with its optional partition key.
+///
+/// This is a dedicated additive type: the partition affinity travels with the
+/// row without changing the field set of [`OutboxEntry`]. Rows sharing a key
+/// are processed in the order they were claimed; rows with different keys may
+/// run concurrently. `None` means the row has no partition affinity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartitionedOutboxEntry {
+    /// The claimed row.
+    pub entry: OutboxEntry,
+    /// Partition key for ordered delivery, if the producer declared one.
+    pub partition_key: Option<String>,
+}
+
+impl PartitionedOutboxEntry {
+    /// The row's primary key.
+    pub fn id(&self) -> &str {
+        &self.entry.id
+    }
+
+    /// Build the wire message dispatched to the event handlers.
+    pub fn to_message(&self) -> EventMessage {
+        self.entry.to_message()
     }
 }
 
@@ -54,6 +74,28 @@ pub trait IOutbox: Send + Sync {
     /// Claiming must be atomic: two concurrent dispatchers must never both
     /// receive the same row.
     async fn claim(&self, now: i64, limit: usize, lease_secs: i64) -> Result<Vec<OutboxEntry>>;
+
+    /// Claim up to `limit` due rows together with their partition keys.
+    ///
+    /// The default implementation delegates to [`Self::claim`] and reports an
+    /// absent partition key, so stores that do not track affinity keep working
+    /// unchanged. A store that persists the key overrides this method to return
+    /// the real value.
+    async fn claim_partitioned(
+        &self,
+        now: i64,
+        limit: usize,
+        lease_secs: i64,
+    ) -> Result<Vec<PartitionedOutboxEntry>> {
+        let entries = self.claim(now, limit, lease_secs).await?;
+        Ok(entries
+            .into_iter()
+            .map(|entry| PartitionedOutboxEntry {
+                entry,
+                partition_key: None,
+            })
+            .collect())
+    }
 
     /// Mark a claimed row delivered.
     async fn complete(&self, id: &str) -> Result<()>;

@@ -103,7 +103,7 @@ Host::builder()
 适配器只实现存储（`IOutbox` 的 EF 版本 + 同事务入队），领取、退避、死信、保留期清理全部复用框架派发器，
 不要复制一份 worker。
 
-## 3. 选项（`OutboxOptions`）
+## 3. 选项
 
 `add_outbox` / `add_outbox_ef` 接收同一个 `OutboxOptions`（`serde(default)`，只覆盖需要的字段）：
 
@@ -116,8 +116,17 @@ Host::builder()
 | `max_attempts` | `6` | 失败多少次后进死信 |
 | `retry_base_seconds` | `2` | 指数退避基数（2s、4s、8s…，封顶 `base * 2^10`） |
 | `retention_days` | `7` | 已投递/死信行保留天数（`0` = 不清理） |
+
+relay 模式与分区并发上限不在 `OutboxOptions` 上，而在独立的 `OutboxRelayOptions` 类型：
+
+| 字段 | 默认 | 含义 |
+|---|---|---|
 | `relay` | `Local` | 派发模式：`Local` 进程内 handler 分发；`Broker` 发布到注册的 `IEventPublisher`（显式 opt-in） |
 | `max_concurrent_partitions` | `32` | 分区键并发上限：同 key 串行，不同 key 并发，超出上限的分组排队补跑 |
+
+`OutboxRelayOptions` 经新入口 `add_outbox_with_relay(store, options, relay_options)` /
+`add_outbox_ef_with_relay(..)` / `OutboxDispatcher::new_with_relay(..)` 传入；既有
+`add_outbox(store, options)` 与 `OutboxDispatcher::new(..)` 默认 Local，行为零变化。
 
 需要配置节时用 `add_options::<OutboxOptions>("Outbox")` 绑定（键名跟随字段的 serde 命名），
 存储相关配置（连接串/池）仍归应用的 DbContext，不在 outbox 选项里。
@@ -156,8 +165,8 @@ cargo test -p rust-webx-outbox -p rust-webx-outbox-ef
 
 - 不是消息队列：跨节点"发布出去"仍由 broker 适配器完成；outbox 只保证**本地事务与事件同生共死**，
   跨进程投递交给事件传输（`IEventPublisher`）。
-- 按键序：不保证全局顺序；声明同一 `partition_key` 的行在派发器内串行保序，不同 key 可并发；
-  无分区键的行归同一“无亲和”分组。
+- 按键序：不保证全局顺序；声明同一分区键（`PartitionedOutboxEntry.partition_key`）的行在派发器内
+  串行保序，不同 key 可并发；无分区键的行归同一“无亲和”分组。
 - 重复 id 入队返回 `UniqueViolation`（EF 存储），调用方可视为"已入队"（确定性 id 使生产者重试幂等）。
 - 接入方式（默认实现 / 复制参考适配器 / 自己实现端口 + 契约测试）的总览见
   [端口与适配器（下游接入）](integrations.md)。

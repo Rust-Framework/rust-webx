@@ -82,8 +82,8 @@ if claim == InboxClaim::Started {
   the worker resolves an owned context per storage operation.
 - **Bounded work**: `BatchSize` rows per tick, `LeaseSeconds` reclaim for a crashed
   worker, `MaxAttempts` before dead-letter, `RetentionDays` cleanup.
-- **Partition ordering**: rows declaring the same `partition_key` stay sequential; rows
-  on different keys may run concurrently, bounded by `MaxConcurrentPartitions`.
+- **Partition ordering**: rows declaring the same partition key stay sequential; rows
+  on different keys may run concurrently, bounded by the `OutboxRelayOptions.max_concurrent_partitions` cap.
 - **No schema at runtime**: the tables are declared as entities and materialized by the
   official rust-ef migration tooling; `ensure_created`/`bootstrap` is for tests only.
 

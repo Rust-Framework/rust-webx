@@ -16,11 +16,11 @@
 //!
 //! ## Partition ordering
 //!
-//! [`KeyedRelay`] groups claimed rows by [`OutboxEntry::partition_key`]. Rows
-//! sharing a key are processed in the order they were claimed; rows with
-//! different keys may run concurrently. The concurrency across keys is bounded
-//! by the configured partition cap, so a stalled partition cannot grow an
-//! unbounded task fan-out.
+//! [`KeyedRelay`] groups claimed rows by
+//! [`PartitionedOutboxEntry::partition_key`]. Rows sharing a key are processed
+//! in the order they were claimed; rows with different keys may run concurrently.
+//! The concurrency across keys is bounded by the configured partition cap, so a
+//! stalled partition cannot grow an unbounded task fan-out.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -30,13 +30,17 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
 
-use crate::port::OutboxEntry;
+use crate::port::PartitionedOutboxEntry;
 
 /// Boxed future returned by a relay dispatch closure.
 type BoxedRelayFuture = Pin<Box<dyn Future<Output = Result<(), webx_core::error::Error>> + Send>>;
 
 /// One row's processed outcome within a partition group: its original index, entry and result.
-type GroupOutcome = (usize, OutboxEntry, Result<(), webx_core::error::Error>);
+type GroupOutcome = (
+    usize,
+    PartitionedOutboxEntry,
+    Result<(), webx_core::error::Error>,
+);
 
 /// How the dispatcher delivers a claimed outbox row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -50,7 +54,7 @@ pub enum OutboxRelay {
 }
 
 /// Outcome of processing one row: its entry and the dispatch result.
-pub type RelayOutcome = (OutboxEntry, Result<(), webx_core::error::Error>);
+pub type RelayOutcome = (PartitionedOutboxEntry, Result<(), webx_core::error::Error>);
 
 /// Partition-keyed relay: same-key rows are sequential, different keys run
 /// concurrently up to the configured partition cap.
@@ -77,11 +81,16 @@ impl KeyedRelay {
     ///
     /// The closure returns a boxed future so each group can own its dispatch
     /// state across an await point.
-    pub async fn process<F>(&self, entries: Vec<OutboxEntry>, dispatch: F) -> Vec<RelayOutcome>
+    pub async fn process<F>(
+        &self,
+        entries: Vec<PartitionedOutboxEntry>,
+        dispatch: F,
+    ) -> Vec<RelayOutcome>
     where
-        F: Fn(OutboxEntry) -> BoxedRelayFuture + Send + Sync + 'static,
+        F: Fn(PartitionedOutboxEntry) -> BoxedRelayFuture + Send + Sync + 'static,
     {
-        let mut groups: BTreeMap<Option<String>, Vec<(usize, OutboxEntry)>> = BTreeMap::new();
+        let mut groups: BTreeMap<Option<String>, Vec<(usize, PartitionedOutboxEntry)>> =
+            BTreeMap::new();
         for (index, entry) in entries.into_iter().enumerate() {
             groups
                 .entry(entry.partition_key.clone())
@@ -90,7 +99,8 @@ impl KeyedRelay {
         }
 
         let dispatch = Arc::new(dispatch);
-        let mut group_entries: Vec<Vec<(usize, OutboxEntry)>> = groups.into_values().collect();
+        let mut group_entries: Vec<Vec<(usize, PartitionedOutboxEntry)>> =
+            groups.into_values().collect();
 
         let mut outcomes: Vec<GroupOutcome> = Vec::new();
         let mut join_set: JoinSet<Vec<GroupOutcome>> = JoinSet::new();
@@ -150,13 +160,16 @@ mod tests {
 
     use super::*;
     use crate::memory::InMemoryOutbox;
+    use crate::port::OutboxEntry;
 
-    fn entry(id: &str, key: Option<&str>) -> OutboxEntry {
-        OutboxEntry {
-            id: id.to_string(),
-            event_name: "test.event".to_string(),
-            payload: "{}".to_string(),
-            attempts: 0,
+    fn entry(id: &str, key: Option<&str>) -> PartitionedOutboxEntry {
+        PartitionedOutboxEntry {
+            entry: OutboxEntry {
+                id: id.to_string(),
+                event_name: "test.event".to_string(),
+                payload: "{}".to_string(),
+                attempts: 0,
+            },
             partition_key: key.map(|key| key.to_string()),
         }
     }
@@ -189,7 +202,7 @@ mod tests {
                     // Hold the partition long enough for a second key to start
                     // concurrently; within a key the second row waits behind.
                     tokio::time::sleep(Duration::from_millis(20)).await;
-                    order.lock().unwrap().push(entry.id);
+                    order.lock().unwrap().push(entry.id().to_string());
                     Ok(())
                 })
             })
@@ -215,7 +228,7 @@ mod tests {
         let relay = KeyedRelay::new(2);
         let active = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
-        let entries: Vec<OutboxEntry> = (0..6)
+        let entries: Vec<PartitionedOutboxEntry> = (0..6)
             .map(|index| entry(&format!("p{index}"), Some(&format!("p{index}"))))
             .collect();
 
@@ -246,7 +259,7 @@ mod tests {
     fn in_memory_outbox_records_the_partition_key() {
         let store = InMemoryOutbox::new(3);
         assert!(store.enqueue_partitioned("k-1", "test.event", "{}", Some("tenant:7")));
-        let record = store.record("k-1").expect("row seeded");
+        let record = store.record_partition("k-1").expect("row seeded");
         assert_eq!(record.partition_key.as_deref(), Some("tenant:7"));
     }
 }

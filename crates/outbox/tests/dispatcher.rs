@@ -9,13 +9,16 @@
 
 use std::any::TypeId;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use rust_dix::{ScopeFactory, ServiceCollection, ServiceProvider};
-use webx_core::error::Error;
+use webx_core::error::{Error, Result};
 use webx_core::hosted::PeriodicBackgroundService;
-use webx_core::mediator::{BoxedEventDispatch, EventRegistration};
-use webx_outbox::{IOutbox, InMemoryOutbox, OutboxDispatcher, OutboxOptions, OutboxRecord};
+use webx_core::mediator::{BoxedEventDispatch, EventMessage, EventRegistration, IEventPublisher};
+use webx_outbox::{
+    IOutbox, InMemoryOutbox, OutboxDispatcher, OutboxOptions, OutboxRecord, OutboxRelay,
+    OutboxRelayOptions,
+};
 
 static DELIVERED: AtomicUsize = AtomicUsize::new(0);
 
@@ -120,4 +123,59 @@ async fn a_failing_handler_records_attempts_and_backs_off() {
         .last_error
         .as_deref()
         .is_some_and(|error| error.contains("handler boom")));
+}
+
+struct RecordingPublisher {
+    names: Mutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl IEventPublisher for RecordingPublisher {
+    async fn publish(&self, message: EventMessage) -> Result<()> {
+        self.names.lock().unwrap().push(message.event_name);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn broker_relay_publishes_to_the_registered_publisher() {
+    let store = Arc::new(InMemoryOutbox::new(3));
+    assert!(store.enqueue("broker-1", "order.placed", "{}"));
+    let publisher = Arc::new(RecordingPublisher {
+        names: Mutex::new(Vec::new()),
+    });
+    let provider = ServiceCollection::new()
+        .instance::<dyn IOutbox>(Arc::clone(&store) as Arc<dyn IOutbox>)
+        .instance::<dyn IEventPublisher>(Arc::clone(&publisher) as Arc<dyn IEventPublisher>)
+        .build()
+        .expect("provider");
+    let services: Arc<dyn ScopeFactory> = provider.clone();
+    let relay_options = OutboxRelayOptions::new().with_relay(OutboxRelay::Broker);
+    let dispatcher = OutboxDispatcher::new_with_relay(
+        services,
+        provider,
+        OutboxOptions::default().disabled(),
+        relay_options,
+    );
+
+    dispatcher.tick().await.expect("tick");
+    let names = publisher.names.lock().unwrap().clone();
+    assert_eq!(names, vec!["order.placed"]);
+    let row = record(&store, "broker-1");
+    assert!(row.delivered_at.is_some());
+    assert!(row.dead_lettered_at.is_none());
+}
+
+#[test]
+fn default_relay_is_local_with_the_partition_cap() {
+    let store = Arc::new(InMemoryOutbox::new(3));
+    let provider = ServiceCollection::new()
+        .instance::<dyn IOutbox>(Arc::clone(&store) as Arc<dyn IOutbox>)
+        .build()
+        .expect("provider");
+    let services: Arc<dyn ScopeFactory> = provider.clone();
+    let dispatcher = OutboxDispatcher::new(services, provider, OutboxOptions::default().disabled());
+
+    assert_eq!(dispatcher.relay_options().relay(), OutboxRelay::Local);
+    assert_eq!(dispatcher.relay_options().max_concurrent_partitions(), 32);
 }

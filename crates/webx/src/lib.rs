@@ -253,8 +253,9 @@ pub use webx_core::mediator::Mediator;
 
 // --- Transactional outbox (framework contract; durable stores stay opt-in) ---
 pub use webx_outbox::{
-    IOutbox, InMemoryOutbox, OutboxDispatcher, OutboxEntry, OutboxHostBuilderExt, OutboxOptions,
-    OutboxRecord, OutboxServiceCollectionExt,
+    IOutbox, InMemoryOutbox, KeyedRelay, OutboxDispatcher, OutboxEntry, OutboxHostBuilderExt,
+    OutboxOptions, OutboxRecord, OutboxRelay, OutboxRelayOptions, OutboxServiceCollectionExt,
+    PartitionedOutboxEntry,
 };
 
 // --- Web (SPA) ---

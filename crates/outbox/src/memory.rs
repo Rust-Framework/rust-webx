@@ -11,7 +11,7 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use webx_core::error::Result;
 
-use crate::port::{IOutbox, OutboxEntry};
+use crate::port::{IOutbox, OutboxEntry, PartitionedOutboxEntry};
 use crate::time::unix_now_secs;
 
 /// Longest `last_error` text kept on a row.
@@ -43,8 +43,6 @@ pub struct OutboxRecord {
     pub last_error: Option<String>,
     /// Row creation time (Unix seconds).
     pub created_at: i64,
-    /// Partition key for ordered delivery, if the producer declared one.
-    pub partition_key: Option<String>,
 }
 
 impl OutboxRecord {
@@ -52,6 +50,16 @@ impl OutboxRecord {
     pub fn is_finished(&self) -> bool {
         self.delivered_at.is_some() || self.dead_lettered_at.is_some()
     }
+}
+
+/// Read-only projection of one row's partition affinity, for assertions and
+/// debugging. The partition key is deliberately kept off [`OutboxRecord`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboxPartitionView {
+    /// Row primary key.
+    pub id: String,
+    /// Partition key declared by the producer, if any.
+    pub partition_key: Option<String>,
 }
 
 struct Row {
@@ -95,7 +103,7 @@ impl InMemoryOutbox {
     }
 
     /// Append a pending row with an explicit partition key for ordered
-    /// delivery; see [`OutboxEntry::partition_key`].
+    /// delivery; the key travels through [`PartitionedOutboxEntry`] on claim.
     pub fn enqueue_partitioned(
         &self,
         id: &str,
@@ -141,7 +149,6 @@ impl InMemoryOutbox {
                 dead_lettered_at: row.dead_lettered_at,
                 last_error: row.last_error.clone(),
                 created_at: row.created_at,
-                partition_key: row.partition_key.clone(),
             })
             .collect()
     }
@@ -159,6 +166,24 @@ impl InMemoryOutbox {
             dead_lettered_at: row.dead_lettered_at,
             last_error: row.last_error.clone(),
             created_at: row.created_at,
+        })
+    }
+
+    /// Snapshot all rows' partition affinity ordered by id.
+    pub fn records_with_partitions(&self) -> Vec<OutboxPartitionView> {
+        self.lock()
+            .iter()
+            .map(|(id, row)| OutboxPartitionView {
+                id: id.clone(),
+                partition_key: row.partition_key.clone(),
+            })
+            .collect()
+    }
+
+    /// Snapshot one row's partition affinity.
+    pub fn record_partition(&self, id: &str) -> Option<OutboxPartitionView> {
+        self.lock().get(id).map(|row| OutboxPartitionView {
+            id: id.to_string(),
             partition_key: row.partition_key.clone(),
         })
     }
@@ -173,6 +198,20 @@ impl InMemoryOutbox {
 #[async_trait]
 impl IOutbox for InMemoryOutbox {
     async fn claim(&self, now: i64, limit: usize, lease_secs: i64) -> Result<Vec<OutboxEntry>> {
+        Ok(self
+            .claim_partitioned(now, limit, lease_secs)
+            .await?
+            .into_iter()
+            .map(|entry| entry.entry)
+            .collect())
+    }
+
+    async fn claim_partitioned(
+        &self,
+        now: i64,
+        limit: usize,
+        lease_secs: i64,
+    ) -> Result<Vec<PartitionedOutboxEntry>> {
         if limit == 0 {
             return Ok(Vec::new());
         }
@@ -195,11 +234,13 @@ impl IOutbox for InMemoryOutbox {
         for (_, id) in due.into_iter().take(limit) {
             if let Some(row) = rows.get_mut(&id) {
                 row.locked_until = lease_until;
-                claimed.push(OutboxEntry {
-                    id,
-                    event_name: row.event_name.clone(),
-                    payload: row.payload.clone(),
-                    attempts: row.attempts,
+                claimed.push(PartitionedOutboxEntry {
+                    entry: OutboxEntry {
+                        id,
+                        event_name: row.event_name.clone(),
+                        payload: row.payload.clone(),
+                        attempts: row.attempts,
+                    },
                     partition_key: row.partition_key.clone(),
                 });
             }

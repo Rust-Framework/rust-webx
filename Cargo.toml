@@ -73,9 +73,6 @@ unsafe_code = "forbid"
 #    (upstream feedback §7). The documented construction path is `new(..)` plus
 #    the `with_*` builders; only struct-literal construction breaks. CHANGELOG
 #    `[2.9.1]` -> Breaking and `docs/design/compatibility.md` §3 record it.
-# 4. W-07: `OutboxEntry` gains optional `partition_key` (ordered delivery).
-#    The documented construction path is `InMemoryOutbox::enqueue_partitioned` /
-#    the adapter enqueue helpers; only struct-literal construction breaks.
 #
 # 2.8.0 also marks the idempotency value types `#[non_exhaustive]`
 # (`IdempotentResponse`, `IdempotencyLease`, `IdempotencyBegin`) so new state /

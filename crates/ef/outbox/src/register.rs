@@ -14,7 +14,8 @@ use std::sync::Arc;
 use rust_dix::{IServiceResolver, ScopeFactory, ServiceCollection};
 use webx_host::server::HostBuilder;
 use webx_outbox::{
-    IDeadLetterStore, IInboxStore, IOutbox, OutboxOptions, OutboxServiceCollectionExt,
+    IDeadLetterStore, IInboxStore, IOutbox, OutboxOptions, OutboxRelayOptions,
+    OutboxServiceCollectionExt,
 };
 
 use crate::ef_dlq::EfDeadLetterStore;
@@ -30,19 +31,47 @@ pub trait OutboxEfServiceCollectionExt: Sized {
     ///
     /// Requires a scoped rust-ef `DbContext` registered with `add_dbcontext`;
     /// each store resolves an owned context from a fresh DI scope per storage
-    /// operation.
+    /// operation. The dispatcher runs the default local relay.
     fn add_outbox_ef(self, options: OutboxOptions) -> Self;
+
+    /// Register the durable stores with an explicit relay mode and partition
+    /// concurrency, and (when `options.enabled`) the framework dispatcher.
+    fn add_outbox_ef_with_relay(
+        self,
+        options: OutboxOptions,
+        relay_options: OutboxRelayOptions,
+    ) -> Self;
 }
 
 impl OutboxEfServiceCollectionExt for ServiceCollection {
     fn add_outbox_ef(self, options: OutboxOptions) -> Self {
+        self.register_ef_stores(options, OutboxRelayOptions::default())
+    }
+
+    fn add_outbox_ef_with_relay(
+        self,
+        options: OutboxOptions,
+        relay_options: OutboxRelayOptions,
+    ) -> Self {
+        self.register_ef_stores(options, relay_options)
+    }
+}
+
+/// Shared registration helper used by every entry point.
+trait OutboxEfRegistration: Sized {
+    fn register_ef_stores(self, options: OutboxOptions, relay_options: OutboxRelayOptions) -> Self;
+}
+
+impl OutboxEfRegistration for ServiceCollection {
+    fn register_ef_stores(self, options: OutboxOptions, relay_options: OutboxRelayOptions) -> Self {
         let max_attempts = options.max_attempts();
-        self.add_outbox_with(
+        self.add_outbox_with_relay_with(
             move |resolver| {
                 let services = resolve_scope_factory(resolver);
                 Arc::new(EfOutbox::new(services, max_attempts)) as Arc<dyn IOutbox>
             },
             options,
+            relay_options,
         )
         .try_add_singleton::<dyn IInboxStore>(|resolver| {
             let services = resolve_scope_factory(resolver);
@@ -59,11 +88,27 @@ impl OutboxEfServiceCollectionExt for ServiceCollection {
 pub trait OutboxEfHostBuilderExt: Sized {
     /// Register the durable stores and (when enabled) the dispatcher.
     fn add_outbox_ef(self, options: OutboxOptions) -> Self;
+
+    /// Register the durable stores with an explicit relay mode and partition
+    /// concurrency, and (when enabled) the dispatcher.
+    fn add_outbox_ef_with_relay(
+        self,
+        options: OutboxOptions,
+        relay_options: OutboxRelayOptions,
+    ) -> Self;
 }
 
 impl OutboxEfHostBuilderExt for HostBuilder {
     fn add_outbox_ef(self, options: OutboxOptions) -> Self {
         self.register(move |services| services.add_outbox_ef(options))
+    }
+
+    fn add_outbox_ef_with_relay(
+        self,
+        options: OutboxOptions,
+        relay_options: OutboxRelayOptions,
+    ) -> Self {
+        self.register(move |services| services.add_outbox_ef_with_relay(options, relay_options))
     }
 }
 

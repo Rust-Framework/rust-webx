@@ -27,14 +27,6 @@ pub struct OutboxOptions {
     pub retry_base_seconds: i64,
     /// Keep delivered/dead rows for this many days (`0` disables cleanup).
     pub retention_days: u64,
-    /// Relay the dispatcher uses to deliver claimed rows. Defaults to
-    /// [`OutboxRelay::Local`] (in-process handler dispatch); broker relay is an
-    /// explicit opt-in.
-    pub relay: OutboxRelay,
-    /// Maximum partitions processed concurrently by the dispatcher. Rows on
-    /// the same partition stay sequential; partitions beyond the cap wait for an
-    /// in-flight group to finish.
-    pub max_concurrent_partitions: usize,
 }
 
 impl Default for OutboxOptions {
@@ -47,8 +39,6 @@ impl Default for OutboxOptions {
             max_attempts: 6,
             retry_base_seconds: 2,
             retention_days: 7,
-            relay: OutboxRelay::Local,
-            max_concurrent_partitions: 32,
         }
     }
 }
@@ -96,6 +86,39 @@ impl OutboxOptions {
         i64::try_from(self.retention_days)
             .unwrap_or(i64::MAX / 86_400)
             .saturating_mul(86_400)
+    }
+}
+
+/// Relay mode and partition concurrency for the outbox dispatcher.
+///
+/// Kept on a dedicated additive type so the relay knobs do not extend the field
+/// set of [`OutboxOptions`]. The default is local relay with a 32-partition
+/// cap; broker relay is an explicit opt-in through [`OutboxRelayOptions::with_relay`]
+/// or the `add_outbox_with_relay` registration entry.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OutboxRelayOptions {
+    /// Relay the dispatcher uses to deliver claimed rows.
+    pub relay: OutboxRelay,
+    /// Maximum partitions processed concurrently by the dispatcher. Rows on
+    /// the same partition stay sequential; partitions beyond the cap wait for an
+    /// in-flight group to finish.
+    pub max_concurrent_partitions: usize,
+}
+
+impl Default for OutboxRelayOptions {
+    fn default() -> Self {
+        Self {
+            relay: OutboxRelay::Local,
+            max_concurrent_partitions: 32,
+        }
+    }
+}
+
+impl OutboxRelayOptions {
+    /// Default relay options (local relay, 32-partition cap).
+    pub fn new() -> Self {
+        Self::default()
     }
 
     /// Relay the dispatcher delivers through.

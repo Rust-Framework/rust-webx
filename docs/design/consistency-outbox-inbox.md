@@ -38,9 +38,10 @@
 | 参考适配器 | `rust-webx-outbox-ef`（`crates/ef/outbox`） | outbox/inbox/死信表实体、`enqueue_outbox*`、`claim_inbox/commit_inbox/release_inbox`、`add_outbox_ef` 三端口注册、事务示例与集成测试 | 业务路由/业务规则 |
 
 命名遵循端口规范：trait 一律 `I<名词>`，实现类型不带 `I`；业务只依赖 `Arc<dyn I…>`。
-2.x 公共 API 只加不改：未给公开 enum 加变体；`OutboxEntry` 新增 `partition_key` 走
-`constructible_struct_adds_field` 例外（构造路径为 `enqueue_partitioned`/builder，
-非 struct 字面量）。
+2.x 公共 API 只加不改：未给既有公开 struct 加字段、未给公开 enum 加变体；分区键经新类型
+`PartitionedOutboxEntry` 与新方法 `IOutbox::claim_partitioned` 传递，relay 配置经新类型
+`OutboxRelayOptions` 与新注册入口 `add_outbox_with_relay` 接收。`OutboxEntry` /
+`OutboxRecord` / `OutboxOptions` 字段集合与基线完全一致，不登记 semver 例外。
 
 ## 3. 生产者：同事务入队
 
@@ -98,15 +99,20 @@ inbox 标记。
 `max_attempts` 进 DLQ。Broker 模式下若未注册 `IEventPublisher`，派发器给出可读错误
 （`internal`，5xx 不回显内部细节）。
 
-`OutboxOptions` 新增：
+relay 配置不进入 `OutboxOptions`（保持基线字段集合），而是落在新增独立类型
+`OutboxRelayOptions`：
 
 - `relay: OutboxRelay`（默认 `Local`）；
 - `max_concurrent_partitions: usize`（默认 32）；
 - builder：`with_relay(..)`、`with_max_concurrent_partitions(..)`。
 
+既有 `add_outbox(store, options)` 与 `OutboxDispatcher::new(..)` 行为零变化，默认 Local；
+显式 relay 经新入口 `add_outbox_with_relay(store, options, relay_options)` /
+`OutboxDispatcher::new_with_relay(..)` 接收。
+
 ## 6. 分区有序
 
-`KeyedRelay` 把已 claim 的行按 `OutboxEntry::partition_key` 分组：
+`KeyedRelay` 把已 claim 的行按 `PartitionedOutboxEntry.partition_key` 分组：
 
 - **同 key**：按 claim 顺序串行处理；
 - **不同 key**：可在独立任务上并发；
@@ -177,7 +183,7 @@ tenant_id / partition_key / trace_id / payload`，builder 构造，`to_message()
 | **故障注入失败路径**：存储失败、handler 报错、分组 panic | 投递失败 `fail` 记 attempt + 退避；超 `max_attempts` 死信；分组任务 panic 时行保持租约等回收，不静默 complete；store 失败映射为 `internal` 且不回显 SQL/约束细节。契约测试覆盖无 handler 立即死信、失败退避至死信、重复 id 唯一冲突、超大 payload 入队前拒绝。 | 已覆盖（失败路径 + 集成测试） |
 | **重复投递与 broker 重试叠加放大** | 框架侧不自动重试 handler；退避只作用于 outbox 行；Broker 模式把消费重试归 broker 消费侧。文档要求“只在一层重试”。 | 已覆盖（边界登记） |
 | **适配器孤岛 / 死代码** | 晋级有准入：W-15 计划项；随包带契约测试与集成测试；`publish = false` 复制进下游。 | 已覆盖 |
-| **公开 API 破坏 2.x** | 只加 trait/方法/配置节；未给公开 enum 加变体；`OutboxEntry` 加字段走登记例外；新 relay/分区上限为 `OutboxOptions` 可绑定字段。 | 已覆盖 |
+| **公开 API 破坏 2.x** | 纯加性：只新增类型（`PartitionedOutboxEntry`、`OutboxRelayOptions`、`OutboxPartitionView`）、trait 默认方法 `claim_partitioned`、构造/注册入口；`OutboxEntry`/`OutboxRecord`/`OutboxOptions` 字段集合与基线零变更，未给既有公开 struct 加字段、未给公开 enum 加变体；不登记 semver 例外。 | 已覆盖 |
 
 ### 10.1 已知缺口与残留风险（本包未闭环）
 
@@ -203,9 +209,10 @@ tenant_id / partition_key / trace_id / payload`，builder 构造，`to_message()
 ### 11.2 本轮执行命令与结果（工具链 `cargo +1.99.1`）
 
 - `cargo +1.99.1 test -p rust-webx-outbox -p rust-webx-outbox-ef`：
-  - `rust-webx-outbox`：单元 9 + dispatcher 3 + dlq 内存 3 + 内存 outbox 契约 1 +
-    inbox 契约 1，全部通过；
-  - `rust-webx-outbox-ef`：lib 1 + DLQ 3 + inbox 契约 2 + outbox 集成 6，全部通过。
+  - `rust-webx-outbox`：单元 10 + dispatcher 5（含 broker relay 与默认 Local）+ dlq 内存 3 +
+    内存 outbox 契约 1 + inbox 契约 1，全部通过；
+  - `rust-webx-outbox-ef`：lib 1 + DLQ 3 + inbox 契约 2 + outbox 集成 6，全部通过
+    （另有 2 个 env-gated 忽略用例）。
 - 门禁依次：`cargo +1.99.1 fmt --all -- --check`、
   `cargo +1.99.1 clippy --workspace --all-targets -- -D warnings`、
   `python scripts/check-crate-layout.py`；全 workspace 测试视时间补跑。
@@ -214,13 +221,14 @@ tenant_id / partition_key / trace_id / payload`，builder 构造，`to_message()
 
 框架侧：
 
-- `crates/outbox/src/port.rs` — `IOutbox` / `OutboxEntry`（含 `partition_key`）；
+- `crates/outbox/src/port.rs` — `IOutbox`（含默认方法 `claim_partitioned`）/ `OutboxEntry` /
+  `PartitionedOutboxEntry`；
 - `crates/outbox/src/inbox.rs` — `IInboxStore` / `InboxClaim` / `InMemoryInbox` /
   `InboxProcessor`；
 - `crates/outbox/src/dlq.rs` — `IDeadLetterStore` / `IReplayAuthorizer` /
   `DenyAllReplayAuthorizer` / `DeadLetterReplayService` / `InMemoryDeadLetter`；
 - `crates/outbox/src/relay.rs` — `OutboxRelay` / `KeyedRelay`；
-- `crates/outbox/src/options.rs` — relay / 分区上限选项；
+- `crates/outbox/src/options.rs` — `OutboxOptions`（基线字段不变）/ 新增 `OutboxRelayOptions`；
 - `crates/outbox/src/worker.rs` — Broker relay 接线与分区派发；
 - `crates/outbox/src/envelope.rs` — `EventEnvelope`；
 - `crates/outbox/src/testing.rs` — 契约测试套件。

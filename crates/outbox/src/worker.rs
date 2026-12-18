@@ -21,7 +21,7 @@ use webx_core::error::{Error, Result};
 use webx_core::hosted::PeriodicBackgroundService;
 use webx_core::mediator::{EventDispatcher, EventHandlerCache, IEventPublisher};
 
-use crate::options::OutboxOptions;
+use crate::options::{OutboxOptions, OutboxRelayOptions};
 use crate::port::IOutbox;
 use crate::relay::{KeyedRelay, OutboxRelay};
 use crate::time::unix_now_secs;
@@ -36,22 +36,34 @@ pub struct OutboxDispatcher {
     provider: Arc<ServiceProvider>,
     handlers: Arc<EventHandlerCache>,
     options: OutboxOptions,
+    relay_options: OutboxRelayOptions,
     last_purge: AtomicI64,
 }
 
 impl OutboxDispatcher {
     /// Build a dispatcher over the container's scopes and this process's event
-    /// registrations.
+    /// registrations, with the default relay (local dispatch).
     pub fn new(
         services: Arc<dyn ScopeFactory>,
         provider: Arc<ServiceProvider>,
         options: OutboxOptions,
+    ) -> Self {
+        Self::new_with_relay(services, provider, options, OutboxRelayOptions::default())
+    }
+
+    /// Build a dispatcher with an explicit relay mode and partition concurrency.
+    pub fn new_with_relay(
+        services: Arc<dyn ScopeFactory>,
+        provider: Arc<ServiceProvider>,
+        options: OutboxOptions,
+        relay_options: OutboxRelayOptions,
     ) -> Self {
         Self {
             services,
             provider,
             handlers: Arc::new(EventHandlerCache::build()),
             options,
+            relay_options,
             last_purge: AtomicI64::new(0),
         }
     }
@@ -59,6 +71,11 @@ impl OutboxDispatcher {
     /// Options this dispatcher was built with.
     pub fn options(&self) -> &OutboxOptions {
         &self.options
+    }
+
+    /// Relay mode and partition concurrency this dispatcher was built with.
+    pub fn relay_options(&self) -> &OutboxRelayOptions {
+        &self.relay_options
     }
 
     async fn drain(&self) -> Result<()> {
@@ -70,7 +87,7 @@ impl OutboxDispatcher {
         })?;
 
         let entries = outbox
-            .claim(
+            .claim_partitioned(
                 unix_now_secs(),
                 self.options.batch_size(),
                 self.options.lease_seconds(),
@@ -82,8 +99,8 @@ impl OutboxDispatcher {
 
         // Broker relay publishes rows to the registered transport; local relay
         // dispatches to the process's registered handlers. Broker mode is an
-        // explicit opt-in (`OutboxOptions::with_relay(OutboxRelay::Broker)`).
-        let publisher: Option<Arc<dyn IEventPublisher>> = match self.options.relay() {
+        // explicit opt-in through [`OutboxRelayOptions::with_relay`].
+        let publisher: Option<Arc<dyn IEventPublisher>> = match self.relay_options.relay() {
             OutboxRelay::Local => None,
             OutboxRelay::Broker => Some(scope.get::<dyn IEventPublisher>().map_err(|error| {
                 Error::internal(format!(
@@ -101,18 +118,18 @@ impl OutboxDispatcher {
         // consumer, which owns its own dead-letter policy.
         let mut actionable = Vec::with_capacity(entries.len());
         for entry in entries {
-            if publisher.is_none() && !dispatcher.has_event(&entry.event_name) {
+            if publisher.is_none() && !dispatcher.has_event(&entry.entry.event_name) {
                 tracing::warn!(
-                    outbox_id = %entry.id,
-                    event = %entry.event_name,
+                    outbox_id = %entry.entry.id,
+                    event = %entry.entry.event_name,
                     "outbox row dead-lettered: no handler is registered"
                 );
                 outbox
                     .dead_letter(
-                        &entry.id,
+                        entry.id(),
                         &format!(
                             "no #[handler] registration for outbox event `{}`",
-                            entry.event_name
+                            entry.entry.event_name
                         ),
                     )
                     .await?;
@@ -121,7 +138,7 @@ impl OutboxDispatcher {
             actionable.push(entry);
         }
 
-        let relay = KeyedRelay::new(self.options.max_concurrent_partitions());
+        let relay = KeyedRelay::new(self.relay_options.max_concurrent_partitions());
         let outcomes = relay
             .process(actionable, move |entry| match &publisher {
                 Some(publisher) => {
@@ -138,11 +155,11 @@ impl OutboxDispatcher {
 
         for (entry, result) in outcomes {
             match result {
-                Ok(()) => outbox.complete(&entry.id).await?,
+                Ok(()) => outbox.complete(entry.id()).await?,
                 Err(error) => {
                     outbox
                         .fail(
-                            &entry.id,
+                            entry.id(),
                             &error.to_string(),
                             self.options.retry_base_seconds(),
                         )

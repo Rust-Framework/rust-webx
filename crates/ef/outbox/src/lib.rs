@@ -78,7 +78,8 @@ pub use register::{OutboxEfHostBuilderExt, OutboxEfServiceCollectionExt};
 pub use webx_outbox::{
     DeadLetterEntry, DeadLetterReplayService, DenyAllReplayAuthorizer, IDeadLetterStore,
     IInboxStore, IOutbox, IReplayAuthorizer, InMemoryInbox, InMemoryOutbox, InboxClaim,
-    InboxProcessor, OutboxDispatcher, OutboxEntry, OutboxOptions, OutboxRelay,
+    InboxProcessor, OutboxDispatcher, OutboxEntry, OutboxOptions, OutboxRelay, OutboxRelayOptions,
+    PartitionedOutboxEntry,
 };
 
 #[cfg(test)]
@@ -92,7 +93,9 @@ mod tests {
         let _ = std::any::type_name::<EfDeadLetterStore>();
         let _ = std::any::type_name::<OutboxDispatcher>();
         let _ = std::any::type_name::<OutboxOptions>();
+        let _ = std::any::type_name::<OutboxRelayOptions>();
         let _ = std::any::type_name::<OutboxEntry>();
+        let _ = std::any::type_name::<PartitionedOutboxEntry>();
         let _ = std::any::type_name::<OutboxMessage>();
         let _ = std::any::type_name::<InboxMessage>();
         fn assert_trait<T: ?Sized>() {}

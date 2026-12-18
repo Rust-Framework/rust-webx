@@ -140,11 +140,11 @@ outbox 是"两层边界"的最好例子：**派发语义归框架，存储归下
 
 | | 框架 `rust-webx-outbox`（已发布） | 参考适配器 `crates/ef/outbox`（`rust-webx-outbox-ef`，非发布） |
 |---|---|---|
-| 端口与类型 | `IOutbox`、`IInboxStore`、`IDeadLetterStore`、`IReplayAuthorizer`、`OutboxEntry`、`OutboxOptions` | rust-ef 实体（`webx_outbox`/`webx_inbox` 表） |
+| 端口与类型 | `IOutbox`、`IInboxStore`、`IDeadLetterStore`、`IReplayAuthorizer`、`OutboxEntry`、`PartitionedOutboxEntry`、`OutboxOptions`、`OutboxRelayOptions` | rust-ef 实体（`webx_outbox`/`webx_inbox` 表） |
 | 存储 | `InMemoryOutbox`/`InMemoryInbox`/`InMemoryDeadLetter`（单进程，重启即丢） | EF `DbContext`，多实例共享 |
 | 同事务入队 | 不适用（框架只做派发）；单进程生产用 `InMemoryOutbox::enqueue` | `enqueue_outbox`（只 `add` 到当前 Unit of Work）；消费侧 `claim_inbox` 同事务占位 |
 | 派发 | `OutboxDispatcher`：租约领取、指数退避、死信、保留期清理；`KeyedRelay` 分区有序；`OutboxRelay::Broker` 可发布到 `IEventPublisher` | 复用框架派发器，不重复实现 |
-| 装配 | `add_outbox(store, OutboxOptions)` | `add_outbox_ef(OutboxOptions)`（一次注册 outbox/inbox/死信三端口） |
+| 装配 | `add_outbox(store, OutboxOptions)`；relay 显式配置走 `add_outbox_with_relay(store, options, relay_options)` | `add_outbox_ef(OutboxOptions)`；relay 走 `add_outbox_ef_with_relay(..)`（一次注册 outbox/inbox/死信三端口） |
 | 依赖 | 不链接 `rust-ef` | 链接 `rust-ef` 与应用的数据库 |
 
 选型规则：

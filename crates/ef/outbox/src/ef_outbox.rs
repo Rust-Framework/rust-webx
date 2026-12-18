@@ -18,7 +18,7 @@ use rust_ef::error::{EFError, EFResult};
 use rust_ef::prelude::*;
 use webx_core::error::{Error, Result};
 use webx_core::mediator::IEventRequest;
-use webx_outbox::{IOutbox, OutboxEntry};
+use webx_outbox::{IOutbox, OutboxEntry, PartitionedOutboxEntry};
 
 use crate::entity::OutboxMessage;
 
@@ -64,7 +64,7 @@ pub trait OutboxDbContextExt {
     ) -> EFResult<()>;
 
     /// Queue an already-encoded wire event with a partition key for ordered
-    /// delivery; see [`OutboxEntry::partition_key`].
+    /// delivery; the key travels through [`PartitionedOutboxEntry`] on claim.
     fn enqueue_outbox_wire_partitioned(
         &mut self,
         id: &str,
@@ -187,6 +187,20 @@ impl EfOutbox {
 #[async_trait]
 impl IOutbox for EfOutbox {
     async fn claim(&self, now: i64, limit: usize, lease_secs: i64) -> Result<Vec<OutboxEntry>> {
+        Ok(self
+            .claim_partitioned(now, limit, lease_secs)
+            .await?
+            .into_iter()
+            .map(|entry| entry.entry)
+            .collect())
+    }
+
+    async fn claim_partitioned(
+        &self,
+        now: i64,
+        limit: usize,
+        lease_secs: i64,
+    ) -> Result<Vec<PartitionedOutboxEntry>> {
         if limit == 0 {
             return Ok(Vec::new());
         }
@@ -223,11 +237,13 @@ impl IOutbox for EfOutbox {
             .await
             .map_err(store_error)?;
             if affected == 1 {
-                claimed.push(OutboxEntry {
-                    id: row.id,
-                    event_name: row.event_name,
-                    payload: row.payload,
-                    attempts: row.attempts,
+                claimed.push(PartitionedOutboxEntry {
+                    entry: OutboxEntry {
+                        id: row.id,
+                        event_name: row.event_name,
+                        payload: row.payload,
+                        attempts: row.attempts,
+                    },
                     partition_key: row.partition_key,
                 });
             }

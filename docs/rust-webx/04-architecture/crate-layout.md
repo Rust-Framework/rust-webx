@@ -152,10 +152,11 @@ HTTP 数据面端点、非 OpenAI 适配器与租户级路由后续加入。
 
 | 项 | 职责 |
 |---|---|
-| `IOutbox` / `OutboxEntry` | 端口与值类型：入队、领取、完成/失败 |
-| `OutboxOptions` | interval / batch / lease / attempts / retry base / retention |
+| `IOutbox` / `OutboxEntry` / `PartitionedOutboxEntry` | 端口与值类型：入队、领取、完成/失败；`claim_partitioned` 默认方法经新类型携带分区键 |
+| `OutboxOptions` | interval / batch / lease / attempts / retry base / retention（基线字段不变） |
+| `OutboxRelayOptions` | relay 模式（默认 Local）与分区并发上限（新类型，经新注册入口传入） |
 | `OutboxDispatcher` | `PeriodicBackgroundService` + `EventDispatcher`：租约领取、指数退避、死信、保留期清理 |
-| `add_outbox` / `add_outbox_with` | 注册 `Arc<dyn IOutbox>` + 派发器：`add_outbox(store, OutboxOptions)`，需要容器构建存储时用 `add_outbox_with` |
+| `add_outbox` / `add_outbox_with` | 注册 `Arc<dyn IOutbox>` + 派发器：`add_outbox(store, OutboxOptions)`，需要容器构建存储时用 `add_outbox_with`；relay 显式配置走 `add_outbox_with_relay` |
 | `InMemoryOutbox` | 单进程/测试用存储（作为 `store` 传给 `add_outbox`） |
 
 - **存储归下游**：数据库表、同事务入队、租户字段属于数据适配；参考适配器是

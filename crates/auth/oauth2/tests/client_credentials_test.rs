@@ -442,6 +442,47 @@ async fn concurrent_callers_share_one_in_flight_request() {
 }
 
 #[tokio::test]
+async fn concurrent_refresh_after_invalidate_stays_single_flight() {
+    let fake = Arc::new(FakeHttp::new(vec![
+        Script::Body(r#"{"access_token":"tok-1","token_type":"Bearer","expires_in":3600}"#),
+        Script::Body(r#"{"access_token":"tok-2","token_type":"Bearer","expires_in":3600}"#),
+    ]));
+    let clock = Arc::new(TestClock::from_unix(NOW));
+    let client = Arc::new(worker(
+        config(&["read"]),
+        Arc::clone(&fake),
+        as_clock(&clock),
+    ));
+
+    let _ = client.token().await.expect("initial token");
+    client.invalidate().await;
+
+    let barrier = Arc::new(Barrier::new(9));
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let client = Arc::clone(&client);
+        let barrier = Arc::clone(&barrier);
+        handles.push(tokio::spawn(async move {
+            barrier.wait().await;
+            client.token().await
+        }));
+    }
+    barrier.wait().await;
+
+    for handle in handles {
+        assert_eq!(
+            handle.await.expect("join").expect("token").access_token,
+            "tok-2"
+        );
+    }
+    assert_eq!(
+        fake.count(),
+        2,
+        "the post-invalidate refresh is single-flight: one refetch, not one per caller"
+    );
+}
+
+#[tokio::test]
 async fn a_rejected_client_is_a_configuration_defect_and_is_not_cached() {
     let fake = Arc::new(FakeHttp::new(vec![
         Script::Status(401, r#"{"error":"invalid_client"}"#),

@@ -81,6 +81,14 @@ pub trait IClientCredentials: Send + Sync {
     /// rejected client, a transient endpoint failure or an unusable response;
     /// it must never return an empty token.
     async fn token(&self, scope: &[&str]) -> Result<ServiceToken>;
+
+    /// Drop every cached token held by this implementation.
+    ///
+    /// Called after a credential rotation, or when a resource server answers
+    /// `401 invalid_token`: the next [`token`](Self::token) request fetches a
+    /// fresh token. The default implementation is a no-op; caching implementations
+    /// override it. Failures stay uncached by the implementation itself.
+    async fn invalidate(&self) {}
 }
 
 #[cfg(test)]

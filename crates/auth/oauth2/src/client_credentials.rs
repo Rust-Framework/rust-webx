@@ -51,6 +51,8 @@ use webx_core::error::{Error, Result};
 use webx_core::security::IClientCredentials;
 use webx_core::time::IClock;
 
+use crate::client_assertion::{PrivateKeyJwtConfig, SigningKey};
+
 /// The machine token, defined once in `rust-webx-core`
 /// ([`webx_core::security::ServiceToken`]) so call sites depend on the port, not
 /// on this adapter.
@@ -77,6 +79,9 @@ const MIN_TIMEOUT: Duration = Duration::from_secs(1);
 /// A token request must not pin a caller longer than this; the grant is a
 /// request-path operation, not a batch job.
 const MAX_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// RFC 7523 `client_assertion_type` for a JWT bearer assertion.
+const ASSERTION_TYPE: &str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
 
 /// Upper bound on cached `(scope set, audience)` buckets.
 ///
@@ -109,7 +114,13 @@ pub struct ClientCredentialsConfig {
     /// The client secret. Never rendered by `Debug`.
     pub client_secret: String,
     /// How the client authenticates at the token endpoint.
+    ///
+    /// Ignored when [`assertion`](Self::assertion) is set: that mode sends an
+    /// RFC 7523 `private_key_jwt` RS256 assertion instead of a shared secret.
     pub client_auth: ClientSecretAuth,
+    /// RFC 7523 `private_key_jwt` assertion settings; `None` (the default)
+    /// keeps the shared-secret Basic/Post authentication.
+    pub assertion: Option<PrivateKeyJwtConfig>,
     /// Optional `audience` form parameter (resource indicator, RFC 8707).
     pub audience: Option<String>,
     /// Scopes sent as the space-separated `scope` parameter.
@@ -129,6 +140,7 @@ impl fmt::Debug for ClientCredentialsConfig {
             .field("client_id", &self.client_id)
             .field("client_secret", &"<redacted>")
             .field("client_auth", &self.client_auth)
+            .field("assertion", &self.assertion)
             .field("audience", &self.audience)
             .field("scopes", &self.scopes)
             .field("refresh_ahead", &self.refresh_ahead)
@@ -151,6 +163,7 @@ impl ClientCredentialsConfig {
             client_id: client_id.into(),
             client_secret: client_secret.into(),
             client_auth: ClientSecretAuth::Basic,
+            assertion: None,
             audience: None,
             scopes: scopes.into_iter().map(Into::into).collect(),
             refresh_ahead: DEFAULT_REFRESH_AHEAD,
@@ -166,8 +179,18 @@ impl ClientCredentialsConfig {
     }
 
     /// Select `client_secret_basic` (default) or `client_secret_post`.
+    ///
+    /// Ignored when [`Self::with_private_key_jwt`] was called.
     pub fn with_client_auth(mut self, auth: ClientSecretAuth) -> Self {
         self.client_auth = auth;
+        self
+    }
+
+    /// Authenticate with an RFC 7523 `private_key_jwt` RS256 assertion instead
+    /// of a shared secret. The RSA private key is parsed once at client
+    /// construction; the secret is never sent or logged.
+    pub fn with_private_key_jwt(mut self, assertion: PrivateKeyJwtConfig) -> Self {
+        self.assertion = Some(assertion);
         self
     }
 
@@ -217,6 +240,8 @@ pub struct ClientCredentialsClient {
     http: Arc<dyn IHttpClient>,
     clock: Arc<dyn IClock>,
     cache: Mutex<Cache>,
+    /// Parsed RFC 7523 signing key; `None` for shared-secret authentication.
+    signing_key: Option<SigningKey>,
 }
 
 impl fmt::Debug for ClientCredentialsClient {
@@ -250,11 +275,18 @@ impl ClientCredentialsClient {
         clock: Arc<dyn IClock>,
     ) -> Result<Self> {
         validate_config(&config)?;
+        // Parse the signing key up front so a malformed PEM fails at start-up,
+        // not on the first outbound call. The key is held outside `Debug`.
+        let signing_key = match &config.assertion {
+            Some(jwt) => Some(SigningKey::from_pem(&jwt.private_key_pem)?),
+            None => None,
+        };
         Ok(Self {
             config,
             http,
             clock,
             cache: Mutex::new(Cache::new()),
+            signing_key,
         })
     }
 
@@ -355,7 +387,7 @@ impl ClientCredentialsClient {
     /// holds across this call. A cancelled request leaves nothing cached.
     async fn request_token(&self, scopes: &[String]) -> Result<ServiceToken> {
         let deadline = self.effective_timeout();
-        let (form, headers) = self.build_request(scopes);
+        let (form, headers) = self.build_request(scopes)?;
         let mut request = OutboundRequest::post(self.config.token_endpoint.trim())
             .timeout(deadline)
             .body(form);
@@ -381,7 +413,7 @@ impl ClientCredentialsClient {
         }
     }
 
-    fn build_request(&self, scopes: &[String]) -> (String, Vec<(String, String)>) {
+    fn build_request(&self, scopes: &[String]) -> Result<(String, Vec<(String, String)>)> {
         let mut params: Vec<(String, String)> =
             vec![("grant_type".to_string(), "client_credentials".to_string())];
         if !scopes.is_empty() {
@@ -397,21 +429,46 @@ impl ClientCredentialsClient {
                 "application/x-www-form-urlencoded".to_string(),
             ),
         ];
-        match self.config.client_auth {
-            ClientSecretAuth::Basic => {
-                let credentials =
-                    basic_credentials(&self.config.client_id, &self.config.client_secret);
-                headers.push(("authorization".to_string(), format!("Basic {credentials}")));
-            }
-            ClientSecretAuth::Post => {
-                params.push(("client_id".to_string(), self.config.client_id.clone()));
+        match &self.config.assertion {
+            // RFC 7523 `private_key_jwt`: the assertion replaces the secret.
+            // The client id rides the assertion (`iss`/`sub`), not the body.
+            Some(jwt) => {
+                let audience = jwt
+                    .audience
+                    .clone()
+                    .unwrap_or_else(|| self.config.token_endpoint.trim().to_string());
+                let assertion = self
+                    .signing_key
+                    .as_ref()
+                    .expect("the signing key is parsed at construction")
+                    .assertion(
+                        &self.config.client_id,
+                        &audience,
+                        self.clock.as_ref(),
+                        jwt.assertion_ttl,
+                    )?;
                 params.push((
-                    "client_secret".to_string(),
-                    self.config.client_secret.clone(),
+                    "client_assertion_type".to_string(),
+                    ASSERTION_TYPE.to_string(),
                 ));
+                params.push(("client_assertion".to_string(), assertion));
             }
+            None => match self.config.client_auth {
+                ClientSecretAuth::Basic => {
+                    let credentials =
+                        basic_credentials(&self.config.client_id, &self.config.client_secret);
+                    headers.push(("authorization".to_string(), format!("Basic {credentials}")));
+                }
+                ClientSecretAuth::Post => {
+                    params.push(("client_id".to_string(), self.config.client_id.clone()));
+                    params.push((
+                        "client_secret".to_string(),
+                        self.config.client_secret.clone(),
+                    ));
+                }
+            },
         }
-        (form_encode(&params), headers)
+        Ok((form_encode(&params), headers))
     }
 
     fn parse_token(&self, body: &[u8], scopes: &[String]) -> Result<ServiceToken> {
@@ -457,6 +514,10 @@ impl ClientCredentialsClient {
 impl IClientCredentials for ClientCredentialsClient {
     async fn token(&self, scope: &[&str]) -> Result<ServiceToken> {
         self.token_for(scope).await
+    }
+
+    async fn invalidate(&self) {
+        self.invalidate().await;
     }
 }
 
@@ -548,10 +609,21 @@ fn validate_config(config: &ClientCredentialsConfig) -> Result<()> {
             "OAuth2 client-credentials client_id must not be empty",
         ));
     }
-    if config.client_secret.trim().is_empty() {
-        return Err(Error::di(
-            "OAuth2 client-credentials client_secret must not be empty",
-        ));
+    match &config.assertion {
+        Some(jwt) => {
+            if jwt.private_key_pem.trim().is_empty() {
+                return Err(Error::di(
+                    "OAuth2 private_key_jwt private_key_pem must not be empty",
+                ));
+            }
+        }
+        None => {
+            if config.client_secret.trim().is_empty() {
+                return Err(Error::di(
+                    "OAuth2 client-credentials client_secret must not be empty",
+                ));
+            }
+        }
     }
     let endpoint = config.token_endpoint.trim();
     if endpoint.is_empty() {

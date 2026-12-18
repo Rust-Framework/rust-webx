@@ -13,9 +13,12 @@ use std::time::{Duration, Instant};
 use webx_core::error::Result;
 use webx_core::handler::IHostedService;
 use webx_core::http::IHttpContext;
+use webx_core::metrics::MemoryMeter;
 use webx_core::middleware::IMiddleware;
 use webx_core::route::ext::IServiceCollectionExt;
-use webx_host::health::{IReadinessContributor, ReadinessContribution, ReadinessSeverity};
+use webx_host::health::{
+    IReadinessContributor, IStartupWarmup, ReadinessContribution, ReadinessSeverity,
+};
 use webx_host::server::{Host, ServerHandle};
 
 fn find_free_port() -> u16 {
@@ -353,4 +356,117 @@ async fn degraded_contributor_keeps_readiness_200() {
 
     handle.shutdown();
     runner.await.unwrap().unwrap();
+}
+
+/// Records whether the startup warmup ran; can be told to fail on demand.
+struct RecordingWarmup {
+    ran: Arc<AtomicBool>,
+    fail: bool,
+}
+
+#[async_trait::async_trait]
+impl IStartupWarmup for RecordingWarmup {
+    fn name(&self) -> &str {
+        "test-warmup"
+    }
+
+    async fn warmup(&self) -> Result<()> {
+        self.ran.store(true, Ordering::SeqCst);
+        if self.fail {
+            return Err(webx_core::error::Error::unavailable("warmup boom"));
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn warmup_runs_before_startup_probe_passes() {
+    let port = find_free_port();
+    let addr = format!("127.0.0.1:{port}");
+    let base = format!("http://{addr}");
+
+    let ran = Arc::new(AtomicBool::new(false));
+    let host = Host::builder()
+        .mode(webx_core::mode::AppMode::Development)
+        .no_spa()
+        .add_startup_warmup(Arc::new(RecordingWarmup {
+            ran: Arc::clone(&ran),
+            fail: false,
+        }))
+        .build();
+    let handle = host.server_handle();
+    let runner = tokio::spawn(async move { host.run_at(&addr).await });
+
+    wait_healthy(&base).await;
+    assert!(
+        ran.load(Ordering::SeqCst),
+        "warmup must run before startup completes"
+    );
+
+    let client = reqwest::Client::new();
+    let startup = client
+        .get(format!("{base}/health/startup"))
+        .send()
+        .await
+        .expect("startup probe responds");
+    assert_eq!(startup.status().as_u16(), 200);
+
+    handle.shutdown();
+    runner.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn failing_warmup_aborts_startup() {
+    let port = find_free_port();
+    let addr = format!("127.0.0.1:{port}");
+
+    let ran = Arc::new(AtomicBool::new(false));
+    let host = Host::builder()
+        .mode(webx_core::mode::AppMode::Development)
+        .no_spa()
+        .add_startup_warmup(Arc::new(RecordingWarmup {
+            ran: Arc::clone(&ran),
+            fail: true,
+        }))
+        .build();
+    let runner = tokio::spawn(async move { host.run_at(&addr).await });
+
+    let outcome = runner.await.unwrap();
+    assert!(outcome.is_err(), "failing warmup must abort run()");
+    assert!(ran.load(Ordering::SeqCst), "the failing hook still ran");
+}
+
+#[tokio::test]
+async fn draining_gauge_flips_to_one_on_shutdown() {
+    let meter = MemoryMeter::new();
+    let meter_port: Arc<dyn webx_core::metrics::IMeter> = Arc::new(meter.clone());
+    let port = find_free_port();
+    let addr = format!("127.0.0.1:{port}");
+    let base = format!("http://{addr}");
+
+    let host = Host::builder()
+        .mode(webx_core::mode::AppMode::Development)
+        .no_spa()
+        .use_meter(meter_port)
+        .configure(|app| {
+            app.options(|o| {
+                o.deployment.pre_stop_delay_ms = 200;
+            });
+        })
+        .build();
+    let handle = host.server_handle();
+    let runner = tokio::spawn(async move { host.run_at(&addr).await });
+
+    wait_healthy(&base).await;
+    assert_eq!(meter.gauge_value("host_draining", &[]), 0.0);
+
+    handle.shutdown();
+    runner.await.unwrap().unwrap();
+
+    assert_eq!(meter.gauge_value("host_draining", &[]), 1.0);
+    assert_eq!(
+        meter.series_count(),
+        1,
+        "the draining gauge must stay a single label-free series"
+    );
 }

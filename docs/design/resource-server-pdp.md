@@ -159,6 +159,19 @@ deadline：
 标签只用固定枚举；**不**把 tenant / subject / permission 等高基数或敏感值做成标签。
 指标经既有 `IMeter` 接入；无 meter 时为空操作。
 
+### 2.9 出站重试（`RetryPolicy`，默认关闭）
+
+复用 core `resilience::RetryPolicy`，对幂等读检查做有界重试：
+
+- **默认关闭**：`retry: None`（基线行为）只发一次请求，不重试、不引入退避；既有调用方行为不变。
+- **可重试类别**（按策略 `RetryClass` 选择）：连接建立失败、超时，以及 `408 / 425 / 429 / 502 / 503 / 504`。
+  `401 / 403` 与其余 `4xx / 5xx`、被拒绝的目的地、畸形答案、超大响应体、协议错误一律**不重试**。
+- **不重试的前置条件**：熔断打开、密钥解析失败在进入重试循环前直接 fail-closed，绝不触网。
+- **预算与退避**：令牌桶预算限制重试放大（成功后回补）；尝试次数受策略上限约束；退避按指数 + 可选抖动计算，
+  当策略 `honor_retry_after` 开启时，上游 `Retry-After`（秒数或 HTTP 日期）优先于计算退避。
+- **失败不缓存**：任何失败都不进入决策缓存，下次检查重新请求；单飞只共享同一在飞结果，不缓存错误。
+- 策略经 `AuthorizationHttpConfig::with_retry_policy(Option<RetryPolicy>)` 注入；`None` 保持单次尝试。
+
 ## 3. 测试覆盖（离线 fake，不依赖外网）
 
 - 资源服务器：多路由组策略、scope all-of 部分匹配拒绝、audience any-of（字符串 / 数组）、
@@ -168,6 +181,8 @@ deadline：
 - PDP：16 并发同 check → 1 次调用；不同 check 不合并；失败后下次重新请求；熔断开启快速
   503 且不二次请求；stale 边界与 Deny 不可 stale；Deny 不缓存；多租户隔离与配额淘汰；
   密钥来源解析与 Debug 脱敏；profile 映射与形状错误 fail-closed；ttl 钳制；指标计数 / 状态。
+- PDP 重试：连接瞬态恢复、可重试 503 / 429（含 `Retry-After`）恢复；尝试上限耗尽 fail-closed；
+  0% 预算不重试；403 不重试；密钥解析失败不触网。
 
 ## 4. 边界与未决
 

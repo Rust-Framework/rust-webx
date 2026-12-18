@@ -150,6 +150,26 @@ pub trait IReadinessContributor: Send + Sync + 'static {
 - `HealthCheckRegistry::register_readiness(contributor)`
 - `HealthCheckRegistry::register_readiness_with_timeout(contributor, timeout)`
 
+### 4.4 Startup warmup hook (`IStartupWarmup`)
+
+Additive lifecycle seam in `webx_host::health`:
+
+```rust
+#[async_trait::async_trait]
+pub trait IStartupWarmup: Send + Sync + 'static {
+    fn name(&self) -> &str;
+    async fn warmup(&self) -> Result<()>;
+}
+```
+
+- Registered through `HostBuilder::add_startup_warmup(Arc<dyn IStartupWarmup>)`.
+- Hooks run after the hosted services start and **before** the startup probe
+  turns 200. An empty list (the default) leaves startup unchanged: no hook is
+  spawned, no delay is introduced.
+- A hook that returns `Err` aborts host startup: the host rolls back to the
+  `Built` state and the `/health/startup` probe stays 503. `Ok` completes startup.
+- The hook name is short and diagnostic only; it must never carry a secret.
+
 ## 5. Drain orchestration
 
 The shutdown sequence, as implemented in `Host::run_on`:
@@ -191,6 +211,14 @@ The shutdown sequence, as implemented in `Host::run_on`:
   semantics (no secrets).
 - Readiness 503 during drain is the load-shedding signal for probes/load
   balancers.
+- **Draining gauge** `host_draining`: a label-free gauge (0 serving, 1
+  draining) resolved from the registered `IMeter`, falling back to the no-op
+  meter when none is registered. A single fixed series: no labels, so the
+  series count does not grow by tenant / node. The series is not materialized
+  at build time (a zero-valued gauge would add a baseline series); it reads 0
+  while serving and is set to 1 when the draining flag is raised in the
+  shutdown bridge.
+
 
 ## 6. Single-machine three-process baseline
 
@@ -214,6 +242,22 @@ check therefore validates what `ServerSection` exposes and does not invent
 unused fields. Operator-facing guidance for the three-process profile lives in
 this document; the check is exercised by the deployment tests.
 
+### 6.1 Which baseline checks are wired into the build path
+
+- `DeploymentSection::violations()` (§2.3) **is** the build-path validator: it
+  is collected by `config_validation::collect_deployment` and reported through
+  `try_build` / `try_build_async` alongside the other configuration violations.
+- `validate_process_baseline` is an **explicit three-process profile validator**,
+  not a generic startup guard. It is invoked from deployment tests / operator
+  checks that already declare the three-process shape. It is deliberately not
+  wired into the generic build path: the default standalone profile keeps
+  auto workers (`0`) and a generic guard would reject that legacy default,
+  breaking the zero-behaviour-change rule. The `Distributed` without explicit
+  `MultiReplica` rule stays in this profile validator as an advisory; the
+  build-path distributed guard is the shared-adapter presence probe (§2.4).
+- Request-timeout bounds are enforced separately by the engine request-timeout
+  validator; worker auto scaling is the documented standalone default.
+
 ## 7. Security and operational notes
 
 - No new listen port is added. Existing health paths keep their current
@@ -236,7 +280,11 @@ this document; the check is exercised by the deployment tests.
   severity dominance.
 - `crates/host/tests/startup_drain_test.rs`: startup probe 200 after start;
   readiness 503 while draining; pre-stop delay honoured; hard cutoff forces a
-  stuck stop to release.
+  stuck stop to release; a warmup hook runs before the startup probe passes; a
+  failing warmup aborts startup; the `host_draining` gauge flips 0 → 1 on drain
+  and stays a single label-free series.
 - `crates/host/tests/deployment_test.rs`: standalone/multi-replica conflict at
   build; distributed missing-adapter gap listed in one failure; default
-  standalone builds without adapter requirements.
+  standalone builds without adapter requirements; Distributed and Kubernetes
+  build through when the five shared adapters are registered with minimal
+  in-test fakes.

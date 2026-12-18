@@ -14,7 +14,7 @@ use webx_core::hosted::BackgroundServiceSpec;
 use webx_core::hosted::{CancellationToken, ShutdownToken};
 use webx_core::localization::{IStringLocalizer, LocalizationOptions, StringLocalizer};
 use webx_core::mediator::IEventPublisher;
-use webx_core::metrics::IMeter;
+use webx_core::metrics::{Gauge, IMeter, NoopMeter};
 use webx_core::middleware::IMiddleware;
 use webx_core::mode::AppMode;
 use webx_core::route::catalog::{EndpointCatalog, IEndpointCatalog};
@@ -29,7 +29,7 @@ use crate::csrf::{CsrfConfig, CsrfMiddleware};
 use crate::endpoint::{StaticHtmlEndpoint, StaticJsonEndpoint, StubEndpoint};
 use crate::health::{
     HealthCheckEndpoint, HealthCheckRegistry, HealthCheckSpec, IReadinessContributor,
-    StartupEndpoint,
+    IStartupWarmup, StartupEndpoint,
 };
 use crate::memory_cache::{CacheOptions, MemoryCache};
 use crate::metrics::{HttpMetrics, MetricsEndpoint, MetricsMiddleware};
@@ -167,6 +167,13 @@ pub struct Host {
     /// Set once startup completed (hosted services started, startup stable).
     /// Drives `/health/startup`; once true it never reverts.
     startup_completed: Arc<AtomicBool>,
+    /// Startup warmup hooks carried from the builder; run before the startup
+    /// probe passes. Empty by default.
+    startup_warmups: Arc<Vec<Arc<dyn IStartupWarmup>>>,
+    /// Gauge for the draining state (`0` serving, `1` draining); no labels, so
+    /// the series count stays fixed. Resolved from the registered meter, falling
+    /// back to the no-op meter when none is registered.
+    draining_gauge: Arc<dyn Gauge>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -285,6 +292,9 @@ pub struct HostBuilder {
     csrf: Option<CsrfConfig>,
     localization: Option<LocalizationOptions>,
     health_registry: Arc<HealthCheckRegistry>,
+    /// Startup warmup hooks run after hosted services start and before the
+    /// startup probe passes. Empty by default: zero behavior change.
+    startup_warmups: Vec<Arc<dyn IStartupWarmup>>,
     /// Middlewares registered through the builder, kept with their slot so
     /// ordering does not depend on DI enumeration order.
     middleware_specs: Vec<MiddlewareSpec>,
@@ -432,6 +442,7 @@ impl HostBuilder {
             csrf: None,
             localization: None,
             health_registry: HealthCheckRegistry::new(),
+            startup_warmups: Vec::new(),
             middleware_specs: Vec::new(),
             error_writers: Vec::new(),
             http_clients: Vec::new(),
@@ -1747,6 +1758,16 @@ impl HostBuilder {
     /// [`HealthCheckRegistry::register_readiness`] for direct registration.
     pub fn add_readiness_contributor(self, contributor: Arc<dyn IReadinessContributor>) -> Self {
         self.health_registry.register_readiness(contributor);
+        self
+    }
+
+    /// Register a startup warmup hook (see [`IStartupWarmup`]).
+    ///
+    /// Hooks run after the hosted services start and before the startup probe
+    /// turns 200. An empty list (the default) leaves startup unchanged. A hook
+    /// that fails aborts host startup and keeps `/health/startup` at 503.
+    pub fn add_startup_warmup(mut self, hook: Arc<dyn IStartupWarmup>) -> Self {
+        self.startup_warmups.push(hook);
         self
     }
 
@@ -3269,6 +3290,17 @@ impl HostBuilder {
             provider.get_all::<dyn IHostedService>();
         hosted_services.sort_by_key(|service| service.order());
 
+        // The draining gauge has a fixed, label-free series. Without a registered
+        // meter the no-op meter keeps the same shape but emits nothing. The series
+        // is not materialized at build time (a zero-valued gauge would be an extra
+        // baseline series); it reads 0 while serving and is set to 1 in the
+        // shutdown bridge.
+        let draining_gauge: Arc<dyn Gauge> = provider
+            .get::<dyn IMeter>()
+            .ok()
+            .map(|meter| meter.gauge("host_draining", &[]))
+            .unwrap_or_else(|| Arc::new(NoopMeter).gauge("host_draining", &[]));
+
         Ok(Host {
             provider,
             dispatch_runtime,
@@ -3286,6 +3318,8 @@ impl HostBuilder {
             http_transports: self.http_transports,
             health_registry: self.health_registry,
             startup_completed,
+            startup_warmups: Arc::new(self.startup_warmups),
+            draining_gauge,
         })
     }
 
@@ -3651,6 +3685,18 @@ impl Host {
             return Err(err);
         }
 
+        // Run the optional startup warmup hooks before the startup probe passes.
+        // An empty list (the default) leaves startup unchanged; a hook failure
+        // aborts startup and keeps `/health/startup` at 503.
+        for hook in self.startup_warmups.iter() {
+            if let Err(err) = hook.warmup().await {
+                tracing::error!(warmup = hook.name(), "startup warmup failed");
+                self.state.store(HostState::Built.load(), Ordering::Release);
+                run_guard.disarm();
+                return Err(err);
+            }
+        }
+
         // Hosted services are up and startup contributors are stable: the
         // startup probe turns 200 here and never reverts for the process life.
         self.startup_completed.store(true, Ordering::Release);
@@ -3664,11 +3710,13 @@ impl Host {
         let registry_for_shutdown = Arc::clone(&self.health_registry);
         let pre_stop_delay = Duration::from_millis(self.options.deployment.pre_stop_delay_ms);
         let mut host_shutdown = self.shutdown.subscribe();
+        let draining_gauge_for_shutdown = Arc::clone(&self.draining_gauge);
         let shutdown_bridge = tokio::spawn(async move {
             if host_shutdown.wait_for(|value| *value).await.is_ok() {
                 // Drain phase: refuse new traffic (readiness 503) before the
                 // listener stops, then honour the configured pre-stop delay.
                 registry_for_shutdown.set_draining(true);
+                draining_gauge_for_shutdown.set(1.0);
                 if !pre_stop_delay.is_zero() {
                     tokio::time::sleep(pre_stop_delay).await;
                 }

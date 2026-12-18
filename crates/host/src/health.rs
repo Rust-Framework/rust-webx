@@ -86,6 +86,22 @@ pub enum ReadinessSeverity {
     Degraded,
 }
 
+/// Startup warmup hook run after the hosted services start and before the
+/// startup probe turns 200.
+///
+/// This is an additive, opt-in lifecycle seam: with no hook registered the host
+/// behaves exactly as before. A hook that returns `Err` fails host startup and
+/// keeps `/health/startup` at 503; a clean return completes startup. The hook
+/// name must be short and must never carry a secret.
+#[async_trait::async_trait]
+pub trait IStartupWarmup: Send + Sync + 'static {
+    /// Warmup name reported in startup diagnostics.
+    fn name(&self) -> &str;
+
+    /// Run the startup warmup. `Err` aborts startup; `Ok` lets the probe pass.
+    async fn warmup(&self) -> Result<()>;
+}
+
 /// One readiness contribution evaluated by an [`IReadinessContributor`].
 ///
 /// `detail` and `version` are bounded by the contributor and must never carry

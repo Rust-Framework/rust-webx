@@ -134,6 +134,13 @@ leader-elected hosted service and singleflight (additive, default-off).**
 - **W-05 metrics.** `pdp_checks_total{outcome}`, `pdp_cache_hits`, `pdp_cache_misses`,
   `pdp_cache_stale_allows`, `pdp_breaker_state`, with fixed-enum labels only (no tenant/subject
   high-cardinality or sensitive values).
+- **W-05 outbound retry (default off).** An optional core `RetryPolicy` is wired through
+  `AuthorizationHttpConfig::with_retry_policy(Option<RetryPolicy>)`; `None` (the default) keeps the
+  single-attempt legacy behaviour. Retryable classes are connect failures, timeouts and
+  `408/425/429/502/503/504`; `401/403`, other `4xx/5xx`, malformed answers, oversized bodies and
+  protocol errors are not retried. An open breaker and a failed secret resolution short-circuit before
+  any retry. A token budget bounds retry amplification, success replenishes it, and an upstream
+  `Retry-After` wins when the policy honours it. Failures are never cached.
 
 ### 简体中文
 
@@ -171,6 +178,11 @@ leader-elected hosted service and singleflight (additive, default-off).**
 - **W-05 指标。** `pdp_checks_total{outcome}`、`pdp_cache_hits`、`pdp_cache_misses`、
   `pdp_cache_stale_allows`、`pdp_breaker_state`，标签仅固定枚举（不含租户 / 主体等高基数或
   敏感值）。
+- **W-05 出站重试（默认关闭）。** 可选 core `RetryPolicy` 经
+  `AuthorizationHttpConfig::with_retry_policy(Option<RetryPolicy>)` 接入；`None`（默认）保持单次
+  尝试的旧行为。可重试类别为连接失败、超时与 `408/425/429/502/503/504`；`401/403`、其余
+  `4xx/5xx`、畸形答案、超大响应体与协议错误一律不重试。熔断打开与密钥解析失败在任何重试前直接
+  fail-closed。令牌桶预算限制重试放大，成功后回补；策略允许时上游 `Retry-After` 优先。失败不缓存。
 
 ## [Unreleased] — 服务令牌出站集成（W-03，P0-min）
 
@@ -205,7 +217,10 @@ leader-elected hosted service and singleflight (additive, default-off).**
 - **`GET /health/startup`.** Startup probe alongside `/health/live` and `/health/ready`: 503 while startup is incomplete, 200 once hosted services have started and startup is stable; the verdict is independent of liveness/readiness and never reverts after passing. Existing probe behaviour is unchanged.
 - **`IReadinessContributor` (`webx_host::health`).** Additive readiness port with contributor name, `Critical`/`Degraded` severity, per-contributor timeout, async detail, and version. Critical not-ready fails readiness (503); degraded not-ready keeps 200 with a warn/degraded detail. Contributors are evaluated concurrently under their own timeouts; detail is bounded and secrets are never emitted. An empty set behaves exactly as before and stays compatible with the existing `IHealthCheck` sync/async path.
 - **Drain orchestration.** On shutdown the host enters draining (readiness 503), honours the pre-stop delay, stops the listener, drains in-flight HTTP and SSE/WS connections under existing budgets, stops hosted services, and applies the `ShutdownTimeoutMs` hard ceiling when configured. Default `ShutdownTimeoutMs = 0` keeps the legacy engine/stream/hosted-stop budgets as the only bounds; no new transport, shared-memory channel, RPC, crate, or dependency is introduced.
-- **Three-process baseline check.** `validate_process_baseline(server, deployment)` validates an explicit `Server.Workers` (no per-process auto-to-core amplification), a sane request deadline, and an explicit replica declaration for distributed modes; the existing `ServerSection` has no separate pool/bulkhead/retry fields, so the check validates what it exposes without inventing unused fields.
+- **Three-process baseline check.** `validate_process_baseline(server, deployment)` validates an explicit `Server.Workers` (no per-process auto-to-core amplification), a sane request deadline, and an explicit replica declaration for distributed modes; the existing `ServerSection` has no separate pool/bulkhead/retry fields, so the check validates what it exposes without inventing unused fields. This validator is an explicit three-process profile check, not a generic build-path guard: the default standalone profile keeps auto workers, and wiring it into start-up would reject that legacy default. The build-path distributed guard is the shared-adapter probe above; `DeploymentSection::violations()` is the options-only validator collected at build time.
+- **Startup warmup hook (`IStartupWarmup`).** Additive port in `webx_host::health`, registered via `HostBuilder::add_startup_warmup(..)`. Hooks run after hosted services start and before the startup probe turns 200; an empty list (the default) leaves startup unchanged. A failing hook aborts start-up and keeps `/health/startup` at 503; a clean return completes startup.
+- **Draining gauge.** `host_draining` is a label-free gauge (0 serving, 1 draining) resolved from the registered `IMeter`, falling back to the no-op meter when none is registered. A single fixed series; it is not materialized at build time, reads 0 while serving, and flips to 1 in the shutdown bridge.
+- **Adapter build-through tests.** Minimal in-test fakes for the five shared ports register successfully, and the Distributed and Kubernetes modes build through when the adapters are present; the missing-adapter gap is still listed in one failure when they are absent.
 
 ### 简体中文
 
@@ -216,7 +231,10 @@ leader-elected hosted service and singleflight (additive, default-off).**
 - **`GET /health/startup`。** 与 `/health/live`、`/health/ready` 并列的启动探针：启动未完成返回 503，托管服务启动且启动稳定后返回 200；结论独立于存活/就绪，通过后不回退。既有探针行为不变。
 - **`IReadinessContributor`（`webx_host::health`）。** 加性就绪端口，含贡献者名称、`Critical`/`Degraded` 分级、独立超时、异步明细与版本。Critical 未就绪使就绪失败（503）；Degraded 未就绪保持 200 并记录 warn/降级明细。各贡献者并发评估、独立超时；明细有界且不泄露敏感信息。空集合行为与之前完全一致，并与既有 `IHealthCheck` 同步/异步路径兼容。
 - **停机编排。** 收到信号后进入 draining（就绪 503）→ pre-stop 延迟 → 停止监听 → 在途 HTTP 与 SSE/WS 按既有预算排空 → 停止托管服务；配置了 `ShutdownTimeoutMs` 时套用整体硬截止。默认 `ShutdownTimeoutMs = 0` 时，仍以既有引擎/流/托管停止超时为唯一边界；未引入新传输、共享内存通道、RPC、新 crate 或第三方依赖。
-- **三进程基线校验。** `validate_process_baseline(server, deployment)` 校验显式 `Server.Workers`（避免每进程 auto=核数放大）、合理请求超时，以及分布式模式下显式声明副本数。既有 `ServerSection` 无独立的池/隔舱/重试字段，故该校验只验证其暴露的能力，不硬造无关字段。
+- **三进程基线校验。** `validate_process_baseline(server, deployment)` 校验显式 `Server.Workers`（避免每进程 auto=核数放大）、合理请求超时，以及分布式模式下显式声明副本数。既有 `ServerSection` 无独立的池/隔舱/重试字段，故该校验只验证其暴露的能力，不硬造无关字段。该校验是**显式三进程 profile 检查**，不是通用启动守卫：默认 standalone 保留 auto workers，接入启动路径会拒绝这一旧默认。构建路径上的分布式守卫是上面的共享适配器探测；`DeploymentSection::violations()` 是构建期汇总的纯配置校验器。
+- **启动 warmup 钩子（`IStartupWarmup`）。** `webx_host::health` 加性端口，经 `HostBuilder::add_startup_warmup(..)` 注册。钩子在托管服务启动之后、启动探针转 200 之前执行；空列表（默认）不改变启动行为。钩子失败则中止启动并保持 `/health/startup` 503；成功则完成启动。
+- **draining 指标。** `host_draining` 为无标签 gauge（0 服务中 / 1 排空），从已注册 `IMeter` 解析；未注册 meter 时回退空操作 meter。固定单序列，构建期不物化零值序列，服务中读 0，停机桥内翻转为 1。
+- **适配器齐备构建测试。** 用测试内最小 fake 注册五个共享端口；适配器齐备时 Distributed、Kubernetes 模式均可构建通过；缺失时仍一次列全缺口。
 
 ## [Unreleased] — 三进程调用路径基线（M1）
 

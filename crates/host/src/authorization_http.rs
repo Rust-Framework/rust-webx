@@ -30,6 +30,12 @@
 //!   configured deadline. [`FailPolicy::AllowStaleCache`] may reuse a fresh-or-
 //!   stale positive cached `Allow` only within the stale window; a `Deny` is
 //!   never served from cache.
+//! * **Outbound retry (default off)** — an optional core `RetryPolicy` bounds
+//!   retries of the idempotent read check; `None` issues a single attempt. Only
+//!   connect/timeout and the retryable status classes are retried under the
+//!   attempt cap, backoff and amplification budget; `401`/`403`, a `Deny`, an
+//!   open breaker, an unresolvable credential, a malformed answer and an
+//!   oversized body are never retried.
 //! * **Bounded metrics** — `pdp_checks_total{outcome}`, `pdp_cache_hits`,
 //!   `pdp_cache_misses`, `pdp_cache_stale_allows`, `pdp_breaker_state`. Labels
 //!   are fixed enumerations only; no tenant/subject/high-cardinality value.
@@ -47,7 +53,9 @@ use webx_client::{HttpClientError, IHttpClient, OutboundRequest};
 use webx_core::authorization::{AccessCheck, AccessDecision, IAuthorizationClient};
 use webx_core::error::{Error, Result};
 use webx_core::metrics::IMeter;
-use webx_core::resilience::{CircuitBreaker, CircuitBreakerPolicy, CircuitState};
+use webx_core::resilience::{
+    parse_retry_after, CircuitBreaker, CircuitBreakerPolicy, CircuitState, RetryClass, RetryPolicy,
+};
 use webx_core::secrets::ISecretStore;
 use webx_core::time::IClock;
 
@@ -178,6 +186,14 @@ pub struct AuthorizationHttpConfig {
     /// Optional circuit-breaker policy; `None` (default) leaves the breaker
     /// disabled, preserving the previous behavior.
     pub breaker: Option<CircuitBreakerPolicy>,
+    /// Optional bounded retry policy for the idempotent read check.
+    ///
+    /// `None` (default) issues a single attempt and preserves the previous
+    /// behavior. When set, only the retryable failure classes in the policy
+    /// are retried under the attempt cap, backoff and retry-amplification
+    /// budget; `401`/`403`, a `Deny`, an open breaker, an unresolvable
+    /// credential, a malformed answer and an oversized body are never retried.
+    retry: Option<RetryPolicy>,
 }
 
 impl Default for AuthorizationHttpConfig {
@@ -196,6 +212,7 @@ impl Default for AuthorizationHttpConfig {
             fail_policy: FailPolicy::FailClosed,
             stale_window: DEFAULT_STALE_WINDOW,
             breaker: None,
+            retry: None,
         }
     }
 }
@@ -220,6 +237,7 @@ impl fmt::Debug for AuthorizationHttpConfig {
             .field("fail_policy", &self.fail_policy)
             .field("stale_window", &self.stale_window)
             .field("breaker", &self.breaker.as_ref().map(|_| "<policy>"))
+            .field("retry", &self.retry.as_ref().map(|_| "<policy>"))
             .finish()
     }
 }
@@ -319,6 +337,23 @@ impl AuthorizationHttpConfig {
         self.breaker = policy;
         self
     }
+
+    /// Attach an optional bounded retry policy for the read check.
+    ///
+    /// `None` (default) keeps a single attempt. Only retryable classes are
+    /// retried; see [`AuthorizationHttpConfig::retry`].
+    pub fn with_retry_policy(mut self, policy: Option<RetryPolicy>) -> Self {
+        self.retry = policy;
+        self
+    }
+
+    /// The retryable failure classes of the configured policy; `NONE` when
+    /// retries are disabled (the default).
+    fn retry_on(&self) -> RetryClass {
+        self.retry
+            .map(|policy| policy.retry_on())
+            .unwrap_or(RetryClass::NONE)
+    }
 }
 
 /// Shared in-flight singleflight state for one cache key.
@@ -365,6 +400,120 @@ struct ExchangeOutcome {
     pdp_ttl_secs: Option<u64>,
 }
 
+/// Retained classification of one failed attempt, used for the retry decision.
+///
+/// The classification is kept before the collapse into a framework `Error` so
+/// that `401`/`403`, blocked destinations and malformed answers are never
+/// retried, and only the policy-selected transient classes may be retried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttemptWire {
+    /// Bearer credential could not be resolved.
+    Secret,
+    /// Request body could not be encoded (configuration defect).
+    Encode,
+    /// Connection establishment / TLS handshake failed.
+    Connect,
+    /// A connect/header/body deadline elapsed.
+    Timeout,
+    /// Non-2xx answer; the status is retained for the class mapping.
+    Status(u16),
+    /// Malformed answer, oversized body, blocked destination or protocol error.
+    Protocol,
+}
+
+impl AttemptWire {
+    /// Rebuild the framework error for the caller; details are redacted.
+    fn into_framework(self) -> Error {
+        match self {
+            Self::Secret => {
+                Error::unavailable("the authorization PDP bearer credential could not be resolved")
+            }
+            Self::Encode => Error::internal("cannot encode an authorization check"),
+            Self::Connect => Error::unavailable("the authorization PDP is unreachable"),
+            Self::Timeout => Error::unavailable("the authorization PDP request timed out"),
+            Self::Status(status) => status_error(status),
+            Self::Protocol => malformed("the response body is not JSON"),
+        }
+    }
+}
+
+/// One failed attempt: the framework error, its retained wire class and any
+/// upstream `Retry-After` hint captured with a retryable status.
+struct AttemptFailure {
+    error: Error,
+    wire: AttemptWire,
+    retry_after: Option<Duration>,
+}
+
+/// Map a transport error onto the retained wire classification.
+fn transport_wire(error: HttpClientError) -> AttemptWire {
+    match error {
+        HttpClientError::Timeout(_) => AttemptWire::Timeout,
+        HttpClientError::Connect(_) => AttemptWire::Connect,
+        HttpClientError::BodyTooLarge { .. } => AttemptWire::Protocol,
+        HttpClientError::BlockedAddress(_) => AttemptWire::Protocol,
+        _ => AttemptWire::Protocol,
+    }
+}
+
+/// Small token bucket bounding retry amplification (mirrors the outbound
+/// call-policy budget). One successful exchange funds the configured refill.
+struct RetryBudget {
+    state: Mutex<RetryBudgetState>,
+    refill: f64,
+    capacity: f64,
+}
+
+struct RetryBudgetState {
+    tokens: f64,
+}
+
+impl RetryBudget {
+    fn new(percent: f64) -> Self {
+        let percent = if percent.is_finite() {
+            percent.clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        let refill = percent / 100.0;
+        // 10% -> one-token burst; 100% -> ten-token burst.
+        let capacity = if percent <= 0.0 {
+            0.0
+        } else {
+            (percent / 10.0).max(1.0)
+        };
+        Self {
+            state: Mutex::new(RetryBudgetState { tokens: capacity }),
+            refill,
+            capacity,
+        }
+    }
+
+    fn try_take(&self) -> bool {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.tokens >= 1.0 - 1e-9 {
+            state.tokens = (state.tokens - 1.0).max(0.0);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn replenish(&self) {
+        if self.refill <= 0.0 {
+            return;
+        }
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.tokens = (state.tokens + self.refill).min(self.capacity);
+    }
+}
+
 /// An external PDP client: JSON over HTTP, fail-closed, optional decision cache.
 ///
 /// Build it with [`HttpAuthorizationClient::new`] and register it with
@@ -378,6 +527,8 @@ pub struct HttpAuthorizationClient {
     flights: Mutex<HashMap<String, Arc<FlightState>>>,
     breaker: Option<CircuitBreaker<&'static str>>,
     meter: Option<Arc<dyn IMeter>>,
+    /// Retry-amplification budget; `None` when retries are disabled.
+    retry_budget: Option<RetryBudget>,
 }
 
 impl fmt::Debug for HttpAuthorizationClient {
@@ -418,6 +569,10 @@ impl HttpAuthorizationClient {
             .breaker
             .as_ref()
             .map(|policy| CircuitBreaker::from_policy(*policy));
+        let retry_budget = config
+            .retry
+            .as_ref()
+            .map(|policy| RetryBudget::new(policy.retry_budget_percent()));
         Ok(Self {
             config,
             http,
@@ -426,6 +581,7 @@ impl HttpAuthorizationClient {
             flights: Mutex::new(HashMap::new()),
             breaker,
             meter: None,
+            retry_budget,
         })
     }
 
@@ -523,30 +679,46 @@ impl HttpAuthorizationClient {
         }
     }
 
-    /// Send one JSON body to the PDP and return the raw `(status, body)`.
-    async fn post(&self, body: &[u8]) -> Result<(u16, Vec<u8>)> {
+    /// Send one JSON body to the PDP and return the raw `(status, body,
+    /// retry-after)`.
+    ///
+    /// `retry_after` is the upstream `Retry-After` hint captured on a
+    /// non-2xx answer; it is honored only when the status class is retryable.
+    async fn post(
+        &self,
+        body: &[u8],
+        bearer: Option<&str>,
+    ) -> std::result::Result<(u16, Vec<u8>, Option<Duration>), (AttemptWire, Option<Duration>)>
+    {
         let timeout = self.config.timeout;
         let mut request = OutboundRequest::post(self.config.endpoint.as_str())
             .header("content-type", "application/json")
             .header("accept", "application/json")
             .body(body.to_vec())
             .timeout(timeout);
-        if let Some(token) = self.resolve_bearer().await? {
+        if let Some(token) = bearer {
             request = request.header("authorization", format!("Bearer {token}"));
         }
-        let response = self.http.execute(request).await.map_err(transport_error)?;
+        let response = match self.http.execute(request).await {
+            Ok(response) => response,
+            Err(error) => return Err((transport_wire(error), None)),
+        };
         let status = response.status;
         // Read (and bound) the body before the status check: an oversized answer
         // is a malformed answer whether or not the status is a success.
-        let body = response
-            .body
-            .collect(MAX_BODY_BYTES)
-            .await
-            .map_err(transport_error)?;
+        let body = match response.body.collect(MAX_BODY_BYTES).await {
+            Ok(body) => body,
+            Err(error) => return Err((transport_wire(error), None)),
+        };
+        let retry_after = response
+            .headers
+            .get("retry-after")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| parse_retry_after(value.trim()));
         if !(200..300).contains(&status) {
-            return Err(status_error(status));
+            return Err((AttemptWire::Status(status), retry_after));
         }
-        Ok((status, body.to_vec()))
+        Ok((status, body.to_vec(), retry_after))
     }
 
     /// Run one PDP exchange under the configured end-to-end deadline.
@@ -575,8 +747,93 @@ impl HttpAuthorizationClient {
         })
     }
 
-    /// One leader-run PDP exchange: breaker check, deadline, parse, outcome
-    /// recording.
+    /// Whether a retained wire failure is retryable under the policy class.
+    ///
+    /// `401`/`403`, blocked destinations, oversized bodies, protocol errors and
+    /// malformed answers are never retried; the breaker-open and secret-resolution
+    /// failures are handled before classification.
+    fn wire_retryable(wire: AttemptWire, retry_on: RetryClass) -> bool {
+        match wire {
+            AttemptWire::Connect => retry_on.contains(RetryClass::CONNECT),
+            AttemptWire::Timeout => retry_on.contains(RetryClass::TIMEOUT),
+            AttemptWire::Status(status) => match status {
+                408 => retry_on.contains(RetryClass::STATUS_408),
+                425 => retry_on.contains(RetryClass::STATUS_425),
+                429 => retry_on.contains(RetryClass::STATUS_429),
+                502 => retry_on.contains(RetryClass::STATUS_502),
+                503 => retry_on.contains(RetryClass::STATUS_503),
+                504 => retry_on.contains(RetryClass::STATUS_504),
+                // 401/403 and every other 4xx/5xx are not retryable.
+                _ => false,
+            },
+            AttemptWire::Secret | AttemptWire::Encode | AttemptWire::Protocol => false,
+        }
+    }
+
+    /// One leader-run PDP attempt: credential resolution, post, parse.
+    ///
+    /// Returns the parsed outcome on success, otherwise the framework error and
+    /// the retained failure class for the retry decision. The breaker is updated
+    /// only on the final attempt of an exchange.
+    async fn one_attempt(
+        &self,
+        check: &AccessCheck,
+    ) -> std::result::Result<ExchangeOutcome, AttemptFailure> {
+        let bearer = match self.resolve_bearer().await {
+            Ok(bearer) => bearer,
+            Err(error) => {
+                return Err(AttemptFailure {
+                    error,
+                    wire: AttemptWire::Secret,
+                    retry_after: None,
+                });
+            }
+        };
+        let body = match encode_single(check) {
+            Ok(body) => body,
+            Err(error) => {
+                return Err(AttemptFailure {
+                    error,
+                    wire: AttemptWire::Encode,
+                    retry_after: None,
+                });
+            }
+        };
+
+        let timed =
+            tokio::time::timeout(self.config.timeout, self.post(&body, bearer.as_deref())).await;
+        let (_status, body, _) = match timed {
+            Err(_) => {
+                return Err(AttemptFailure {
+                    error: Error::unavailable("the authorization PDP request timed out"),
+                    wire: AttemptWire::Timeout,
+                    retry_after: None,
+                })
+            }
+            Ok(Err((wire, retry_after))) => {
+                return Err(AttemptFailure {
+                    error: wire.into_framework(),
+                    wire,
+                    retry_after,
+                })
+            }
+            Ok(Ok(ok)) => ok,
+        };
+        let outcome = match self.parse_response(&body) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                return Err(AttemptFailure {
+                    error,
+                    wire: AttemptWire::Protocol,
+                    retry_after: None,
+                })
+            }
+        };
+        Ok(outcome)
+    }
+
+    /// One leader-run PDP exchange: breaker check, bounded retry loop, parse,
+    /// outcome recording.
     async fn exchange(&self, check: &AccessCheck) -> Result<ExchangeOutcome> {
         if let Some(breaker) = &self.breaker {
             if !breaker.allow(&"pdp") {
@@ -587,28 +844,59 @@ impl HttpAuthorizationClient {
             }
         }
 
-        let outcome = self
-            .deadline(async {
-                let body = encode_single(check)?;
-                let (_, body) = self.post(&body).await?;
-                self.parse_response(&body)
-            })
-            .await;
-
-        match &outcome {
-            Ok(_) => {
-                if let Some(breaker) = &self.breaker {
-                    breaker.record_success(&"pdp");
+        let policy = self.config.retry;
+        let mut attempt: usize = 1;
+        loop {
+            let outcome = self.one_attempt(check).await;
+            match outcome {
+                Ok(decision) => {
+                    self.record_breaker_success();
+                    return Ok(decision);
                 }
-            }
-            Err(_) => {
-                if let Some(breaker) = &self.breaker {
-                    breaker.record_failure(&"pdp");
+                Err(failure) => {
+                    let retry_on = self.config.retry_on();
+                    let retry = Self::wire_retryable(failure.wire, retry_on)
+                        && policy
+                            .map(|policy| policy.can_retry(attempt))
+                            .unwrap_or(false)
+                        && self
+                            .retry_budget
+                            .as_ref()
+                            .map(|budget| budget.try_take())
+                            .unwrap_or(false);
+
+                    if !retry {
+                        self.record_breaker_failure();
+                        return Err(failure.error);
+                    }
+
+                    let delay = policy
+                        .expect("retry policy present when retrying")
+                        .delay(attempt, failure.retry_after);
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    attempt += 1;
                 }
             }
         }
+    }
+
+    fn record_breaker_success(&self) {
+        if let Some(breaker) = &self.breaker {
+            breaker.record_success(&"pdp");
+        }
+        if let Some(budget) = &self.retry_budget {
+            budget.replenish();
+        }
         self.record_breaker_state();
-        outcome
+    }
+
+    fn record_breaker_failure(&self) {
+        if let Some(breaker) = &self.breaker {
+            breaker.record_failure(&"pdp");
+        }
+        self.record_breaker_state();
     }
 
     /// Singleflight check: concurrent identical checks share one leader's result.
@@ -680,9 +968,13 @@ impl HttpAuthorizationClient {
     }
 
     async fn request_batch(&self, checks: &[&AccessCheck]) -> Result<Vec<AccessDecision>> {
+        let bearer = self.resolve_bearer().await?;
         let body = encode_batch(checks)?;
         self.deadline(async {
-            let (_, body) = self.post(&body).await?;
+            let (_, body, _) = self
+                .post(&body, bearer.as_deref())
+                .await
+                .map_err(|(wire, _)| wire.into_framework())?;
             parse_batch(&body, checks.len(), self.config.decision_profile)
         })
         .await
@@ -878,24 +1170,6 @@ fn status_error(status: u16) -> Error {
     Error::unavailable(format!(
         "the authorization PDP is unavailable (HTTP {status})"
     ))
-}
-
-/// Transport failures are transient. The underlying message is never rendered:
-/// it can embed request URLs and header values.
-fn transport_error(error: HttpClientError) -> Error {
-    match error {
-        HttpClientError::Timeout(_) => {
-            Error::unavailable("the authorization PDP request timed out")
-        }
-        HttpClientError::Connect(_) => Error::unavailable("the authorization PDP is unreachable"),
-        HttpClientError::BlockedAddress(_) => {
-            Error::unavailable("the authorization PDP address is blocked by the outbound guard")
-        }
-        HttpClientError::BodyTooLarge { .. } => Error::unavailable(format!(
-            "the authorization PDP response exceeded {MAX_BODY_BYTES} bytes"
-        )),
-        _ => Error::unavailable("the authorization PDP request could not be completed"),
-    }
 }
 
 /// Strict profile: accept only `{"decision": "allow"}` / `{"decision": "deny"}`.

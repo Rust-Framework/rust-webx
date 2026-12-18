@@ -15,7 +15,7 @@ use webx_client::testing::ok_response;
 use webx_client::{HttpClientError, IHttpClient, OutboundRequest, OutboundResponse};
 use webx_core::authorization::{AccessCheck, AccessDecision, IAuthorizationClient};
 use webx_core::metrics::MemoryMeter;
-use webx_core::resilience::CircuitBreakerPolicy;
+use webx_core::resilience::{CircuitBreakerPolicy, RetryPolicy};
 use webx_core::secrets::{ISecretStore, SecretError, SecretValue};
 use webx_core::time::{IClock, TestClock};
 use webx_host::{AuthorizationHttpConfig, DecisionProfile, FailPolicy, HttpAuthorizationClient};
@@ -31,6 +31,7 @@ struct Recorded {
 
 struct FakeHttp {
     responses: Mutex<VecDeque<OutboundResponse>>,
+    failures: Mutex<VecDeque<HttpClientError>>,
     requests: Mutex<Vec<Recorded>>,
     calls: AtomicUsize,
     latency: Duration,
@@ -40,10 +41,16 @@ impl FakeHttp {
     fn new(responses: Vec<OutboundResponse>) -> Self {
         Self {
             responses: Mutex::new(responses.into()),
+            failures: Mutex::new(VecDeque::new()),
             requests: Mutex::new(Vec::new()),
             calls: AtomicUsize::new(0),
             latency: Duration::ZERO,
         }
+    }
+
+    fn with_failures(mut self, failures: Vec<HttpClientError>) -> Self {
+        self.failures = Mutex::new(failures.into());
+        self
     }
 
     fn stalling(responses: Vec<OutboundResponse>, latency: Duration) -> Self {
@@ -76,6 +83,14 @@ impl IHttpClient for FakeHttp {
         self.requests.lock().expect("fake log").push(Recorded {
             headers: request.headers().to_vec(),
         });
+        if let Some(failure) = self
+            .failures
+            .lock()
+            .expect("fake failure queue")
+            .pop_front()
+        {
+            return Err(failure);
+        }
         let response = self
             .responses
             .lock()
@@ -486,4 +501,190 @@ async fn metrics_record_outcomes_and_cache_state() {
     assert_eq!(cached, AccessDecision::Allow);
     assert_eq!(meter.counter_value("pdp_cache_hits", &[]), 1);
     assert_eq!(meter.counter_value("pdp_cache_misses", &[]), 3);
+}
+
+// ------------------------------------------------------------------ retries
+
+/// A zero-backoff, full-budget retry policy for deterministic tests.
+fn retry_policy(max_attempts: usize) -> RetryPolicy {
+    RetryPolicy::default()
+        .with_max_attempts(max_attempts)
+        .with_base_delay(Duration::ZERO)
+        .with_max_delay(Duration::ZERO)
+        .with_jitter(false)
+        .with_retry_budget_percent(100.0)
+}
+
+#[tokio::test]
+async fn retry_recovers_after_a_transient_connect_failure() {
+    let fake = Arc::new(
+        FakeHttp::new(vec![ok(br#"{"decision":"allow"}"#)])
+            .with_failures(vec![HttpClientError::Connect("reset".into())]),
+    );
+    let clock = Arc::new(TestClock::from_unix(1_700_000_000));
+    let client = client(
+        config().with_retry_policy(Some(retry_policy(3))),
+        &fake,
+        &clock,
+    );
+
+    let decision = client
+        .check(&check("alice", "orders.read"))
+        .await
+        .expect("recovered after the transient failure");
+    assert_eq!(decision, AccessDecision::Allow);
+    assert_eq!(fake.calls(), 2, "one transient retry, then a success");
+}
+
+#[tokio::test]
+async fn retry_recovers_after_a_retryable_status() {
+    let retryable_503 = OutboundResponse::from_bytes(
+        503,
+        vec![("content-type".into(), "application/json".into())],
+        Bytes::from_static(br#"{"decision":"deny"}"#),
+    )
+    .expect("valid response");
+    let fake = Arc::new(FakeHttp::new(vec![
+        retryable_503,
+        ok(br#"{"decision":"allow"}"#),
+    ]));
+    let clock = Arc::new(TestClock::from_unix(1_700_000_000));
+    let client = client(
+        config().with_retry_policy(Some(retry_policy(3))),
+        &fake,
+        &clock,
+    );
+
+    let decision = client
+        .check(&check("alice", "orders.read"))
+        .await
+        .expect("recovered after the 503");
+    assert_eq!(decision, AccessDecision::Allow);
+    assert_eq!(fake.calls(), 2);
+}
+
+#[tokio::test]
+async fn retry_honors_a_429_retry_after_hint() {
+    let rate_limited = OutboundResponse::from_bytes(
+        429,
+        vec![
+            ("content-type".into(), "application/json".into()),
+            ("retry-after".into(), "0".into()),
+        ],
+        Bytes::from_static(br#"{"decision":"deny"}"#),
+    )
+    .expect("valid response");
+    let fake = Arc::new(FakeHttp::new(vec![
+        rate_limited,
+        ok(br#"{"decision":"allow"}"#),
+    ]));
+    let clock = Arc::new(TestClock::from_unix(1_700_000_000));
+    let client = client(
+        config().with_retry_policy(Some(retry_policy(3))),
+        &fake,
+        &clock,
+    );
+
+    let decision = client
+        .check(&check("alice", "orders.read"))
+        .await
+        .expect("recovered after the 429");
+    assert_eq!(decision, AccessDecision::Allow);
+    assert_eq!(
+        fake.calls(),
+        2,
+        "a 429 carries a retryable Retry-After hint"
+    );
+}
+
+#[tokio::test]
+async fn retry_exhausts_the_attempt_cap_and_fails_closed() {
+    let fake = Arc::new(FakeHttp::new(Vec::new()).with_failures(vec![
+        HttpClientError::Timeout(Duration::from_millis(1)),
+        HttpClientError::Timeout(Duration::from_millis(1)),
+    ]));
+    let clock = Arc::new(TestClock::from_unix(1_700_000_000));
+    let client = client(
+        config().with_retry_policy(Some(retry_policy(2))),
+        &fake,
+        &clock,
+    );
+
+    let error = client
+        .check(&check("alice", "orders.read"))
+        .await
+        .expect_err("repeated timeouts fail closed");
+    assert_eq!(error.status_code(), 503);
+    assert_eq!(fake.calls(), 2, "the attempt cap is the only bound left");
+}
+
+#[tokio::test]
+async fn zero_budget_retries_nothing() {
+    let policy = retry_policy(3).with_retry_budget_percent(0.0);
+    let fake = Arc::new(
+        FakeHttp::new(Vec::new()).with_failures(vec![HttpClientError::Connect("reset".into())]),
+    );
+    let clock = Arc::new(TestClock::from_unix(1_700_000_000));
+    let client = client(config().with_retry_policy(Some(policy)), &fake, &clock);
+
+    let error = client
+        .check(&check("alice", "orders.read"))
+        .await
+        .expect_err("a 0% budget funds no retry");
+    assert_eq!(error.status_code(), 503);
+    assert_eq!(
+        fake.calls(),
+        1,
+        "budget exhaustion blocks the second attempt"
+    );
+}
+
+#[tokio::test]
+async fn non_retryable_status_is_not_retried() {
+    let forbidden = OutboundResponse::from_bytes(
+        403,
+        vec![("content-type".into(), "application/json".into())],
+        Bytes::from_static(br#"{"decision":"deny"}"#),
+    )
+    .expect("valid response");
+    let fake = Arc::new(FakeHttp::new(vec![forbidden]));
+    let clock = Arc::new(TestClock::from_unix(1_700_000_000));
+    let client = client(
+        config().with_retry_policy(Some(retry_policy(3))),
+        &fake,
+        &clock,
+    );
+
+    let error = client
+        .check(&check("alice", "orders.read"))
+        .await
+        .expect_err("a 403 is not retried");
+    assert_eq!(error.status_code(), 503);
+    assert_eq!(
+        fake.calls(),
+        1,
+        "an authorization rejection must not be retried"
+    );
+}
+
+#[tokio::test]
+async fn unreachable_secret_is_not_retried() {
+    let store = Arc::new(FakeSecretStore(Mutex::new(HashMap::new())));
+    let config = config()
+        .with_secret_bearer("pdp-token", store)
+        .with_retry_policy(Some(retry_policy(3)));
+    let fake = Arc::new(FakeHttp::new(Vec::new()));
+    let clock = Arc::new(TestClock::from_unix(1_700_000_000));
+    let client = client(config, &fake, &clock);
+
+    let error = client
+        .check(&check("alice", "orders.read"))
+        .await
+        .expect_err("an unresolvable credential fails closed");
+    assert_eq!(error.status_code(), 503);
+    assert_eq!(
+        fake.calls(),
+        0,
+        "a secret failure never reaches the network"
+    );
 }

@@ -13,6 +13,7 @@
 //!   HTTP dependency or a queue without blocking the runtime.
 
 use futures_util::future::join_all;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use webx_core::error::Result;
@@ -70,6 +71,103 @@ impl HealthStatus {
     }
 }
 
+/// Severity of a readiness contributor.
+///
+/// A [`ReadinessSeverity::Critical`] contributor that is not ready fails
+/// readiness (`503`); a [`ReadinessSeverity::Degraded`] contributor that is not
+/// ready keeps the endpoint at `200` but is reported as a `warn`/degraded
+/// detail in the health payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize)]
+pub enum ReadinessSeverity {
+    /// Critical: not ready fails readiness (503).
+    #[default]
+    Critical,
+    /// Degraded: not ready keeps 200, reported as a degraded/warn detail.
+    Degraded,
+}
+
+/// One readiness contribution evaluated by an [`IReadinessContributor`].
+///
+/// `detail` and `version` are bounded by the contributor and must never carry
+/// secrets; the health payload is served to probes and may be logged.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ReadinessContribution {
+    /// Whether the contributor reports ready.
+    pub ready: bool,
+    /// Human-readable detail for the current state (truncated to a bounded
+    /// length by the registry).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// Dependency/implementation version the contributor reports, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+}
+
+impl ReadinessContribution {
+    /// A ready contribution without detail or version.
+    pub fn ready() -> Self {
+        Self {
+            ready: true,
+            detail: None,
+            version: None,
+        }
+    }
+
+    /// A not-ready contribution with a detail message.
+    pub fn not_ready(detail: impl Into<String>) -> Self {
+        Self {
+            ready: false,
+            detail: Some(detail.into()),
+            version: None,
+        }
+    }
+
+    /// Attach a version label to this contribution.
+    pub fn with_version(mut self, version: impl Into<String>) -> Self {
+        self.version = Some(version.into());
+        self
+    }
+}
+
+/// Additive readiness port for dependencies the host waits for at startup.
+///
+/// This complements [`IHealthCheck`]: health checks report liveness/healthy
+/// state for `/health/live`, while readiness contributors report whether a
+/// dependency (database, queue, cache, session store, ...) is ready to serve
+/// traffic for `/health/ready`.
+///
+/// Implement the port, then register it with
+/// [`HealthCheckRegistry::register_readiness`]. Each contributor is evaluated
+/// concurrently under its own [`Self::timeout`]; a timeout is treated by the
+/// contributor's [`Self::severity`]: a critical timeout fails readiness, a
+/// degraded timeout only reports `warn`.
+#[async_trait::async_trait]
+pub trait IReadinessContributor: Send + Sync + 'static {
+    /// Contributor name reported in the `checks` array of the health payload.
+    fn name(&self) -> &str;
+
+    /// How this contributor's not-ready state is weighed. Defaults to
+    /// [`ReadinessSeverity::Critical`].
+    fn severity(&self) -> ReadinessSeverity {
+        ReadinessSeverity::Critical
+    }
+
+    /// Per-contributor evaluation timeout. Defaults to
+    /// [`DEFAULT_HEALTH_CHECK_TIMEOUT`].
+    fn timeout(&self) -> Duration {
+        DEFAULT_HEALTH_CHECK_TIMEOUT
+    }
+
+    /// Version label reported alongside the contribution, if any.
+    fn version(&self) -> Option<String> {
+        None
+    }
+
+    /// Evaluate the dependency. `ready = false` means the contributor is not
+    /// ready; `detail` is a short, non-secret explanation.
+    async fn check(&self) -> ReadinessContribution;
+}
+
 /// A single health check entry in a registry snapshot.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct HealthCheckEntry {
@@ -77,6 +175,14 @@ pub struct HealthCheckEntry {
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// Readiness severity for a contributor entry; `None` for a plain health
+    /// check. Echoed in the payload so operators can tell critical from
+    /// degraded contributions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub severity: Option<&'static str>,
+    /// Dependency/implementation version reported by a contributor, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
 }
 
 #[derive(Clone)]
@@ -145,6 +251,11 @@ impl HealthCheckSpec {
 
 pub struct HealthCheckRegistry {
     checks: Mutex<Vec<(String, HealthCheck)>>,
+    readiness: Mutex<Vec<ReadinessEntry>>,
+    /// Set while the host is draining: readiness reports 503 regardless of the
+    /// contributor verdicts. Shared with the host so the shutdown path flips
+    /// one flag.
+    draining: Arc<AtomicBool>,
 }
 
 fn entry(name: &str, status: HealthStatus) -> HealthCheckEntry {
@@ -152,6 +263,48 @@ fn entry(name: &str, status: HealthStatus) -> HealthCheckEntry {
         name: name.to_string(),
         status: status.status.to_string(),
         detail: status.detail,
+        severity: None,
+        version: None,
+    }
+}
+
+/// Bounded length for a contributor detail string in the health payload.
+const MAX_DETAIL_CHARS: usize = 512;
+
+fn truncate_detail(detail: Option<String>) -> Option<String> {
+    detail.map(|detail| {
+        if detail.chars().count() <= MAX_DETAIL_CHARS {
+            detail
+        } else {
+            let truncated: String = detail.chars().take(MAX_DETAIL_CHARS).collect();
+            format!("{truncated}…")
+        }
+    })
+}
+
+/// A registered readiness contributor and its fixed evaluation settings.
+#[derive(Clone)]
+struct ReadinessEntry {
+    name: String,
+    severity: ReadinessSeverity,
+    version: Option<String>,
+    contributor: Arc<dyn IReadinessContributor>,
+    timeout: Duration,
+}
+
+/// One evaluated readiness contribution, flattened into a health entry.
+struct ReadinessOutcome {
+    name: String,
+    severity: ReadinessSeverity,
+    ready: bool,
+    detail: Option<String>,
+    version: Option<String>,
+}
+
+fn severity_label(severity: ReadinessSeverity) -> &'static str {
+    match severity {
+        ReadinessSeverity::Critical => "critical",
+        ReadinessSeverity::Degraded => "degraded",
     }
 }
 
@@ -170,6 +323,8 @@ fn sync_entry(name: &str, check: &HealthCheck) -> HealthCheckEntry {
             detail: Some(format!(
                 "async health check '{name}' requires async evaluation"
             )),
+            severity: None,
+            version: None,
         },
     }
 }
@@ -201,7 +356,27 @@ impl HealthCheckRegistry {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             checks: Mutex::new(Vec::new()),
+            readiness: Mutex::new(Vec::new()),
+            draining: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// Shared flag tracking whether the host is draining.
+    ///
+    /// The host flips it at the start of graceful shutdown; readiness then
+    /// answers `503` until the process exits.
+    pub fn draining_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.draining)
+    }
+
+    /// Whether the host is currently draining.
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::Acquire)
+    }
+
+    /// Mark the host as draining (idempotent).
+    pub fn set_draining(&self, value: bool) {
+        self.draining.store(value, Ordering::Release);
     }
 
     /// Register a synchronous probe.
@@ -325,6 +500,114 @@ impl HealthCheckRegistry {
             .iter()
             .all(|entry| entry.status != "fail")
     }
+
+    /// Register a readiness contributor, using its own timeout, severity and
+    /// version.
+    pub fn register_readiness(self: &Arc<Self>, contributor: Arc<dyn IReadinessContributor>) {
+        let entry = ReadinessEntry {
+            name: contributor.name().to_string(),
+            severity: contributor.severity(),
+            version: contributor.version(),
+            timeout: contributor.timeout(),
+            contributor,
+        };
+        self.readiness
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(entry);
+    }
+
+    /// Register a readiness contributor with an explicit timeout override.
+    pub fn register_readiness_with_timeout(
+        self: &Arc<Self>,
+        contributor: Arc<dyn IReadinessContributor>,
+        timeout: Duration,
+    ) {
+        let entry = ReadinessEntry {
+            name: contributor.name().to_string(),
+            severity: contributor.severity(),
+            version: contributor.version(),
+            timeout,
+            contributor,
+        };
+        self.readiness
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(entry);
+    }
+
+    fn readiness_entries(&self) -> Vec<ReadinessEntry> {
+        self.readiness
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Evaluate every registered contributor concurrently under its own timeout.
+    async fn readiness_outcomes(&self) -> Vec<ReadinessOutcome> {
+        let entries = self.readiness_entries();
+        join_all(entries.into_iter().map(|entry| async move {
+            match tokio::time::timeout(entry.timeout, entry.contributor.check()).await {
+                Ok(contribution) => ReadinessOutcome {
+                    name: entry.name,
+                    severity: entry.severity,
+                    ready: contribution.ready,
+                    detail: truncate_detail(contribution.detail),
+                    version: contribution.version.or(entry.version),
+                },
+                Err(_) => ReadinessOutcome {
+                    name: entry.name,
+                    severity: entry.severity,
+                    ready: false,
+                    detail: Some(format!("timed out after {}ms", entry.timeout.as_millis())),
+                    version: entry.version,
+                },
+            }
+        }))
+        .await
+    }
+
+    /// Combined evaluation used by the readiness and aggregate endpoints.
+    ///
+    /// While draining, readiness answers `503` without evaluating contributors.
+    /// Otherwise existing health checks and readiness contributors are evaluated
+    /// concurrently; a critical not-ready or a health failure dominates, a
+    /// degraded not-ready or a health warn keeps the endpoint at `200`.
+    pub async fn evaluate(&self) -> (Vec<HealthCheckEntry>, &'static str) {
+        if self.is_draining() {
+            let entry = HealthCheckEntry {
+                name: "host".to_string(),
+                status: "fail".to_string(),
+                detail: Some("host is draining".to_string()),
+                severity: None,
+                version: None,
+            };
+            return (vec![entry], "fail");
+        }
+
+        let mut entries = self.snapshot_async().await;
+        let outcomes = self.readiness_outcomes().await;
+        entries.extend(outcomes.into_iter().map(outcome_to_entry));
+        let overall = overall_status_of(&entries);
+        (entries, overall)
+    }
+}
+
+fn outcome_to_entry(outcome: ReadinessOutcome) -> HealthCheckEntry {
+    let status = if outcome.ready {
+        "pass"
+    } else if outcome.severity == ReadinessSeverity::Critical {
+        "fail"
+    } else {
+        "warn"
+    };
+    HealthCheckEntry {
+        name: outcome.name,
+        status: status.to_string(),
+        detail: outcome.detail,
+        severity: Some(severity_label(outcome.severity)),
+        version: outcome.version,
+    }
 }
 
 /// Build an IETF API Health Check `application/health+json` body from the registry
@@ -369,12 +652,46 @@ impl HealthCheckEndpoint {
 #[async_trait::async_trait]
 impl IEndpoint for HealthCheckEndpoint {
     async fn handle(&self, ctx: &mut dyn IHttpContext) -> Result<()> {
-        // Evaluate once: snapshot_async is the only place probes run, so a
-        // request executes each check exactly once even though it needs both
-        // the entries and the overall status.
-        let entries = self.registry.snapshot_async().await;
-        let overall = overall_status_of(&entries);
+        // Evaluate once: `evaluate` is the only place probes run, so a request
+        // executes each check exactly once even though it needs both the
+        // entries and the overall status.
+        let (entries, overall) = self.registry.evaluate().await;
         let body = health_body(&entries, overall);
+        ctx.response_mut().set_status(health_http_status(overall));
+        ctx.response_mut()
+            .set_header("content-type", "application/health+json");
+        ctx.response_mut().write_bytes(body).await
+    }
+}
+
+/// Startup probe endpoint (`/health/startup`).
+///
+/// Reports `503` while the host is still starting (hosted services not yet
+/// started, startup contributors not stable) and `200` once startup completed.
+/// The verdict is independent of readiness and liveness: once it turns `200`
+/// it never reverts to `503` for the lifetime of the process.
+pub struct StartupEndpoint {
+    startup_completed: Arc<AtomicBool>,
+}
+
+impl StartupEndpoint {
+    /// Wrap the shared startup-completed flag.
+    pub fn new(startup_completed: Arc<AtomicBool>) -> Self {
+        Self { startup_completed }
+    }
+}
+
+#[async_trait::async_trait]
+impl IEndpoint for StartupEndpoint {
+    async fn handle(&self, ctx: &mut dyn IHttpContext) -> Result<()> {
+        let completed = self.startup_completed.load(Ordering::Acquire);
+        let overall = if completed { "pass" } else { "fail" };
+        let detail = (!completed).then(|| "host startup not complete".to_string());
+        let body = serde_json::to_vec(&serde_json::json!({
+            "status": overall,
+            "detail": detail,
+        }))
+        .unwrap_or_default();
         ctx.response_mut().set_status(health_http_status(overall));
         ctx.response_mut()
             .set_header("content-type", "application/health+json");
@@ -417,5 +734,162 @@ mod tests {
         // The sync view cannot evaluate an async probe, but the probe was
         // registered under its name and is not a failure.
         assert_eq!(registry.snapshot()[0].status, "warn");
+    }
+
+    struct StaticContributor {
+        name: &'static str,
+        ready: bool,
+        severity: ReadinessSeverity,
+        version: Option<&'static str>,
+        delay: Duration,
+    }
+
+    #[async_trait::async_trait]
+    impl IReadinessContributor for StaticContributor {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn severity(&self) -> ReadinessSeverity {
+            self.severity
+        }
+
+        fn version(&self) -> Option<String> {
+            self.version.map(|version| version.to_string())
+        }
+
+        async fn check(&self) -> ReadinessContribution {
+            if !self.delay.is_zero() {
+                tokio::time::sleep(self.delay).await;
+            }
+            if self.ready {
+                ReadinessContribution::ready()
+            } else {
+                ReadinessContribution::not_ready("dependency down")
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_readiness_set_keeps_pass() {
+        let registry = HealthCheckRegistry::new();
+        let (entries, overall) = registry.evaluate().await;
+        assert!(entries.is_empty());
+        assert_eq!(overall, "pass");
+    }
+
+    #[tokio::test]
+    async fn critical_not_ready_fails_readiness() {
+        let registry = HealthCheckRegistry::new();
+        registry.register_readiness(Arc::new(StaticContributor {
+            name: "database",
+            ready: false,
+            severity: ReadinessSeverity::Critical,
+            version: Some("pg-16"),
+            delay: Duration::ZERO,
+        }));
+        let (entries, overall) = registry.evaluate().await;
+        assert_eq!(overall, "fail");
+        assert_eq!(entries[0].status, "fail");
+        assert_eq!(entries[0].severity, Some("critical"));
+        assert_eq!(entries[0].version.as_deref(), Some("pg-16"));
+        assert_eq!(entries[0].detail.as_deref(), Some("dependency down"));
+    }
+
+    #[tokio::test]
+    async fn degraded_not_ready_keeps_200_with_warn() {
+        let registry = HealthCheckRegistry::new();
+        registry.register_readiness(Arc::new(StaticContributor {
+            name: "cache-warmup",
+            ready: false,
+            severity: ReadinessSeverity::Degraded,
+            version: None,
+            delay: Duration::ZERO,
+        }));
+        let (entries, overall) = registry.evaluate().await;
+        assert_eq!(overall, "warn");
+        assert_eq!(entries[0].status, "warn");
+        assert_eq!(entries[0].severity, Some("degraded"));
+        assert_eq!(health_http_status(overall), 200);
+    }
+
+    #[tokio::test]
+    async fn critical_timeout_fails_readiness() {
+        let registry = HealthCheckRegistry::new();
+        registry.register_readiness_with_timeout(
+            Arc::new(StaticContributor {
+                name: "queue",
+                ready: true,
+                severity: ReadinessSeverity::Critical,
+                version: None,
+                delay: Duration::from_millis(100),
+            }),
+            Duration::from_millis(20),
+        );
+        let (entries, overall) = registry.evaluate().await;
+        assert_eq!(overall, "fail");
+        assert!(entries[0]
+            .detail
+            .as_deref()
+            .unwrap()
+            .contains("timed out after 20ms"));
+    }
+
+    #[tokio::test]
+    async fn degraded_timeout_only_warns() {
+        let registry = HealthCheckRegistry::new();
+        registry.register_readiness_with_timeout(
+            Arc::new(StaticContributor {
+                name: "presence",
+                ready: true,
+                severity: ReadinessSeverity::Degraded,
+                version: None,
+                delay: Duration::from_millis(100),
+            }),
+            Duration::from_millis(20),
+        );
+        let (entries, overall) = registry.evaluate().await;
+        assert_eq!(overall, "warn");
+        assert_eq!(entries[0].status, "warn");
+        assert_eq!(health_http_status(overall), 200);
+    }
+
+    #[tokio::test]
+    async fn draining_overrides_readiness_with_503() {
+        let registry = HealthCheckRegistry::new();
+        registry.register_readiness(Arc::new(StaticContributor {
+            name: "database",
+            ready: true,
+            severity: ReadinessSeverity::Critical,
+            version: None,
+            delay: Duration::ZERO,
+        }));
+        registry.set_draining(true);
+        let (entries, overall) = registry.evaluate().await;
+        assert_eq!(overall, "fail");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "host");
+        assert_eq!(health_http_status(overall), 503);
+    }
+
+    #[tokio::test]
+    async fn mixed_critical_and_degraded_dominates_fail() {
+        let registry = HealthCheckRegistry::new();
+        registry.register_readiness(Arc::new(StaticContributor {
+            name: "cache",
+            ready: false,
+            severity: ReadinessSeverity::Degraded,
+            version: None,
+            delay: Duration::ZERO,
+        }));
+        registry.register_readiness(Arc::new(StaticContributor {
+            name: "database",
+            ready: false,
+            severity: ReadinessSeverity::Critical,
+            version: None,
+            delay: Duration::ZERO,
+        }));
+        let (_entries, overall) = registry.evaluate().await;
+        assert_eq!(overall, "fail");
     }
 }

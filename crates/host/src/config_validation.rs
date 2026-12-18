@@ -68,8 +68,18 @@ pub fn validate_options(options: &AppOptions, mode: AppMode) -> Vec<ConfigViolat
     collect_engine_server(options, mode, &mut violations);
     collect_rate_limit(options, &mut violations);
     collect_cors(options, &mut violations);
+    collect_deployment(options, &mut violations);
     sort_violations(&mut violations);
     violations
+}
+
+/// Deployment topology: bounds, cross-field rules, and the
+/// standalone/multi-replica conflict. Shared-adapter presence is checked
+/// against the built DI container (see `validate_deployment_adapters`).
+fn collect_deployment(options: &AppOptions, violations: &mut Vec<ConfigViolation>) {
+    for (key, message) in options.deployment.violations() {
+        violations.push(ConfigViolation::new("Deployment", key, message));
+    }
 }
 
 /// The `Cors` section may not combine `*` with credentials (any mode).

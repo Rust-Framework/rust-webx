@@ -111,6 +111,30 @@ All notable changes to **rust-webx** are documented in this file.
 - **端口与兼容。** `IClientCredentials` trait 新增默认 no-op `invalidate()`；`HttpClientOptions` 与既有 `add_http_client` / `add_http_client_with_policy` 默认行为不变。未挂令牌包装的客户端行为与之前完全一致。
 - **延后项。** 出站 mTLS 客户端证书（热加载）依赖 W-13 密钥热快照/轮换，文档中标为 W-13 依赖并保留配置/接口占位，未做伪实现；DPoP 仍属 P2，不在本迭代范围。
 
+## [Unreleased] — 部署形态与生命周期（W-12, P0-min）
+
+### English
+
+**Deployment topology, startup probe, readiness contributors, and an observable drain orchestration (additive; default configuration unchanged).**
+
+- **`DeploymentSection` (`webx_core::config`).** `DeploymentMode { Standalone (default), Distributed, Kubernetes }` plus `MultiReplica`, `PreStopDelayMs`, `ShutdownTimeoutMs`, bound into `AppOptions` under the `Deployment` section and overridable through `APP__Deployment__*` environment variables. Validation rejects `Standalone` + `MultiReplica = true`, clamps pre-stop / shutdown delays to their bounds, and requires `PreStopDelayMs <= ShutdownTimeoutMs` when a shutdown timeout is set.
+- **Distributed shared-adapter probe.** For `Distributed` / `Kubernetes`, the built DI container is probed for the existing coordination ports — `IRateLimiter`, `IEventPublisher`, `IDistributedCache`, `ISessionStore`, `IAdvisoryLock` — and every missing adapter is collected into one startup violation (one failure names the whole gap). `Standalone` requires no shared adapters.
+- **`GET /health/startup`.** Startup probe alongside `/health/live` and `/health/ready`: 503 while startup is incomplete, 200 once hosted services have started and startup is stable; the verdict is independent of liveness/readiness and never reverts after passing. Existing probe behaviour is unchanged.
+- **`IReadinessContributor` (`webx_host::health`).** Additive readiness port with contributor name, `Critical`/`Degraded` severity, per-contributor timeout, async detail, and version. Critical not-ready fails readiness (503); degraded not-ready keeps 200 with a warn/degraded detail. Contributors are evaluated concurrently under their own timeouts; detail is bounded and secrets are never emitted. An empty set behaves exactly as before and stays compatible with the existing `IHealthCheck` sync/async path.
+- **Drain orchestration.** On shutdown the host enters draining (readiness 503), honours the pre-stop delay, stops the listener, drains in-flight HTTP and SSE/WS connections under existing budgets, stops hosted services, and applies the `ShutdownTimeoutMs` hard ceiling when configured. Default `ShutdownTimeoutMs = 0` keeps the legacy engine/stream/hosted-stop budgets as the only bounds; no new transport, shared-memory channel, RPC, crate, or dependency is introduced.
+- **Three-process baseline check.** `validate_process_baseline(server, deployment)` validates an explicit `Server.Workers` (no per-process auto-to-core amplification), a sane request deadline, and an explicit replica declaration for distributed modes; the existing `ServerSection` has no separate pool/bulkhead/retry fields, so the check validates what it exposes without inventing unused fields.
+
+### 简体中文
+
+**部署形态、启动探针、就绪贡献者与可观察的停机编排（全部加性；默认配置行为不变）。**
+
+- **`DeploymentSection`（`webx_core::config`）。** 新增 `DeploymentMode { Standalone（默认）, Distributed, Kubernetes }` 以及 `MultiReplica`、`PreStopDelayMs`、`ShutdownTimeoutMs`，绑定到 `AppOptions` 的 `Deployment` 段，可用 `APP__Deployment__*` 环境变量覆盖。校验拒绝 `Standalone` + `MultiReplica = true`；pre-stop / 停机时长钳制到合理边界；设置了停机超时时要求 `PreStopDelayMs <= ShutdownTimeoutMs`。
+- **分布式共享适配器探测。** `Distributed` / `Kubernetes` 下对已构建的 DI 容器探测既有协调端口——`IRateLimiter`、`IEventPublisher`、`IDistributedCache`、`ISessionStore`、`IAdvisoryLock`；所有缺失适配器合并为一条启动报错（一次失败列全缺口）。`Standalone` 不要求共享适配器。
+- **`GET /health/startup`。** 与 `/health/live`、`/health/ready` 并列的启动探针：启动未完成返回 503，托管服务启动且启动稳定后返回 200；结论独立于存活/就绪，通过后不回退。既有探针行为不变。
+- **`IReadinessContributor`（`webx_host::health`）。** 加性就绪端口，含贡献者名称、`Critical`/`Degraded` 分级、独立超时、异步明细与版本。Critical 未就绪使就绪失败（503）；Degraded 未就绪保持 200 并记录 warn/降级明细。各贡献者并发评估、独立超时；明细有界且不泄露敏感信息。空集合行为与之前完全一致，并与既有 `IHealthCheck` 同步/异步路径兼容。
+- **停机编排。** 收到信号后进入 draining（就绪 503）→ pre-stop 延迟 → 停止监听 → 在途 HTTP 与 SSE/WS 按既有预算排空 → 停止托管服务；配置了 `ShutdownTimeoutMs` 时套用整体硬截止。默认 `ShutdownTimeoutMs = 0` 时，仍以既有引擎/流/托管停止超时为唯一边界；未引入新传输、共享内存通道、RPC、新 crate 或第三方依赖。
+- **三进程基线校验。** `validate_process_baseline(server, deployment)` 校验显式 `Server.Workers`（避免每进程 auto=核数放大）、合理请求超时，以及分布式模式下显式声明副本数。既有 `ServerSection` 无独立的池/隔舱/重试字段，故该校验只验证其暴露的能力，不硬造无关字段。
+
 ## [Unreleased] — 三进程调用路径基线（M1）
 
 ### English

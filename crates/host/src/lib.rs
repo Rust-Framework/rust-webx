@@ -22,6 +22,7 @@ pub mod compression;
 pub mod config_validation;
 pub mod cors;
 pub mod csrf;
+pub mod deployment;
 pub mod diagnostics;
 pub mod endpoint;
 pub mod health;

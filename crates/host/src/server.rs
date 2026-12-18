@@ -27,7 +27,7 @@ use crate::auth_jwt::{JwtAuth, JwtKeySet, JwtSecret, JwtTokenIssuer, JwtValidati
 use crate::cors::{CorsConfig, CorsMiddleware};
 use crate::csrf::{CsrfConfig, CsrfMiddleware};
 use crate::endpoint::{StaticHtmlEndpoint, StaticJsonEndpoint, StubEndpoint};
-use crate::health::{HealthCheckEndpoint, HealthCheckRegistry, HealthCheckSpec};
+use crate::health::{HealthCheckEndpoint, HealthCheckRegistry, HealthCheckSpec, StartupEndpoint};
 use crate::memory_cache::{CacheOptions, MemoryCache};
 use crate::metrics::{HttpMetrics, MetricsEndpoint, MetricsMiddleware};
 use crate::pipeline::MiddlewarePipeline;
@@ -38,7 +38,7 @@ use webx_core::DispatchRuntime;
 use webx_openapi::{generate_openapi_spec, APIUI_HTML};
 use webx_spa::{EmbeddedAssets, SpaMiddleware, SpaSource};
 
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -159,6 +159,11 @@ pub struct Host {
     direct_dispatch_enabled: bool,
     /// Listener-level transport backends started with the host (2.9).
     http_transports: Vec<Arc<dyn webx_engine::IHttpTransport>>,
+    /// Health/readiness registry shared with the probe endpoints.
+    health_registry: Arc<HealthCheckRegistry>,
+    /// Set once startup completed (hosted services started, startup stable).
+    /// Drives `/health/startup`; once true it never reverts.
+    startup_completed: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1737,6 +1742,13 @@ impl HostBuilder {
         let provider = svc
             .build_with(provider_options)
             .map_err(build_provider_error)?;
+        let deployment_violations =
+            crate::deployment::validate_deployment_adapters(&provider, &options);
+        if !deployment_violations.is_empty() {
+            return Err(Error::di(crate::config_validation::format_violations(
+                &deployment_violations,
+            )));
+        }
         builder.assemble(
             provider,
             handler_cache,
@@ -1776,6 +1788,13 @@ impl HostBuilder {
             .build_async_with(provider_options)
             .await
             .map_err(build_provider_error)?;
+        let deployment_violations =
+            crate::deployment::validate_deployment_adapters(&provider, &options);
+        if !deployment_violations.is_empty() {
+            return Err(Error::di(crate::config_validation::format_violations(
+                &deployment_violations,
+            )));
+        }
         builder.assemble(
             provider,
             handler_cache,
@@ -2222,6 +2241,10 @@ impl HostBuilder {
             DispatchRuntime::new(Arc::clone(&provider), handler_cache)
                 .with_localizer(Arc::clone(&localizer)),
         );
+
+        // Set once startup completes; drives `/health/startup`. The flag is
+        // created before the router so the startup endpoint can hold a clone.
+        let startup_completed = Arc::new(AtomicBool::new(false));
 
         // Upload spooling and body limits come from the same merged config.
         // Multipart parsing passes `spool_dir` explicitly, so no process-wide
@@ -3031,6 +3054,17 @@ impl HostBuilder {
             Arc::new(webx_engine::EndpointTarget::new(ready_endpoint)),
         )?;
 
+        // /health/startup: startup probe (503 until hosted services started and
+        // startup stable; 200 afterwards, never reverting). Independent of
+        // liveness/readiness.
+        let startup_endpoint: Arc<dyn IEndpoint> =
+            Arc::new(StartupEndpoint::new(Arc::clone(&startup_completed)));
+        engine_router.try_insert(
+            HttpMethod::Get,
+            "/health/startup",
+            Arc::new(webx_engine::EndpointTarget::new(startup_endpoint)),
+        )?;
+
         // Admission counters: updated by the engine's accept loop, rendered by
         // `/metrics` when enabled.
         let admission_stats = Arc::new(webx_engine::shared::AdmissionStats::default());
@@ -3078,6 +3112,15 @@ impl HostBuilder {
                     "disabled (no origins configured)"
                 } else {
                     "enabled"
+                }
+            );
+            tracing::info!(
+                "    Deploy:   {} ({})",
+                options.deployment.mode.as_str(),
+                if options.deployment.is_multi_replica() {
+                    "multi-replica"
+                } else {
+                    "single replica"
                 }
             );
             if let Some(source) = spa_source.as_ref() {
@@ -3169,6 +3212,8 @@ impl HostBuilder {
             state: AtomicU8::new(HostState::Built.load()),
             direct_dispatch_enabled,
             http_transports: self.http_transports,
+            health_registry: self.health_registry,
+            startup_completed,
         })
     }
 
@@ -3315,6 +3360,25 @@ impl Host {
 
     pub fn options(&self) -> &AppOptions {
         &self.options
+    }
+
+    /// Health/readiness registry shared with the probe endpoints.
+    pub fn health_registry(&self) -> &Arc<HealthCheckRegistry> {
+        &self.health_registry
+    }
+
+    /// Whether the host has entered graceful shutdown (draining).
+    ///
+    /// While draining, `/health/ready` and `/health` answer `503` regardless of
+    /// contributor verdicts.
+    pub fn is_draining(&self) -> bool {
+        self.health_registry.is_draining()
+    }
+
+    /// Whether host startup has completed (hosted services started, startup
+    /// stable). Drives `/health/startup`; once `true` it never reverts.
+    pub fn is_startup_completed(&self) -> bool {
+        self.startup_completed.load(Ordering::Acquire)
     }
 
     /// Root DI container for this host instance.
@@ -3515,15 +3579,27 @@ impl Host {
             return Err(err);
         }
 
+        // Hosted services are up and startup contributors are stable: the
+        // startup probe turns 200 here and never reverts for the process life.
+        self.startup_completed.store(true, Ordering::Release);
+
         install_shutdown_handler(Arc::clone(&self.shutdown), self.shutdown_token.clone());
         let signal_listener =
             spawn_async_shutdown_listener(Arc::clone(&self.shutdown), self.shutdown_token.clone());
         let hosted_watcher = self.spawn_hosted_shutdown_watcher();
 
         let engine_for_shutdown = (*self.engine).clone();
+        let registry_for_shutdown = Arc::clone(&self.health_registry);
+        let pre_stop_delay = Duration::from_millis(self.options.deployment.pre_stop_delay_ms);
         let mut host_shutdown = self.shutdown.subscribe();
         let shutdown_bridge = tokio::spawn(async move {
             if host_shutdown.wait_for(|value| *value).await.is_ok() {
+                // Drain phase: refuse new traffic (readiness 503) before the
+                // listener stops, then honour the configured pre-stop delay.
+                registry_for_shutdown.set_draining(true);
+                if !pre_stop_delay.is_zero() {
+                    tokio::time::sleep(pre_stop_delay).await;
+                }
                 engine_for_shutdown.trigger_shutdown();
             }
         });
@@ -3578,9 +3654,44 @@ impl Host {
             transport_tasks.push((task, stop_budget, label));
         }
 
-        let run_result = webx_engine::Server::new(Arc::clone(&shared))
-            .run_listeners(engine_listeners)
-            .await;
+        let shutdown_timeout = self.options.deployment.shutdown_timeout_ms;
+        let mut listeners_task = tokio::spawn(async move {
+            webx_engine::Server::new(Arc::clone(&shared))
+                .run_listeners(engine_listeners)
+                .await
+        });
+
+        let run_result = if shutdown_timeout > 0 {
+            match tokio::time::timeout(Duration::from_millis(shutdown_timeout), &mut listeners_task)
+                .await
+            {
+                Ok(joined) => joined.unwrap_or_else(|join_error| {
+                    tracing::error!(%join_error, "host: listeners task panicked while stopping");
+                    Err(webx_core::error::Error::internal(
+                        "listeners task panicked".to_string(),
+                    ))
+                }),
+                Err(_) => {
+                    // Hard ceiling: the drain + hosted-stop sequence refused to
+                    // finish within `ShutdownTimeoutMs`. Abandon pending
+                    // connections so the process can release its resources.
+                    tracing::warn!(
+                        timeout_ms = shutdown_timeout,
+                        "host: shutdown hard cutoff reached; forcing immediate shutdown"
+                    );
+                    self.engine.trigger_immediate_shutdown();
+                    let _ = tokio::time::timeout(Duration::from_millis(50), listeners_task).await;
+                    Ok(())
+                }
+            }
+        } else {
+            listeners_task.await.unwrap_or_else(|join_error| {
+                tracing::error!(%join_error, "host: listeners task panicked");
+                Err(webx_core::error::Error::internal(
+                    "listeners task panicked".to_string(),
+                ))
+            })
+        };
 
         // The shared shutdown signal stops transports; wait for their graceful
         // close, then abort a backend that refuses to stop within its own budget.
@@ -3612,7 +3723,25 @@ impl Host {
             }
         }
 
-        self.stop_hosted_services_once().await;
+        // Stop hosted services under the overall shutdown hard cutoff when one
+        // is configured; the engine drain and stream budgets already bound the
+        // connection phase. A cutoff expiry abandons a service that refuses to
+        // stop so the process can release its resources.
+        if shutdown_timeout > 0 {
+            let stop = self.stop_hosted_services_once();
+            if tokio::time::timeout(Duration::from_millis(shutdown_timeout), stop)
+                .await
+                .is_err()
+            {
+                tracing::warn!(
+                    timeout_ms = shutdown_timeout,
+                    "host: hosted services did not stop within the shutdown hard cutoff"
+                );
+                self.engine.trigger_immediate_shutdown();
+            }
+        } else {
+            self.stop_hosted_services_once().await;
+        }
         shutdown_bridge.abort();
         engine_to_host_shutdown.abort();
         hosted_watcher.abort();

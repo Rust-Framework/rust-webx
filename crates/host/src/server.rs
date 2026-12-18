@@ -267,6 +267,10 @@ pub struct HostBuilder {
     turn_config: Option<webx_core::realtime::TurnRestConfig>,
     /// Optional per-path scheme allow-lists; first matching prefix wins.
     auth_route_policies: Vec<(String, Vec<&'static str>)>,
+    /// Required audiences/scopes per route-group prefix (W-04 resource server).
+    route_access_policies: Vec<(String, crate::resource_access::RouteAccessPolicy)>,
+    /// Revocation listeners registered through `add_revocation_listener`.
+    revocation_listeners: Vec<Arc<dyn webx_core::security::IRevocationListener>>,
     /// Explicit JWT verification settings; `None` derives them from `Jwt`.
     jwt_validation: Option<JwtValidation>,
     /// Double-submit CSRF protection for cookie-authenticated requests.
@@ -414,6 +418,8 @@ impl HostBuilder {
             clock: None,
             turn_config: None,
             auth_route_policies: Vec::new(),
+            route_access_policies: Vec::new(),
+            revocation_listeners: Vec::new(),
             jwt_validation: None,
             csrf: None,
             localization: None,
@@ -1316,6 +1322,46 @@ impl HostBuilder {
     {
         self.auth_route_policies
             .push((path_prefix.into(), schemes.into_iter().collect()));
+        self
+    }
+
+    /// Declare required audiences and scopes for every route under `path_prefix`.
+    ///
+    /// Audiences are any-of; scopes are all-of. Unauthenticated requests on a
+    /// protected prefix get `401 invalid_token`; authenticated principals
+    /// missing a requirement get `403 insufficient_scope`. Routes with no
+    /// declared policy keep their previous behaviour.
+    ///
+    /// ```ignore
+    /// Host::builder()
+    ///     .use_authentication()
+    ///     .use_route_access(
+    ///         "/admin",
+    ///         RouteAccessPolicy::new()
+    ///             .with_audiences(["admin-api"])
+    ///             .with_scopes(["admin.read"]),
+    ///     )
+    ///     .build();
+    /// ```
+    pub fn use_route_access(
+        mut self,
+        path_prefix: impl Into<String>,
+        policy: crate::resource_access::RouteAccessPolicy,
+    ) -> Self {
+        self.route_access_policies
+            .push((path_prefix.into(), policy));
+        self
+    }
+
+    /// Register a revocation listener that receives `webx.auth.revoked` events.
+    ///
+    /// Listener failures are isolated: they never roll back the revocation or
+    /// stop the remaining listeners. With no listeners, behaviour is unchanged.
+    pub fn add_revocation_listener(
+        mut self,
+        listener: Arc<dyn webx_core::security::IRevocationListener>,
+    ) -> Self {
+        self.revocation_listeners.push(listener);
         self
     }
 
@@ -2461,7 +2507,24 @@ impl HostBuilder {
                 // Without one this stays the 1.1 verify-only behaviour. The
                 // *last* registration wins, exactly like `get` and the `use_*`
                 // contract (`use_session_store` replaces, never stacks).
-                let session_store = provider.get_all::<dyn ISessionStore>().into_iter().last();
+                let mut notifier = crate::revocation::RevocationNotifier::new();
+                for listener in self.revocation_listeners.iter().cloned() {
+                    notifier.add(listener);
+                }
+                if let Some(publisher) = self.event_publisher.clone() {
+                    notifier = notifier.with_publisher(publisher);
+                }
+                let notifier = Arc::new(notifier);
+                let session_store = provider
+                    .get_all::<dyn ISessionStore>()
+                    .into_iter()
+                    .last()
+                    .map(|store| {
+                        Arc::new(crate::revocation::RevocationNotifyingSessionStore::new(
+                            store,
+                            Arc::clone(&notifier),
+                        )) as Arc<dyn ISessionStore>
+                    });
                 match &session_store {
                     Some(_) => tracing::debug!(
                         "[Host] JWT revocation enabled (a dyn ISessionStore is registered)"
@@ -2482,7 +2545,8 @@ impl HostBuilder {
 
         if !auth_schemes.is_empty() {
             let mut middleware = AuthenticationMiddleware::new(auth_schemes)
-                .with_route_policies(self.auth_route_policies.clone());
+                .with_route_policies(self.auth_route_policies.clone())
+                .with_access_policies(self.route_access_policies.clone());
             // Like `get`, the last `IMeter` registration is the effective one
             // (`use_meter` replaces; the default fallback is `try_add_*`).
             if let Some(meter) = provider.get_all::<dyn IMeter>().into_iter().last() {

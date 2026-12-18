@@ -45,6 +45,7 @@ mod client_credentials;
 mod once;
 mod password;
 mod refresh;
+mod revocation;
 mod session;
 mod session_repo;
 mod tokens;
@@ -55,6 +56,10 @@ pub use password::IPasswordHasher;
 pub use refresh::{
     IRefreshTokenStore, InMemoryRefreshTokenStore, RefreshRotation, RefreshTokenRecord,
     RefreshTokenStatus,
+};
+pub use revocation::{
+    revocation_reason, IRevocationListener, RevocationEvent, REVOCATION_EVENT_NAME,
+    REVOCATION_SCHEMA_VERSION,
 };
 pub use session::{ISessionStore, InMemorySessionStore};
 pub use session_repo::{ISessionRepository, InMemorySessionRepository, SessionRecord};

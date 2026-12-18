@@ -73,6 +73,18 @@ pub trait IClaims: Send + Sync {
     fn jti(&self) -> Option<&str> {
         self.claims().get("jti").map(String::as_str)
     }
+
+    /// OAuth 2.0 scopes carried by the token. Defaults to empty for claim types
+    /// that do not model scopes; JWT claims populate this from the scope claim.
+    fn scopes(&self) -> &[String] {
+        &[]
+    }
+
+    /// Audiences (`aud` claim) carried by the token. Defaults to empty for claim
+    /// types that do not model audiences; JWT claims populate this from `aud`.
+    fn audiences(&self) -> &[String] {
+        &[]
+    }
 }
 
 impl Clone for Box<dyn IClaims> {

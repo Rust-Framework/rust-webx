@@ -43,6 +43,8 @@ pub mod realtime_fanout;
 pub mod refresh;
 pub mod request_id;
 pub mod request_tracing;
+pub mod resource_access;
+pub mod revocation;
 pub mod router;
 pub mod secret_protector;
 pub mod security_headers;

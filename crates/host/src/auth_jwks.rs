@@ -15,6 +15,7 @@
 //!   whose curve is not P-256 are skipped instead of weakening verification.
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -468,6 +469,39 @@ struct CachedJwks {
     expires_at: Instant,
 }
 
+/// Low-cardinality JWKS resolver counters.
+///
+/// No `kid`, `issuer` or other per-token value is used as a label: those would
+/// be unbounded high-cardinality inputs. The snapshot only carries fixed
+/// outcome categories.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct JwksMetricsSnapshot {
+    /// Lookups that did not match a cached key and entered the refresh path.
+    pub unknown_kid_total: usize,
+    /// Successful upstream JWKS document refreshes.
+    pub forced_refresh_total: usize,
+    /// Unknown-`kid` lookups rejected by the cooldown gate.
+    pub cooldown_rejected_total: usize,
+}
+
+/// Internal counters behind the snapshot.
+#[derive(Debug, Default)]
+struct JwksMetrics {
+    unknown_kid: AtomicUsize,
+    forced_refresh: AtomicUsize,
+    cooldown_rejected: AtomicUsize,
+}
+
+impl JwksMetrics {
+    fn snapshot(&self) -> JwksMetricsSnapshot {
+        JwksMetricsSnapshot {
+            unknown_kid_total: self.unknown_kid.load(Ordering::Relaxed),
+            forced_refresh_total: self.forced_refresh.load(Ordering::Relaxed),
+            cooldown_rejected_total: self.cooldown_rejected.load(Ordering::Relaxed),
+        }
+    }
+}
+
 /// Caching, single-flight JWKS resolver.
 pub struct JwksResolver {
     fetcher: Arc<dyn IJwksFetcher>,
@@ -483,6 +517,7 @@ pub struct JwksResolver {
     last_unknown_kid_refresh: std::sync::Mutex<Option<Instant>>,
     /// Minimum spacing between two unknown-`kid` refreshes.
     min_refresh_interval: Duration,
+    metrics: Arc<JwksMetrics>,
 }
 
 /// Default spacing between two unknown-`kid` JWKS refreshes.
@@ -499,7 +534,14 @@ impl JwksResolver {
             refresh: tokio::sync::Mutex::new(()),
             last_unknown_kid_refresh: std::sync::Mutex::new(None),
             min_refresh_interval: DEFAULT_JWKS_MIN_REFRESH_INTERVAL,
+            metrics: Arc::new(JwksMetrics::default()),
         }
+    }
+
+    /// Snapshot the low-cardinality counters (unknown kid / forced refresh /
+    /// cooldown rejection).
+    pub fn metrics_snapshot(&self) -> JwksMetricsSnapshot {
+        self.metrics.snapshot()
     }
 
     /// Set the minimum spacing between unknown-`kid` refreshes (`0` disables).
@@ -575,6 +617,7 @@ impl JwksResolver {
             keys,
             expires_at: Instant::now() + self.ttl,
         });
+        self.metrics.forced_refresh.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 }
@@ -585,6 +628,7 @@ impl IJwtKeyResolver for JwksResolver {
         if let Some(key) = self.lookup(kid, alg) {
             return Ok(key);
         }
+        self.metrics.unknown_kid.fetch_add(1, Ordering::Relaxed);
         // Single-flight: concurrent requests for an unknown kid share one
         // fetch instead of stampeding the identity provider.
         let _guard = self.refresh.lock().await;
@@ -607,6 +651,9 @@ impl IJwtKeyResolver for JwksResolver {
             let now = Instant::now();
             if let Some(previous) = *last {
                 if now.duration_since(previous) < self.min_refresh_interval {
+                    self.metrics
+                        .cooldown_rejected
+                        .fetch_add(1, Ordering::Relaxed);
                     return Err(Error::unauthorized(format!(
                         "unknown JWKS key id '{kid}' for {alg:?}"
                     )));

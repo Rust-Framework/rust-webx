@@ -2,6 +2,7 @@
 
 mod test_utils;
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -14,7 +15,7 @@ use webx_core::config::{JwtAlgorithm, JwtJwksSection};
 use webx_core::error::{Error, Result};
 use webx_core::mode::AppMode;
 use webx_host::auth_jwks::{
-    IJwksFetcher, IJwtKeyResolver, JwkSet, JwksHealthCheck, JwksResolver, StaticKeyResolver,
+    IJwksFetcher, IJwtKeyResolver, Jwk, JwkSet, JwksHealthCheck, JwksResolver, StaticKeyResolver,
 };
 use webx_host::auth_jwt::{JwtAuth, JwtValidation};
 use webx_host::health::IHealthCheck;
@@ -328,4 +329,113 @@ async fn unknown_kid_refresh_is_rate_limited() {
     // A known kid still resolves from the refreshed cache without fetching.
     assert!(resolver.resolve(KID, Algorithm::ES256).await.is_ok());
     assert_eq!(fetcher.calls.load(Ordering::SeqCst), 2);
+}
+
+/// Build a one-key ES256 JWK set for `kid` from an SPKI public PEM.
+fn jwk_set(kid: &str, public_pem: &str) -> JwkSet {
+    let jwk = Jwk::from_public_key_pem(JwtAlgorithm::Es256, kid, public_pem.as_bytes())
+        .expect("public JWK");
+    JwkSet { keys: vec![jwk] }
+}
+
+#[tokio::test]
+async fn resolver_follows_key_rotation_to_the_new_kid() {
+    let (_old_private, old_public) = key_pair();
+    let (_new_private, new_public) = key_pair();
+
+    let fetcher = Arc::new(RotatingFetcher {
+        calls: AtomicUsize::new(0),
+        documents: VecDeque::from([jwk_set("kid-1", &old_public), jwk_set("kid-2", &new_public)]),
+    });
+    let resolver = JwksResolver::new(fetcher.clone(), Duration::from_secs(60), 8);
+
+    // The first document verifies the retired key.
+    resolver
+        .resolve("kid-1", Algorithm::ES256)
+        .await
+        .expect("old kid resolves");
+    assert_eq!(fetcher.calls.load(Ordering::SeqCst), 1);
+
+    // After rotation the new kid triggers one refresh, then verifies against it.
+    resolver
+        .resolve("kid-2", Algorithm::ES256)
+        .await
+        .expect("new kid resolves after refresh");
+    assert_eq!(fetcher.calls.load(Ordering::SeqCst), 2);
+
+    let snapshot = resolver.metrics_snapshot();
+    assert!(
+        snapshot.forced_refresh_total >= 1,
+        "the refresh was counted"
+    );
+    assert!(
+        snapshot.unknown_kid_total >= 1,
+        "the rotated kid was counted"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_unknown_kids_share_one_refresh_and_cooldown_limits() {
+    let (_private, public) = key_pair();
+    let fetcher = Arc::new(FakeFetcher {
+        calls: AtomicUsize::new(0),
+        document: es256_jwk_document(&public),
+        fail: false,
+    });
+    let resolver = Arc::new(
+        JwksResolver::new(fetcher.clone(), Duration::from_secs(60), 8)
+            .with_min_refresh_interval(Duration::from_secs(60)),
+    );
+
+    // Prime the cold cache: a cold resolver is allowed to fetch once.
+    resolver
+        .resolve(KID, Algorithm::ES256)
+        .await
+        .expect("prime the cache");
+
+    // 16 concurrent unknown kids: the singleflight refresh runs once, the
+    // remaining waiters are rejected by the cooldown gate instead of reaching
+    // the identity provider.
+    let mut tasks = Vec::new();
+    for index in 0..16 {
+        let resolver = Arc::clone(&resolver);
+        tasks.push(tokio::spawn(async move {
+            let kid = format!("unknown-{index}");
+            resolver.resolve(&kid, Algorithm::ES256).await
+        }));
+    }
+    for task in tasks {
+        let _ = task.await;
+    }
+
+    let calls = fetcher.calls.load(Ordering::SeqCst);
+    assert!(
+        calls <= 2,
+        "unknown kids must not stampede the IdP: {calls} fetches"
+    );
+
+    let snapshot = resolver.metrics_snapshot();
+    assert!(snapshot.unknown_kid_total >= 1);
+    assert!(
+        snapshot.cooldown_rejected_total >= 1,
+        "cooldown rejections are counted"
+    );
+}
+
+/// A fetcher that answers one queued document per call, in order.
+struct RotatingFetcher {
+    calls: AtomicUsize,
+    documents: VecDeque<JwkSet>,
+}
+
+#[async_trait::async_trait]
+impl IJwksFetcher for RotatingFetcher {
+    async fn fetch(&self) -> Result<JwkSet> {
+        let index = self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(self
+            .documents
+            .get(index)
+            .cloned()
+            .expect("exactly the scripted number of JWKS fetches"))
+    }
 }

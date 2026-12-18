@@ -118,8 +118,54 @@ pub struct JwtClaims {
     permissions: Vec<String>,
     /// OAuth 2.0 scopes extracted from the configured scope claim.
     scopes: Vec<String>,
+    /// Audiences (`aud` claim) carried by the token; normalized to a list.
+    audiences: Vec<String>,
     /// Pre-flattened raw claims map for the `claims()` method.
     raw: HashMap<String, String>,
+}
+
+/// `aud` claim accepts both a single string and a JSON array (RFC 7519 §4.1.3).
+#[derive(Debug, Default, Serialize)]
+struct AudienceClaim(Vec<String>);
+
+impl AudienceClaim {
+    fn from_value(value: Option<&serde_json::Value>) -> Vec<String> {
+        let mut audiences = Vec::new();
+        if let Some(value) = value {
+            match value {
+                serde_json::Value::String(text) => {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        audiences.push(trimmed.to_string());
+                    }
+                }
+                serde_json::Value::Array(items) => {
+                    for item in items {
+                        if let Some(text) = item.as_str() {
+                            let trimmed = text.trim();
+                            if !trimmed.is_empty() && !audiences.iter().any(|seen| seen == trimmed)
+                            {
+                                audiences.push(trimmed.to_string());
+                            }
+                        }
+                    }
+                }
+                // Any other JSON type carries no audience values.
+                _ => {}
+            }
+        }
+        audiences
+    }
+}
+
+impl<'de> Deserialize<'de> for AudienceClaim {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        Ok(Self(AudienceClaim::from_value(Some(&value))))
+    }
 }
 
 /// Intermediate deserialization target. After deserialization we convert
@@ -132,6 +178,8 @@ struct RawClaims {
     roles: Vec<String>,
     #[serde(default)]
     permissions: Vec<String>,
+    #[serde(default, rename = "aud")]
+    audience: AudienceClaim,
     #[serde(flatten)]
     extra: HashMap<String, serde_json::Value>,
 }
@@ -147,6 +195,7 @@ impl JwtClaims {
             roles: Vec::new(),
             permissions: Vec::new(),
             scopes: Vec::new(),
+            audiences: Vec::new(),
             raw,
         }
     }
@@ -157,6 +206,24 @@ impl JwtClaims {
     /// token it accepts, so authenticated claims always carry them.
     pub fn scopes(&self) -> &[String] {
         &self.scopes
+    }
+
+    /// The audiences (`aud` claim) carried by the token, normalized to a list.
+    pub fn audiences(&self) -> &[String] {
+        &self.audiences
+    }
+
+    /// Test-only constructor carrying explicit scopes and audiences.
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        subject: impl Into<String>,
+        scopes: &[&str],
+        audiences: &[&str],
+    ) -> Self {
+        let mut claims = Self::new(subject);
+        claims.scopes = scopes.iter().map(|s| s.to_string()).collect();
+        claims.audiences = audiences.iter().map(|s| s.to_string()).collect();
+        claims
     }
 
     /// Read scopes out of a decoded scope claim value.
@@ -230,11 +297,25 @@ impl From<RawClaims> for JwtClaims {
                 }
             }
         }
+        // `aud` is a named field, so it must be copied into the raw map by hand
+        // to preserve the introspection claim view (single value stays a string).
+        match rc.audience.0.as_slice() {
+            [single] => {
+                raw.insert("aud".to_string(), single.clone());
+            }
+            many if !many.is_empty() => {
+                if let Ok(array) = serde_json::to_string(many) {
+                    raw.insert("aud".to_string(), array);
+                }
+            }
+            _ => {}
+        }
         Self {
             sub: rc.sub,
             roles: rc.roles,
             permissions: rc.permissions,
             scopes: Vec::new(),
+            audiences: rc.audience.0,
             raw,
         }
     }
@@ -253,6 +334,14 @@ impl IClaims for JwtClaims {
         &self.permissions
     }
 
+    fn scopes(&self) -> &[String] {
+        &self.scopes
+    }
+
+    fn audiences(&self) -> &[String] {
+        &self.audiences
+    }
+
     fn claims(&self) -> &HashMap<String, String> {
         &self.raw
     }
@@ -263,6 +352,7 @@ impl IClaims for JwtClaims {
             roles: self.roles.clone(),
             permissions: self.permissions.clone(),
             scopes: self.scopes.clone(),
+            audiences: self.audiences.clone(),
             raw: self.raw.clone(),
         })
     }

@@ -522,6 +522,8 @@ pub struct AuthenticationMiddleware {
     schemes: Vec<Arc<dyn IAuthenticationScheme>>,
     metrics: Option<AuthMetrics>,
     route_policies: Vec<(String, Vec<&'static str>)>,
+    /// Required audiences/scopes per path prefix (W-04 resource-server policy).
+    access_policies: Vec<(String, crate::resource_access::RouteAccessPolicy)>,
 }
 
 impl AuthenticationMiddleware {
@@ -531,6 +533,7 @@ impl AuthenticationMiddleware {
             schemes,
             metrics: None,
             route_policies: Vec::new(),
+            access_policies: Vec::new(),
         }
     }
 
@@ -541,6 +544,15 @@ impl AuthenticationMiddleware {
     /// itself — protected routes still enforce `#[authorize]`/identity.
     pub fn with_route_policies(mut self, policies: Vec<(String, Vec<&'static str>)>) -> Self {
         self.route_policies = policies;
+        self
+    }
+
+    /// Attach route-group audience/scope access policies (additive).
+    pub fn with_access_policies(
+        mut self,
+        policies: Vec<(String, crate::resource_access::RouteAccessPolicy)>,
+    ) -> Self {
+        self.access_policies = policies;
         self
     }
 
@@ -555,6 +567,44 @@ impl AuthenticationMiddleware {
                         .is_some_and(|rest| rest.starts_with('/'))
             })
             .map(|(_, names)| names.as_slice())
+    }
+
+    /// Resource-server gate for the matched route prefix.
+    ///
+    /// Returns [`ControlFlow::Break`] when the request fails the policy
+    /// (401 invalid_token / 403 insufficient_scope), otherwise `Continue`.
+    /// Routes with no access policy keep their exact previous behaviour.
+    async fn gate_access(&self, ctx: &mut dyn IHttpContext) -> Result<ControlFlow<()>> {
+        let path = ctx.request().path();
+        let Some(policy) = self
+            .access_policies
+            .iter()
+            .find(|(prefix, _)| crate::resource_access::prefix_matches(prefix, path))
+            .map(|(_, policy)| policy)
+        else {
+            return Ok(ControlFlow::Continue(()));
+        };
+
+        let verdict = crate::resource_access::evaluate(policy, ctx.claims());
+        match verdict {
+            crate::resource_access::AccessVerdict::Allow => Ok(ControlFlow::Continue(())),
+            crate::resource_access::AccessVerdict::Unauthorized => {
+                crate::resource_access::write_unauthorized(ctx, "authentication required").await;
+                Ok(ControlFlow::Break(()))
+            }
+            crate::resource_access::AccessVerdict::Forbidden {
+                missing_scopes,
+                missing_audiences,
+            } => {
+                crate::resource_access::write_insufficient_scope(
+                    ctx,
+                    &missing_scopes,
+                    &missing_audiences,
+                )
+                .await;
+                Ok(ControlFlow::Break(()))
+            }
+        }
     }
 
     /// Attach auth metrics (`auth.requests` / `auth.duration`).
@@ -677,7 +727,7 @@ impl IMiddleware for AuthenticationMiddleware {
                         return Err(error);
                     }
                 }
-                return Ok(ControlFlow::Continue(()));
+                return self.gate_access(ctx).await;
             }
             if let Some(metrics) = &self.metrics {
                 metrics.record_no_scheme(started.elapsed());
@@ -685,7 +735,7 @@ impl IMiddleware for AuthenticationMiddleware {
             let span = tracing::Span::current();
             span.record("scheme", "none");
             span.record("outcome", AuthOutcome::Anonymous.as_str());
-            Ok(ControlFlow::Continue(()))
+            self.gate_access(ctx).await
         }
         .instrument(span)
         .await

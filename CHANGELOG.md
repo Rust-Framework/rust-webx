@@ -3,6 +3,88 @@
 All notable changes to **rust-webx** are documented in this file.
 
 
+## [Unreleased] — 协调平面：限流 / 原子预算 / fencing / 选主 / SingleFlight（W-08 / W-09）
+
+### English
+
+**Coordination plane: distributed rate limiting, atomic budget store, fenced leases,
+leader-elected hosted service and singleflight (additive, default-off).**
+
+- **W-08 Redis rate limiter.** `RedisRateLimiter` implements the core cost-aware ports over the
+  shared `RedisConnection`: token bucket and sliding window, weighted `check_cost`, and a quota
+  snapshot (`limit` / `remaining` / `retry-after` / `reset-after`) from `check_quota`. Scripts
+  read time from Redis `TIME` (no caller-clock drift) and keys carry cluster hash tags
+  (`{prefix:rl:<key>}`). Backend failures follow the configured `RateLimitFailureMode`:
+  `FailClosed` (default, deny), `FailOpen` (allow), or `DegradeLocal` (optional process-local
+  fallback; missing fallback fails closed). `IRateLimitRuleSource` + `RateLimitRuleRegistry`
+  serve per-tenant limits with hot-reloadable overrides. Metrics use the fixed `outcome` label
+  only. The existing `IRateLimiter` signature is unchanged; `ICostRateLimiter` default methods
+  delegate to it.
+- **W-08 atomic budget store.** `IAtomicBudgetStore` owns reserve → settle / release with an
+  idempotency key (`lease_id`) and TTL reclaim. Repeated reserve/settle/release are idempotent and
+  never double-charge; expired leases are reclaimed lazily (in-memory) or by key TTL (Redis).
+  `BudgetError` classifies `Exceeded` (429) / `Unavailable` (503) / `Invalid` (400).
+  `InMemoryBudgetStore` is process-local; `RedisBudgetStore` runs one shared Lua script for every
+  operation, with per-subject hot-updatable limits. Conservative accounting: an expired lease's
+  estimate stays charged until settle/release.
+- **W-09 fenced lease.** New `IFencedLock` / `FencedLease` port (the existing `IAdvisoryLock` and
+  `AdvisoryLease` stay untouched). The fencing token is strictly monotonic per key, even after an
+  expired lease is taken over; renew/release compare the opaque token, so a stale holder cannot
+  extend or free the new owner's lock. `InMemoryFencedLock` and `RedisFencedLock` implement the
+  same port. Conditional writes compare the token (`WHERE fencing < :token`) to reject a stale
+  holder.
+- **W-09 leader-elected hosted service.** `HostBuilder::add_leader_elected_service(service, lock,
+  key, owner, ttl)` wraps a regular `BackgroundService` so it runs only on the elected leader.
+  The lease is renewed at `ttl / 3`; a renewal failure stops the inner service immediately.
+  Followers stay idle and contribute no readiness contributor, keeping the `/health/ready`
+  contract unchanged; failover converges within `2 × TTL`.
+- **W-09 singleflight.** `ISingleFlight` coalesces concurrent identical work into one in-flight
+  producer. Failures are not cached; completed flights are not memoized; cancellation does not
+  poison the slot. `InMemorySingleFlight` coalesces in-process; `RedisSingleFlight` layers a
+  shared advisory lock over the local singleflight for mutual-exclusion dedupe across instances.
+  It does not replicate results cross-node; under a partition the degraded path may run the factory
+  more than once, so factories must be idempotent (at-least-once contract).
+- **Compatibility.** No new third-party dependency and no new transport. Existing public structs
+  gained no fields, existing public enums gained no variants, and the default runtime path keeps
+  its exact previous behaviour. Redis live integration tests are gated behind `WEBX_REDIS_URL` and
+  were not run against a real Redis in this iteration. See `docs/design/coordination-plane.md`.
+
+### 简体中文
+
+**协调平面：分布式限流、原子预算存储、fencing 租约、选主托管服务与 SingleFlight（全部加性、默认关闭）。**
+
+- **W-08 Redis 限流器。** `RedisRateLimiter` 基于共享 `RedisConnection` 实现核心加权端口：
+  令牌桶与滑动窗口、`check_cost` 加权检查，以及 `check_quota` 返回的配额快照（limit /
+  remaining / retry-after / reset-after）。脚本内用 Redis `TIME` 取服务端时间（避免调用方
+  时钟漂移），键带集群 hash tag（`{prefix:rl:<key>}`）。后端故障按 `RateLimitFailureMode`
+  处理：`FailClosed`（默认，拒绝）、`FailOpen`（放行）、`DegradeLocal`（可选进程内回退；
+  未注入回退时 fail-closed）。`IRateLimitRuleSource` + `RateLimitRuleRegistry` 提供按租户
+  限额与热更新覆盖。指标只挂固定 `outcome` 标签。既有 `IRateLimiter` 签名未改；
+  `ICostRateLimiter` 默认方法委托旧 `check`。
+- **W-08 原子预算存储。** `IAtomicBudgetStore` 覆盖 reserve → settle / release 生命周期，
+  带幂等键（`lease_id`）与 TTL 回收。重复 reserve/settle/release 幂等且不重复扣费；过期
+  lease 在进程内惰性回收、在 Redis 侧按键 TTL 回收。`BudgetError` 区分 `Exceeded`（429）/
+  `Unavailable`（503）/ `Invalid`（400）。`InMemoryBudgetStore` 为进程内实现；
+  `RedisBudgetStore` 一份 Lua 脚本处理全部操作，支持按 subject 热更新限额。保守会计口径：
+  过期 lease 的估算额保留至 settle/release 对账。
+- **W-09 fencing 租约。** 新增 `IFencedLock` / `FencedLease` 端口（既有 `IAdvisoryLock`
+  与 `AdvisoryLease` 保持不动）。fencing token 按 key 严格单调递增，即使旧 lease 过期后
+  被接管；renew/release 比对不透明 token，旧持有者不能延长或释放新持有者的锁。
+  `InMemoryFencedLock` 与 `RedisFencedLock` 实现同一端口。条件写比较 token（
+  `WHERE fencing < :token`）拒绝过期持有者。
+- **W-09 选主托管服务。** `HostBuilder::add_leader_elected_service(service, lock, key, owner,
+  ttl)` 包装普通 `BackgroundService`，仅在当选 leader 上运行。租约按 `ttl / 3` 续期；续约
+  失败立即停止内层服务。follower 空闲且不注册 readiness contributor，`/health/ready`
+  契约保持不变；主备切换在 `2 × TTL` 内收敛。
+- **W-09 SingleFlight。** `ISingleFlight` 把并发的相同工作合并到一个在飞生产者。失败不
+  缓存；完成后不做结果记忆化；取消不毒化槽位。`InMemorySingleFlight` 进程内合并；
+  `RedisSingleFlight` 在本地 singleflight 之上叠加共享咨询锁，做跨实例互斥去重。它不跨
+  节点复制结果；分区下降级路径可能重复执行 factory，因此 factory 必须幂等（at-least-once
+  约定）。
+- **兼容性。** 未新增第三方依赖、未引入新传输。既有公开 struct 未加字段、既有公开 enum
+  未加变体，默认运行路径行为完全不变。Redis 活集成测试由 `WEBX_REDIS_URL` 门控，本迭代
+  未连真实 Redis 运行。详见 `docs/design/coordination-plane.md`。
+
 ## [Unreleased] — 资源服务器与生产化 PDP（W-04 / W-05）
 
 ### English

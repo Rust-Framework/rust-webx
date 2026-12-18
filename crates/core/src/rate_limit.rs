@@ -325,6 +325,222 @@ impl RateLimitPolicy {
     }
 }
 
+// ---------------------------------------------------------------------------
+// W-08: weighted / distributed rate-limit port extensions (additive).
+//
+// The existing [`IRateLimiter`] signature is unchanged. The traits and types
+// below add weighted costs, quota headers, fail modes and per-tenant rule
+// resolution; existing in-memory and middleware consumers keep behaving as
+// before.
+// ---------------------------------------------------------------------------
+
+use std::collections::HashMap;
+use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
+
+/// Backing algorithm for a distributed limiter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RateLimitAlgorithm {
+    /// Smooth token bucket: refills `rate_per_sec` tokens up to `burst`.
+    #[default]
+    TokenBucket,
+    /// Sliding window: at most `burst` admissions inside `window`.
+    SlidingWindow,
+}
+
+/// How the limiter behaves when the backing store (Redis) is unreachable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RateLimitFailureMode {
+    /// Deny the request on backend failure (safer for quota protection).
+    #[default]
+    FailClosed,
+    /// Allow the request on backend failure (availability over fairness).
+    FailOpen,
+    /// Fall back to the process-local limiter on backend failure; a missing
+    /// local limiter degrades to fail-closed.
+    DegradeLocal,
+}
+
+/// Per-key limits resolved by a rule source.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RateLimitLimits {
+    /// Algorithm backing the limiter for this key.
+    pub algorithm: RateLimitAlgorithm,
+    /// Token refill rate (token bucket) — admissions per second.
+    pub rate_per_sec: f64,
+    /// Burst / maximum admissions inside the window.
+    pub burst: u32,
+    /// Sliding-window length (used by [`RateLimitAlgorithm::SlidingWindow`]).
+    pub window: Duration,
+}
+
+impl Default for RateLimitLimits {
+    fn default() -> Self {
+        Self {
+            algorithm: RateLimitAlgorithm::default(),
+            rate_per_sec: 1.0,
+            burst: 10,
+            window: Duration::from_secs(60),
+        }
+    }
+}
+
+impl RateLimitLimits {
+    /// Token bucket with `rate_per_sec` refill and `burst` capacity.
+    pub fn token_bucket(rate_per_sec: f64, burst: u32) -> Self {
+        Self {
+            algorithm: RateLimitAlgorithm::TokenBucket,
+            rate_per_sec,
+            burst,
+            window: Duration::from_secs(60),
+        }
+    }
+
+    /// Sliding window of `window` admitting at most `burst` requests.
+    pub fn sliding_window(burst: u32, window: Duration) -> Self {
+        Self {
+            algorithm: RateLimitAlgorithm::SlidingWindow,
+            rate_per_sec: 0.0,
+            burst,
+            window,
+        }
+    }
+}
+
+/// Quota snapshot returned by a cost-aware check, suitable for
+/// `RateLimit-*` / `Retry-After` response headers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RateLimitQuotaDecision {
+    /// Whether the request is admitted.
+    pub allowed: bool,
+    /// Configured ceiling for the key (`0` when the adapter does not expose it).
+    pub limit: u64,
+    /// Remaining admissions after this check (`0` when unknown).
+    pub remaining: u64,
+    /// Suggested wait before retrying, seconds (`0` when unknown).
+    pub retry_after_secs: u64,
+    /// When the current window/bucket resets, seconds (`0` when unknown).
+    pub reset_after_secs: u64,
+}
+
+impl From<RateLimitDecision> for RateLimitQuotaDecision {
+    fn from(decision: RateLimitDecision) -> Self {
+        Self {
+            allowed: decision.allowed,
+            limit: 0,
+            remaining: 0,
+            retry_after_secs: decision.retry_after_secs,
+            reset_after_secs: 0,
+        }
+    }
+}
+
+impl From<RateLimitQuotaDecision> for RateLimitDecision {
+    fn from(decision: RateLimitQuotaDecision) -> Self {
+        Self {
+            allowed: decision.allowed,
+            retry_after_secs: decision.retry_after_secs,
+        }
+    }
+}
+
+/// Resolve limits and the failure mode for a rate-limit key.
+///
+/// Implementations may serve per-tenant overrides and refresh them hot; the
+/// limiter calls [`limits_for`](Self::limits_for) per check, so a cached
+/// source must stay internally consistent under concurrent updates.
+pub trait IRateLimitRuleSource: Send + Sync + 'static {
+    /// Limits applying to `key`.
+    fn limits_for(&self, key: &str) -> RateLimitLimits;
+
+    /// Backend-failure behavior for this source.
+    fn failure_mode(&self) -> RateLimitFailureMode;
+}
+
+/// Default limits plus per-key overrides, hot-reloadable behind a mutex.
+///
+/// Keys are tenant/route/client identifiers — low cardinality by construction.
+/// Do not feed request IDs or per-caller IPs into the override map.
+#[derive(Debug)]
+pub struct RateLimitRuleRegistry {
+    default: RateLimitLimits,
+    failure_mode: RateLimitFailureMode,
+    overrides: Mutex<HashMap<String, RateLimitLimits>>,
+}
+
+impl Default for RateLimitRuleRegistry {
+    fn default() -> Self {
+        Self::new(RateLimitLimits::default(), RateLimitFailureMode::default())
+    }
+}
+
+impl RateLimitRuleRegistry {
+    /// A registry with `default` limits and `failure_mode`.
+    pub fn new(default: RateLimitLimits, failure_mode: RateLimitFailureMode) -> Self {
+        Self {
+            default,
+            failure_mode,
+            overrides: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Add or replace an override for `key` (hot update).
+    pub fn set_override(&self, key: impl Into<String>, limits: RateLimitLimits) {
+        self.overrides
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key.into(), limits);
+    }
+
+    /// Remove an override, falling back to the default limits.
+    pub fn remove_override(&self, key: &str) {
+        self.overrides
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(key);
+    }
+}
+
+impl IRateLimitRuleSource for RateLimitRuleRegistry {
+    fn limits_for(&self, key: &str) -> RateLimitLimits {
+        self.overrides
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| self.default.clone())
+    }
+
+    fn failure_mode(&self) -> RateLimitFailureMode {
+        self.failure_mode
+    }
+}
+
+/// Cost-aware rate-limiter port.
+///
+/// Additive over [`IRateLimiter`]: the default methods delegate to a plain
+/// [`check`](Self::check) so existing implementations keep working. Distributed
+/// adapters (Redis) implement [`check_cost`](Self::check_cost) and
+/// [`check_quota`](Self::check_quota) for weighted admission and quota headers.
+#[async_trait::async_trait]
+pub trait ICostRateLimiter: Send + Sync + 'static {
+    /// Check one unit of cost against `key`.
+    async fn check(&self, key: &str) -> RateLimitDecision;
+
+    /// Check a weighted `cost` against `key`. The default treats every request
+    /// as cost 1.
+    async fn check_cost(&self, key: &str, cost: u32) -> RateLimitDecision {
+        let _ = cost;
+        self.check(key).await
+    }
+
+    /// Check a weighted `cost` and return a quota snapshot for headers. The
+    /// default maps the plain decision; adapters fill in `limit` / `remaining`.
+    async fn check_quota(&self, key: &str, cost: u32) -> RateLimitQuotaDecision {
+        self.check_cost(key, cost).await.into()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

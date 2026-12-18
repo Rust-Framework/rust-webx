@@ -36,23 +36,31 @@
 //! down; `/health/ready` reports the real state.
 
 mod advisory_lock;
+mod budget;
 mod cache;
 mod connection;
 mod events;
+mod fencing;
 mod health;
 mod options;
 mod presence;
+mod rate_limit;
 mod realtime;
+mod single_flight;
 mod validation;
 
 pub use advisory_lock::RedisAdvisoryLock;
+pub use budget::RedisBudgetStore;
 pub use cache::RedisCache;
 pub use connection::RedisConnection;
 pub use events::{RedisEventConsumer, RedisEventPublisher};
+pub use fencing::RedisFencedLock;
 pub use health::RedisHealthCheck;
 pub use options::{RedisEventsOptions, RedisOptions};
 pub use presence::{RedisOnlinePresence, RedisOnlinePresenceOptions};
+pub use rate_limit::RedisRateLimiter;
 pub use realtime::{RedisRealtimeEventStore, RedisRealtimeEventStoreOptions};
+pub use single_flight::RedisSingleFlight;
 
 use std::sync::Arc;
 

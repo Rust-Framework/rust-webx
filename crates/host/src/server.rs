@@ -1196,6 +1196,37 @@ impl HostBuilder {
         self
     }
 
+    /// Register a background service that only runs on the elected leader.
+    ///
+    /// The wrapped service runs only while this instance holds the fenced lease
+    /// for `key`; followers stay idle and keep contributing ready. The lease is
+    /// renewed at `ttl / 3`; a lost lease stops the inner service immediately.
+    /// `owner` is a stable instance identity (hostname + process id in
+    /// production). Non-leader instances add no readiness contributor, so the
+    /// host's `/health/ready` contract stays unchanged.
+    pub fn add_leader_elected_service<B>(
+        mut self,
+        service: Arc<B>,
+        lock: Arc<dyn webx_core::fencing::IFencedLock>,
+        key: impl Into<String>,
+        owner: impl Into<String>,
+        ttl: std::time::Duration,
+    ) -> Self
+    where
+        B: webx_core::hosted::BackgroundService + 'static,
+    {
+        use webx_core::route::ext::IServiceCollectionExt;
+        let wrapped = Arc::new(crate::leader_elected::LeaderElectedService::new(
+            service, lock, key, owner, ttl,
+        ));
+        self.service_configs.push(Box::new(move |svc, _options| {
+            svc.add_background_service(BackgroundServiceSpec::with_factory(move |_| {
+                Arc::clone(&wrapped)
+            }))
+        }));
+        self
+    }
+
     /// Replace the pre-authentication rate-limit store.
     ///
     /// The store applies to every request keyed by client IP, matching the

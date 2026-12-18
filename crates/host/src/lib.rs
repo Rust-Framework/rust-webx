@@ -28,6 +28,7 @@ pub mod endpoint;
 pub mod health;
 pub mod idempotency;
 pub mod introspection;
+pub mod leader_elected;
 pub mod login;
 pub mod memory_cache;
 pub mod metrics;

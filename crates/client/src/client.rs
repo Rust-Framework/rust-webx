@@ -489,6 +489,16 @@ impl OutboundRequest {
     pub fn is_streaming_body(&self) -> bool {
         matches!(self.body, BodySource::Stream(_))
     }
+
+    /// Replace every existing value for `name` with one `value`.
+    ///
+    /// Used by outbound wrappers that must attach a credential header
+    /// (`Authorization`) without leaving a duplicate earlier value in place.
+    pub(crate) fn set_header(&mut self, name: String, value: String) {
+        self.headers
+            .retain(|(existing, _)| !existing.eq_ignore_ascii_case(&name));
+        self.headers.push((name, value));
+    }
 }
 
 /// The port applications depend on; tests can register a mock implementation.

@@ -819,6 +819,58 @@ impl HostBuilder {
         self
     }
 
+    /// Register a named outbound client that attaches a service bearer token to
+    /// every request.
+    ///
+    /// The token is minted through the [`IClientCredentials`] port; a shared
+    /// cached, single-flight credentials client may be attached to several named
+    /// clients. The wrapper owns the `401 invalid_token` refresh retry; the
+    /// policy layer owns connect/timeout/429/5xx retries and never retries a
+    /// 401. No `HttpClientOptions` field or default registration changes:
+    /// clients registered without this method stay anonymous.
+    ///
+    /// [`IClientCredentials`]: webx_core::security::IClientCredentials
+    pub fn add_http_client_with_service_token(
+        mut self,
+        name: impl Into<String>,
+        client: webx_client::HttpClient,
+        credentials: Arc<dyn webx_core::security::IClientCredentials>,
+    ) -> Self {
+        let wrapper = webx_client::ServiceTokenHttpClient::new(
+            Arc::new(client) as Arc<dyn webx_client::IHttpClient>,
+            credentials,
+        );
+        self.http_clients.push((
+            name.into(),
+            Arc::new(wrapper) as Arc<dyn webx_client::IHttpClient>,
+        ));
+        self
+    }
+
+    /// Register a named outbound client wrapped with both a [`CallPolicy`] and
+    /// a service-token attachment.
+    ///
+    /// Layering (outermost first): token wrapper → policy client → transport.
+    /// The token wrapper owns the `401 invalid_token` refresh retry; the policy
+    /// client owns budget gate, bulkhead, breaker and bounded retry. The two
+    /// mechanisms cannot amplify each other: the policy layer does not retry a
+    /// 401, and the token wrapper does not retry connect/timeout/429/5xx.
+    pub fn add_http_client_with_policy_and_service_token(
+        mut self,
+        name: impl Into<String>,
+        client: webx_client::HttpClient,
+        policy: webx_client::CallPolicy,
+        credentials: Arc<dyn webx_core::security::IClientCredentials>,
+    ) -> Self {
+        let policy_client = Arc::new(webx_client::PolicyHttpClient::new(client, policy));
+        let wrapper = webx_client::ServiceTokenHttpClient::new(policy_client, credentials);
+        self.http_clients.push((
+            name.into(),
+            Arc::new(wrapper) as Arc<dyn webx_client::IHttpClient>,
+        ));
+        self
+    }
+
     /// Serve SPA static files from a directory on disk.
     ///
     /// ```ignore

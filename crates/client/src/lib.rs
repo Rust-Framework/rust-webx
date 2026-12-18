@@ -38,6 +38,7 @@ pub mod call;
 mod client;
 mod error;
 mod registry;
+mod service_token;
 mod sse;
 pub mod testing;
 
@@ -50,4 +51,5 @@ pub use client::{
 };
 pub use error::HttpClientError;
 pub use registry::{HttpClientRegistry, IHttpClientFactory};
+pub use service_token::ServiceTokenHttpClient;
 pub use sse::{SseStream, DEFAULT_MAX_BUFFER};

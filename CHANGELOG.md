@@ -89,6 +89,28 @@ All notable changes to **rust-webx** are documented in this file.
   `pdp_cache_stale_allows`、`pdp_breaker_state`，标签仅固定枚举（不含租户 / 主体等高基数或
   敏感值）。
 
+## [Unreleased] — 服务令牌出站集成（W-03，P0-min）
+
+### English
+
+**Outbound service-token integration (additive, default-off; no DPoP).**
+
+- **RFC 7523 `private_key_jwt` client assertion.** `webx_oauth2::PrivateKeyJwtConfig` plugs into `ClientCredentialsConfig::with_private_key_jwt(...)` as an additive authentication mode alongside the existing Basic/Post shared-secret auth. The client signs an RS256 JWT (`iss`/`sub` = client id, `aud` = token endpoint or override, random `jti`, `iat`/`exp` clamped to 60–300s) and presents it as the `client_assertion` form parameter; no Basic secret header or posted secret is sent. The RSA private key is parsed once at construction (PKCS#8 or PKCS#1 PEM); the key, assertion and signature stay out of `Debug`, logs and errors. Caching, early refresh, concurrent single-flight and fail-uncached semantics are unchanged.
+- **Named-client service-token attachment.** `webx_client::ServiceTokenHttpClient` wraps any `IHttpClient` and attaches `Authorization: Bearer <token>` minted through the `webx_core::security::IClientCredentials` port (no dependency cycle: the client crate depends on the core port only). Acquisition is fail-closed: without a token the request is never sent. `HostBuilder::add_http_client_with_service_token(..)` and `add_http_client_with_policy_and_service_token(..)` register the wrapper; the token layer sits outermost, outside `PolicyHttpClient`, so the two retry mechanisms do not amplify each other.
+- **Single `401 invalid_token` refresh retry.** A forced refresh runs once only for the explicit `invalid_token` signal (`WWW-Authenticate … error="invalid_token"` or a problem+json `error`/`code`), gated to `Idempotency::Safe`/`Key` requests; `Unsafe` and streaming bodies are never retried, other 401s pass through, and a second 401 is returned as-is. Concurrent 401s share the credentials implementation's single-flight, so the token endpoint is hit once per refresh, not per request.
+- **Ports and compatibility.** The `IClientCredentials` trait gains a default no-op `invalidate()`; `HttpClientOptions` and the existing `add_http_client` / `add_http_client_with_policy` defaults are unchanged. Clients registered without a token wrapper behave exactly as before.
+- **Deferred.** Outbound mTLS client certificates (hot reload) depend on W-13 secret hot snapshot/rotation and are documented as a W-13 dependency with a config/interface placeholder; no pseudo-implementation was added. DPoP remains a P2 item and is out of scope here.
+
+### 简体中文
+
+**服务令牌出站集成（加性、默认关闭；不含 DPoP）。**
+
+- **RFC 7523 `private_key_jwt` 客户端断言。** `webx_oauth2::PrivateKeyJwtConfig` 通过 `ClientCredentialsConfig::with_private_key_jwt(...)` 注入，与既有 Basic/Post 共享密钥认证并列。客户端签发 RS256 JWT（`iss`/`sub` 为 client id，`aud` 为令牌端点或覆盖值，随机 `jti`，`iat`/`exp` 钳制在 60–300 秒），以 `client_assertion` 表单参数提交；不再发送 Basic 密钥头，也不在表单提交密钥。RSA 私钥在构造时一次性解析（PKCS#8 或 PKCS#1 PEM）；私钥、断言与签名不进入 `Debug`、日志与错误。缓存、提前刷新、并发单飞、失败不缓存等语义保持不变。
+- **命名客户端令牌附着。** `webx_client::ServiceTokenHttpClient` 包装任意 `IHttpClient`，通过 `webx_core::security::IClientCredentials` 端口取令牌并附着 `Authorization: Bearer <token>`（不形成依赖环：client crate 只依赖 core 端口）。取令牌 fail-closed：无令牌则请求不发出。`HostBuilder::add_http_client_with_service_token(..)` 与 `add_http_client_with_policy_and_service_token(..)` 完成注册；令牌层位于 `PolicyHttpClient` 之外层，两套重试互不放大。
+- **`401 invalid_token` 单次刷新重试。** 仅对明确的 `invalid_token` 信号（`WWW-Authenticate … error="invalid_token"` 或 problem+json 的 `error`/`code`）强制刷新一次；闸门限 `Idempotency::Safe`/`Key`，`Unsafe` 与流式请求体不重试，其他 401 原样透传，二次 401 直接返回。并发 401 复用凭据实现的单飞：每次刷新只打一次令牌端点，而非每请求各打一次。
+- **端口与兼容。** `IClientCredentials` trait 新增默认 no-op `invalidate()`；`HttpClientOptions` 与既有 `add_http_client` / `add_http_client_with_policy` 默认行为不变。未挂令牌包装的客户端行为与之前完全一致。
+- **延后项。** 出站 mTLS 客户端证书（热加载）依赖 W-13 密钥热快照/轮换，文档中标为 W-13 依赖并保留配置/接口占位，未做伪实现；DPoP 仍属 P2，不在本迭代范围。
+
 ## [Unreleased] — 三进程调用路径基线（M1）
 
 ### English

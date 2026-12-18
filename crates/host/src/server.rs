@@ -27,7 +27,10 @@ use crate::auth_jwt::{JwtAuth, JwtKeySet, JwtSecret, JwtTokenIssuer, JwtValidati
 use crate::cors::{CorsConfig, CorsMiddleware};
 use crate::csrf::{CsrfConfig, CsrfMiddleware};
 use crate::endpoint::{StaticHtmlEndpoint, StaticJsonEndpoint, StubEndpoint};
-use crate::health::{HealthCheckEndpoint, HealthCheckRegistry, HealthCheckSpec, StartupEndpoint};
+use crate::health::{
+    HealthCheckEndpoint, HealthCheckRegistry, HealthCheckSpec, IReadinessContributor,
+    StartupEndpoint,
+};
 use crate::memory_cache::{CacheOptions, MemoryCache};
 use crate::metrics::{HttpMetrics, MetricsEndpoint, MetricsMiddleware};
 use crate::pipeline::MiddlewarePipeline;
@@ -1702,6 +1705,17 @@ impl HostBuilder {
     /// timeout is a single `fail` entry while the other probes still report.
     pub fn add_health_check(self, spec: HealthCheckSpec) -> Self {
         self.health_registry.register_spec(spec);
+        self
+    }
+
+    /// Register a readiness contributor (see [`IReadinessContributor`]).
+    ///
+    /// Contributors are evaluated concurrently under their own timeouts; a
+    /// critical not-ready fails readiness (503), a degraded not-ready keeps 200
+    /// with a warn detail. The registry also exposes
+    /// [`HealthCheckRegistry::register_readiness`] for direct registration.
+    pub fn add_readiness_contributor(self, contributor: Arc<dyn IReadinessContributor>) -> Self {
+        self.health_registry.register_readiness(contributor);
         self
     }
 

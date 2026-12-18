@@ -15,6 +15,7 @@ use webx_core::handler::IHostedService;
 use webx_core::http::IHttpContext;
 use webx_core::middleware::IMiddleware;
 use webx_core::route::ext::IServiceCollectionExt;
+use webx_host::health::{IReadinessContributor, ReadinessContribution, ReadinessSeverity};
 use webx_host::server::{Host, ServerHandle};
 
 fn find_free_port() -> u16 {
@@ -250,4 +251,106 @@ async fn shutdown_hard_cutoff_forves_a_stuck_stop() {
         !stopped.load(Ordering::SeqCst),
         "the hanging stop must not have completed before cutoff"
     );
+}
+
+struct StaticContributor {
+    name: &'static str,
+    ready: bool,
+    severity: ReadinessSeverity,
+    version: Option<&'static str>,
+}
+
+#[async_trait::async_trait]
+impl IReadinessContributor for StaticContributor {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn severity(&self) -> ReadinessSeverity {
+        self.severity
+    }
+
+    fn version(&self) -> Option<String> {
+        self.version.map(|version| version.to_string())
+    }
+
+    async fn check(&self) -> ReadinessContribution {
+        if self.ready {
+            ReadinessContribution::ready()
+        } else {
+            ReadinessContribution::not_ready("dependency down")
+        }
+    }
+}
+
+#[tokio::test]
+async fn critical_contributor_fails_readiness() {
+    let port = find_free_port();
+    let addr = format!("127.0.0.1:{port}");
+    let base = format!("http://{addr}");
+
+    let host = Host::builder()
+        .mode(webx_core::mode::AppMode::Development)
+        .no_spa()
+        .add_readiness_contributor(Arc::new(StaticContributor {
+            name: "database",
+            ready: false,
+            severity: ReadinessSeverity::Critical,
+            version: Some("pg-16"),
+        }))
+        .build();
+    let handle = host.server_handle();
+    let runner = tokio::spawn(async move { host.run_at(&addr).await });
+    wait_healthy(&base).await;
+
+    let client = reqwest::Client::new();
+    let ready = client
+        .get(format!("{base}/health/ready"))
+        .send()
+        .await
+        .expect("readiness responds");
+    assert_eq!(ready.status().as_u16(), 503);
+
+    // Liveness is independent of readiness and stays 200.
+    let live = client
+        .get(format!("{base}/health/live"))
+        .send()
+        .await
+        .expect("liveness responds");
+    assert_eq!(live.status().as_u16(), 200);
+
+    handle.shutdown();
+    runner.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn degraded_contributor_keeps_readiness_200() {
+    let port = find_free_port();
+    let addr = format!("127.0.0.1:{port}");
+    let base = format!("http://{addr}");
+
+    let host = Host::builder()
+        .mode(webx_core::mode::AppMode::Development)
+        .no_spa()
+        .add_readiness_contributor(Arc::new(StaticContributor {
+            name: "cache-warmup",
+            ready: false,
+            severity: ReadinessSeverity::Degraded,
+            version: None,
+        }))
+        .build();
+    let handle = host.server_handle();
+    let runner = tokio::spawn(async move { host.run_at(&addr).await });
+    wait_healthy(&base).await;
+
+    let client = reqwest::Client::new();
+    let ready = client
+        .get(format!("{base}/health/ready"))
+        .send()
+        .await
+        .expect("readiness responds");
+    assert_eq!(ready.status().as_u16(), 200);
+
+    handle.shutdown();
+    runner.await.unwrap().unwrap();
 }

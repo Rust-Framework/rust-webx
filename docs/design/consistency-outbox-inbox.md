@@ -187,8 +187,11 @@ tenant_id / partition_key / trace_id / payload`，builder 构造，`to_message()
 
 ### 10.1 已知缺口与残留风险（本包未闭环）
 
-1. **真实数据库未在本轮补跑**：契约与集成测试以 SQLite 内存运行；`EfInbox` 唯一冲突
-   重查路径在 MySQL/PG 上的行为未在本环境验证。PostgreSQL/MySQL 真库测试待补跑。
+1. **真实数据库验证**：`crates/ef/outbox/tests/realdb_test.rs` 提供 env-gated
+   `#[ignore]` MySQL/PostgreSQL 集成测试（无环境变量自动 skip），覆盖 outbox 同事务
+   入队 / claim / 投递 / 重试 / 死信 / 清理、inbox claim / commit / duplicate / release /
+   过期回收、DLQ 列表顺序 / 拒绝 403 / 重放重置。MySQL 与 PostgreSQL 已在本环境实跑
+   通过；PG 批量更新的类型推断依赖 rust-ef 2.13 的逐行回退（见 §11.3）。
 2. **Broker 消费侧 DLQ**：框架只负责把行发布到 `IEventPublisher`；broker 消费失败后的
    死信/重投策略归 broker 适配器，本包不提供 broker 侧 DLQ 端口（计划 P2）。
 3. **时钟语义**：租约用 Unix 秒；跨副本时钟偏移可能提前回收活跃租约。未引入跨机单调钟
@@ -216,6 +219,24 @@ tenant_id / partition_key / trace_id / payload`，builder 构造，`to_message()
 - 门禁依次：`cargo +1.99.1 fmt --all -- --check`、
   `cargo +1.99.1 clippy --workspace --all-targets -- -D warnings`、
   `python scripts/check-crate-layout.py`；全 workspace 测试视时间补跑。
+
+### 11.3 真实数据库集成测试（env-gated，默认 `#[ignore]`）
+
+MySQL 用 `MYSQL_HOST` / `MYSQL_USER` / `MYSQL_PWD`（库 `rust_ef_test`）；PostgreSQL
+连接信息从本机受保护文件进程内读取，口令不打印、不落盘、不进提交物。测试只建/清理
+`webx_outbox` / `webx_inbox` 两张框架表，不 DROP 其他对象。
+
+```powershell
+# MySQL
+cargo +1.99.1 test -p rust-webx-outbox-ef --features mysql --test realdb_test -- --ignored
+# PostgreSQL
+cargo +1.99.1 test -p rust-webx-outbox-ef --features postgres --test realdb_test -- --ignored
+```
+
+PG 注意：rust-ef 在 PG 上不把 `SET col = CASE pk WHEN $1 THEN $2 END` 的目标列类型
+下推到 CASE 参数，混合类型批量更新会被推断为 `text` 而触发 42804；该回退（PG 走逐行
+UPDATE）随 rust-ef 2.13 发布。在此之前，本地配对兄弟检出 rust-ef 时以临时
+`[patch.crates-io]` 指向本地路径，该 patch 不提交。
 
 ### 11.3 关键文件
 

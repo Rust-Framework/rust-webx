@@ -53,6 +53,17 @@ impl RateLimitDecision {
 pub trait IRateLimiter: Send + Sync {
     /// Consume one token for `key` and report whether the request may proceed.
     async fn check(&self, key: &str) -> RateLimitDecision;
+
+    /// Optional cost-aware projection of this limiter.
+    ///
+    /// Distributed adapters that also implement [`ICostRateLimiter`] return
+    /// `Some(self)` so the rate-limit middleware can attach the quota response
+    /// headers; process-local limiters return `None` and keep emitting only the
+    /// plain allow/deny decision. The default returns `None`, so every existing
+    /// implementation keeps behaving exactly as before.
+    fn cost_limiter(&self) -> Option<&dyn ICostRateLimiter> {
+        None
+    }
 }
 
 /// What identifies one rate-limit budget.

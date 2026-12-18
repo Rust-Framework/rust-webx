@@ -180,6 +180,9 @@ HTTP 数据面端点、非 OpenAI 适配器与租户级路由后续加入。
 > `publish = false`），实现 `IOutbox`/`IInboxStore`/`IDeadLetterStore`，提供同事务
 > `enqueue_outbox`、`claim_inbox` 与 `add_outbox_ef`；设计见
 > [consistency-outbox-inbox.md](../../design/consistency-outbox-inbox.md)。
+>
+> 迁移闸门就绪适配器 `rust-webx-readiness-ef` 位于 `crates/ef/readiness`
+> （`publish = false`），把 rust-ef `MigrationGate` 映射到宿主 `IReadinessContributor`。
 
 - **定位是参考实现**：可复制不可依赖——复制进业务仓后包名、实体、迁移都归下游；
 - **不发布**：不在 crates.io，不参与 semver 检查，也不在发布顺序里；

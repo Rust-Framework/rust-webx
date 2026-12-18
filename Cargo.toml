@@ -38,8 +38,10 @@ members = [
     "crates/payment/square",
     # ORM boundary group: Web/ORM adapters live here, never in core/umbrella.
     # Outbox group: transactional-outbox starter over rust-ef.
+    # Readiness group: migration gate readiness contributor over rust-ef.
     # Transport group: optional non-hyper listener backends (2.9 transport port).
     "crates/ef/outbox",
+    "crates/ef/readiness",
     "crates/push/apns",
     "crates/push/fcm",
     "crates/transport/h3",
@@ -114,6 +116,7 @@ rust-webx-build = { version = "=2.11.2", path = "crates/build" }
 rust-webx-openapi = { version = "=2.11.2", path = "crates/openapi" }
 rust-webx-outbox = { version = "=2.11.2", path = "crates/outbox" }
 rust-webx-outbox-ef = { version = "=2.11.2", path = "crates/ef/outbox" }
+rust-webx-readiness-ef = { version = "=2.11.2", path = "crates/ef/readiness" }
 rust-webx-ai = { version = "=2.11.2", path = "crates/ai/core" }
 rust-webx-oidc = { version = "=2.11.2", path = "crates/auth/oidc" }
 rust-webx-oauth2 = { version = "=2.11.2", path = "crates/auth/oauth2" }

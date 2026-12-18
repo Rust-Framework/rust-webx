@@ -64,6 +64,7 @@ examples/adapters/
 |---|---|---|---|---|
 | `idempotency/ef` | `IIdempotencyStore` | `rust-webx` + `rust-ef` | 否 | 复制进业务仓，或自己实现端口 |
 | `crates/ef/outbox` | `IOutbox` / `IInboxStore` / `IDeadLetterStore`（EF 存储） | `rust-webx` + `rust-webx-outbox` + `rust-ef` | 否 | 复制后 `add_outbox_ef` |
+| `crates/ef/readiness` | `IReadinessContributor`（迁移闸门） | `rust-webx-host` + `rust-ef` | 否 | 复制后注册 `MigrationReadinessContributor` |
 | `payment/ef` | 回调 inbox（`IPaymentEventHandler`） | `rust-webx` + `rust-webx-pay` + `rust-ef` | 否 | 复制后 `add_payment_inbox_with_handler` |
 | `auth/ef` | `ISessionRepository` / `IRefreshTokenStore` | `rust-webx` + `rust-ef` | 否 | 复制后注册 store |
 | `ai/ef` | `IUsageSink`（+ 账本 outbox/rollup worker） | `rust-webx` + `rust-webx-ai` + `rust-ef` | 否 | 复制后 `EfUsageSink` |
@@ -90,7 +91,7 @@ examples/adapters/
 | `crates/push/` | apns / fcm | 移动推送协议适配器（`IPushSender`）；WebPush 适配器待办，端口已支持 |
 | `crates/payment/` | core / stripe / alipay / wechatpay / paypal / adyen / square | 支付领域：端口与供应商协议适配器 |
 | `crates/outbox/` | `rust-webx-outbox` | 事务性 outbox 的端口、派发器与内存实现（不链接 rust-ef） |
-| `crates/ef/` | `outbox` | ORM 边界参考适配器（`rust-webx-outbox-ef`，`publish = false`，复制进下游服务） |
+| `crates/ef/` | `outbox` / `readiness` | ORM 边界参考适配器（`rust-webx-outbox-ef` / `rust-webx-readiness-ef`，`publish = false`，复制进下游服务） |
 | `examples/adapters/<domain>/ef` | ai / auth / idempotency / payment | 非发布参考实现：与 ORM/数据库耦合的数据适配 |
 | `examples/{docbit,dmbit,imbit}` | 参考应用 | 各自独立 workspace，验收框架能力 |
 | `testing/` | contract-tests 等 | 非发布测试工具；`crates/` 只允许可发布 crate |

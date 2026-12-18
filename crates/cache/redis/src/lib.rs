@@ -50,7 +50,7 @@ mod single_flight;
 mod validation;
 
 pub use advisory_lock::RedisAdvisoryLock;
-pub use budget::RedisBudgetStore;
+pub use budget::{RedisBudgetLeaseReaper, RedisBudgetStore};
 pub use cache::RedisCache;
 pub use connection::RedisConnection;
 pub use events::{RedisEventConsumer, RedisEventPublisher};

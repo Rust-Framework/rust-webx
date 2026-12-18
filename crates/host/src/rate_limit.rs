@@ -38,8 +38,8 @@ use webx_core::error::Result;
 use webx_core::http::IHttpContext;
 use webx_core::middleware::IMiddleware;
 use webx_core::rate_limit::{
-    IRateLimiter, RateLimitDecision, RateLimitPolicy, RateLimitRoute, RateLimitRule,
-    RateLimitSubject,
+    IRateLimiter, RateLimitDecision, RateLimitPolicy, RateLimitQuotaDecision, RateLimitRoute,
+    RateLimitRule, RateLimitSubject,
 };
 
 struct TokenBucket {
@@ -377,7 +377,17 @@ impl IMiddleware for RateLimitMiddleware {
             return Ok(ControlFlow::Continue(()));
         };
 
-        let decision = rule.limiter.check(&key).await;
+        // A cost-aware adapter publishes the quota snapshot as response
+        // headers; a plain [`IRateLimiter`] keeps emitting only the
+        // allow/deny decision (no `RateLimit-*` headers).
+        let decision: RateLimitDecision = match rule.limiter.cost_limiter() {
+            Some(cost) => {
+                let quota = cost.check_quota(&key, 1).await;
+                write_quota_headers(ctx, &quota);
+                quota.into()
+            }
+            None => rule.limiter.check(&key).await,
+        };
         if !decision.allowed {
             ctx.response_mut()
                 .set_header("retry-after", &decision.retry_after_secs.to_string());
@@ -386,6 +396,22 @@ impl IMiddleware for RateLimitMiddleware {
         }
 
         Ok(ControlFlow::Continue(()))
+    }
+}
+
+/// Attach the quota snapshot to the response (RFC 9113-style `RateLimit-*`
+/// headers). Only non-zero, known values are written; a plain limiter never
+/// reaches this helper, so its responses keep the pre-2.x header contract.
+fn write_quota_headers(ctx: &mut dyn IHttpContext, quota: &RateLimitQuotaDecision) {
+    let response = ctx.response_mut();
+    if quota.limit > 0 {
+        response.set_header("rate-limit-limit", &quota.limit.to_string());
+    }
+    // `remaining` is written even when it is `0` (a 429 reports an exhausted
+    // budget); the quota adapter always supplies it.
+    response.set_header("rate-limit-remaining", &quota.remaining.to_string());
+    if quota.reset_after_secs > 0 {
+        response.set_header("rate-limit-reset", &quota.reset_after_secs.to_string());
     }
 }
 

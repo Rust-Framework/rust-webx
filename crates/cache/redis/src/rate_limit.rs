@@ -290,6 +290,10 @@ impl IRateLimiter for RedisRateLimiter {
     async fn check(&self, key: &str) -> RateLimitDecision {
         ICostRateLimiter::check(self, key).await
     }
+
+    fn cost_limiter(&self) -> Option<&dyn ICostRateLimiter> {
+        Some(self)
+    }
 }
 
 #[cfg(test)]

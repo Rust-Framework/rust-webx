@@ -211,6 +211,73 @@ transport/SHM/RPC/dependency).**
   `WEBX_REDIS_URL` 门控，本迭代未连真实 Redis 运行。详见
   `docs/design/ai-redis-quota.md`。
 
+## [Unreleased] — 集成收尾：限流响应头 / 预算 lease reaper / 真库验证 / 迁移闸门就绪适配（W-08 / W-07 / W-15 / E-04）
+
+### English
+
+**Follow-up integration: quota response headers, explicit Redis budget lease reaper, real MySQL/PostgreSQL outbox/inbox/DLQ verification, and a MigrationGate readiness adapter (additive; default behaviour unchanged).**
+
+- **W-08 quota response headers.** The existing rate-limit middleware now writes
+  `RateLimit-Limit` / `RateLimit-Remaining` / `RateLimit-Reset` on successful
+  responses and `Retry-After` on `429`, but only when the limiter exposes a cost
+  quota decision (`ICostRateLimiter` / `check_quota`). A plain `IRateLimiter` writes
+  no `RateLimit-*` headers; the old `IRateLimiter` behaviour is unchanged. The
+  limiter port gains an additive default `cost_limiter()` accessor returning
+  `None`.
+- **Redis budget lease reaper.** `RedisBudgetStore::reap_expired()` performs one
+  explicit sweep of expired, unsettled leases; `RedisBudgetLeaseReaper` is a
+  `PeriodicBackgroundService` that runs it on an interval. The sweep deletes only
+  leases whose recorded expiry has passed and that have not been settled; active
+  and settled leases are left untouched, the sweep is idempotent, a single bad
+  key is skipped, and connection failure surfaces as `BudgetError::Unavailable`.
+  Outcomes are counted on a low-cardinality `webx_budget_reaper_total` metric.
+- **W-07 / W-15 real-database verification.** `crates/ef/outbox/tests/realdb_test.rs`
+  adds env-gated `#[ignore]` MySQL and PostgreSQL integration tests that skip when
+  the environment is absent. They cover outbox same-transaction enqueue, claim,
+  delivery, retry, dead-letter and retention cleanup; inbox claim / commit /
+  duplicate / release / expiry reclaim; and DLQ list order, deny (`403`) and
+  replay reset. Tests use a fixed table prefix and clean only their own tables.
+- **E-04 readiness adapter.** New reference crate `crates/ef/readiness`
+  (`rust-webx-readiness-ef`, `publish = false`) maps the rust-ef `MigrationGate`
+  to the host `IReadinessContributor`. The contributor is `Critical`: a missing
+  minimum version, disallowed drift, or an evaluation failure makes
+  `/health/ready` report `503`; liveness (`/health/live`) is unaffected. The
+  gate stays read-only and the rust-ef dependency direction is unchanged.
+- **Pairing / residual.** The `MigrationGate` API is released with rust-ef 2.13.
+  Local builds pair against a sibling rust-ef checkout through a temporary
+  `[patch.crates-io]` entry that is **not** committed; release builds depend on
+  rust-ef 2.13. The PostgreSQL batch-update type inference fallback (per-row
+  UPDATE) is carried in that rust-ef release; until then a local patched rust-ef
+  checkout is required to run the PG real-database tests.
+
+### 简体中文
+
+**集成收尾：配额响应头、显式 Redis 预算 lease reaper、真实 MySQL/PostgreSQL outbox/inbox/DLQ 验证，以及迁移闸门就绪适配器（全部加性；默认行为不变）。**
+
+- **W-08 配额响应头。** 既有限流中间件在成功响应上写 `RateLimit-Limit` /
+  `RateLimit-Remaining` / `RateLimit-Reset`，429 另写 `Retry-After`；仅当限流器暴露
+  成本配额决策（`ICostRateLimiter` / `check_quota`）时才写头。普通 `IRateLimiter`
+  不挂任何 `RateLimit-*` 头，旧 `IRateLimiter` 行为不变。限流端口新增一个加性默认
+  访问器 `cost_limiter()`，默认返回 `None`。
+- **Redis 预算 lease reaper。** `RedisBudgetStore::reap_expired()` 做一轮显式扫描，
+  回收已过期且未结算的 lease；`RedisBudgetLeaseReaper` 是一个 `PeriodicBackgroundService`，
+  按间隔运行扫描。扫描只删除已过记录过期时间且未结算的 lease，活跃/已结算条目保持
+  不动；扫描幂等、单项失败跳过，连接故障按 `BudgetError::Unavailable` 上报。结果记入
+  低基数指标 `webx_budget_reaper_total`。
+- **W-07 / W-15 真库验证。** `crates/ef/outbox/tests/realdb_test.rs` 新增 env-gated
+  `#[ignore]` MySQL 与 PostgreSQL 集成测试，缺环境变量自动 skip。覆盖 outbox 同事务
+  入队、claim、投递、重试、死信、保留期清理；inbox claim / commit / duplicate /
+  release / 过期回收；DLQ 列表顺序、拒绝（`403`）与重放重置。测试使用固定表前缀，
+  只清理自身表。
+- **E-04 就绪适配。** 新参考 crate `crates/ef/readiness`（`rust-webx-readiness-ef`，
+  `publish = false`）把 rust-ef `MigrationGate` 映射到宿主 `IReadinessContributor`。
+  贡献者为 `Critical`：缺最小版本、未放行 drift 或评估失败时 `/health/ready` 返回
+  `503`；liveness（`/health/live`）不受影响。闸门保持只读，rust-ef 依赖方向不变。
+- **配对 / 残留。** `MigrationGate` API 随 rust-ef 2.13 发布。本地构建以临时
+  `[patch.crates-io]` 指向兄弟检出 rust-ef，该 patch **不提交**；发布构建直接依赖
+  rust-ef 2.13。PostgreSQL 批量更新类型推断的逐行回退随该 rust-ef 版本发布；在此之前，
+  跑 PG 真库测试需要本地打过补丁的 rust-ef 检出。
+
 ## [Unreleased] — 协调平面：限流 / 原子预算 / fencing / 选主 / SingleFlight（W-08 / W-09）
 
 ### English
@@ -308,7 +375,7 @@ leader-elected hosted service and singleflight (additive, default-off).**
 - **W-15 `rust-webx-outbox-ef` reference adapter.** Promoted from the old `examples/adapters/outbox/ef` to root workspace crate `crates/ef/outbox` (`publish = false`, adapter convention: copied into a downstream service, never resolved as an external crates.io dependency). It provides the `webx_outbox` / `webx_inbox` entities, `OutboxDbContextExt` (`enqueue_outbox` / `enqueue_outbox_with_id` / `enqueue_outbox_wire` / `enqueue_outbox_wire_partitioned`), `InboxDbContextExt` (`claim_inbox` / `commit_inbox` / `release_inbox`), `EfOutbox` / `EfInbox` / `EfDeadLetterStore`, and `add_outbox_ef` registering the outbox/inbox/DLQ ports plus the dispatcher. SQLite integration and contract tests cover same-transaction enqueue, lease claim, inbox de-duplication, dead-letter and retention purge.
 - **Transaction UnitOfWork (E-07).** Producers enqueue on their own `DbContext`; the outbox row commits or rolls back with the business data. The worker resolves an owned context per storage operation and never crosses an await point on a context. One commit point per operation; no nested transactions (savepoints for FK flush); outbound calls stay after commit.
 - **Red-team review.** The consistency package was reviewed against duplicate-consumption idempotency, crash windows, lease/claim expiry, restart, DLQ replay authorization, partition ordering and concurrency, and failure-injection paths; conclusions, mitigations and known gaps are recorded in `docs/design/consistency-outbox-inbox.md`.
-- **Known gaps / residual risk.** Real PostgreSQL/MySQL inbox and outbox behaviour was not exercised in this pass (tests run on in-memory/SQLite); broker consumer-side DLQ is deferred to P2; lease expiry uses Unix seconds and cross-replica clock skew can reclaim a live lease early; the in-memory DLQ double does not requeue on replay.
+- **Known gaps / residual risk.** Real MySQL/PostgreSQL inbox and outbox behaviour is covered by env-gated `#[ignore]` tests (see the follow-up integration section above); broker consumer-side DLQ is deferred to P2; lease expiry uses Unix seconds and cross-replica clock skew can reclaim a live lease early; the in-memory DLQ double does not requeue on replay.
 
 ### 简体中文
 
@@ -323,7 +390,7 @@ leader-elected hosted service and singleflight (additive, default-off).**
 - **W-15 `rust-webx-outbox-ef` 参考适配器。** 由旧 `examples/adapters/outbox/ef` 晋级为根 workspace crate `crates/ef/outbox`（`publish = false`，遵循适配器约定：复制进下游服务，不作为外部 crates.io 依赖解析）。提供 `webx_outbox` / `webx_inbox` 实体、`OutboxDbContextExt`（`enqueue_outbox` / `enqueue_outbox_with_id` / `enqueue_outbox_wire` / `enqueue_outbox_wire_partitioned`）、`InboxDbContextExt`（`claim_inbox` / `commit_inbox` / `release_inbox`）、`EfOutbox` / `EfInbox` / `EfDeadLetterStore`，以及一次注册 outbox/inbox/死信三端口与派发器的 `add_outbox_ef`。SQLite 集成与契约测试覆盖同事务入队、租约 claim、inbox 去重、死信与保留期清理。
 - **事务 UnitOfWork（E-07）。** 生产者在自己的 `DbContext` 上入队；outbox 行随业务数据一同提交/回滚。worker 每次存储操作解析 owned 上下文，上下文不跨 await 点。每个操作单提交点；不嵌套事务（FK 落库 flush 走 savepoint）；外部调用留在提交之后。
 - **红队审查。** 一致性包已对照重复消费幂等、崩溃窗口、租约/claim 过期、重启、DLQ 重放权限、分区有序与并发、故障注入失败路径逐项审查；结论、缓解措施与已知缺口记录在 `docs/design/consistency-outbox-inbox.md`。
-- **已知缺口 / 残留风险。** 本轮未跑真实 PostgreSQL/MySQL 的 inbox/outbox 行为（测试运行于内存/SQLite）；broker 消费侧 DLQ 延后至 P2；租约到期用 Unix 秒，跨副本时钟偏移可能提前回收活跃租约；内存 DLQ 替身重放不重新入队。
+- **已知缺口 / 残留风险。** 真实 MySQL/PostgreSQL 的 inbox/outbox 行为由 env-gated `#[ignore]` 测试覆盖（见上文集成收尾一节）；broker 消费侧 DLQ 延后至 P2；租约到期用 Unix 秒，跨副本时钟偏移可能提前回收活跃租约；内存 DLQ 替身重放不重新入队。
 ## [Unreleased] — 资源服务器与生产化 PDP（W-04 / W-05）
 
 ### English

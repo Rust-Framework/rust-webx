@@ -1,0 +1,33 @@
+[package]
+name = "rust-webx-readiness-ef"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+documentation.workspace = true
+# Reference adapter, not published to crates.io: downstream services copy this
+# crate into their own repository. The framework never resolves it as an
+# external dependency.
+publish = false
+description = "rust-ef MigrationGate readiness contributor adapter for rust-webx (E-04)"
+readme = "README.md"
+keywords = ["web", "orm", "readiness", "migration", "rust-ef"]
+categories = ["web-programming", "database"]
+
+[lib]
+name = "rust_webx_readiness_ef"
+
+[dependencies]
+rust-webx-core.workspace = true
+rust-webx-host.workspace = true
+rust-ef.workspace = true
+async-trait.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+
+[lints]
+workspace = true

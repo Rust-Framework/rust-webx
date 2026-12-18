@@ -32,6 +32,8 @@ const BUDGET_SCRIPT: &str = r#"
 local op = ARGV[1]
 local prefix = ARGV[2]
 local lease_key = KEYS[1]
+local t = redis.call('TIME')
+local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
 local lease = redis.call('HMGET', lease_key, 'subject', 'cost', 'settled', 'settled_cost')
 local subject = lease[1]
 local cost = tonumber(lease[2])
@@ -51,7 +53,7 @@ if op == 'reserve' then
         return { 0, reserved }
     end
     redis.call('HINCRBY', budget_key, 'reserved', ask)
-    redis.call('HMSET', lease_key, 'subject', subject_arg, 'cost', ask, 'settled', 0)
+    redis.call('HMSET', lease_key, 'subject', subject_arg, 'cost', ask, 'settled', 0, 'expires_at_ms', now + ttl_ms)
     redis.call('PEXPIRE', lease_key, ttl_ms)
     return { 1, ask }
 elseif op == 'settle' then
@@ -77,6 +79,42 @@ elseif op == 'release' then
     return { 1, cost }
 end
 return { -1, 0 }
+"#;
+
+/// Reaper Lua script for one lease key.
+///
+/// KEYS[1] lease key; ARGV[1] prefix, ARGV[2] now ms. Returns:
+/// `1` reclaimed and deleted, `2` skipped (settled), `3` skipped (active),
+/// `0` already gone. The script never deletes an unexpired or settled lease:
+/// those are owned by the in-flight request's settle/release path.
+const REAP_SCRIPT: &str = r#"
+local lease = redis.call('HMGET', KEYS[1], 'subject', 'cost', 'settled', 'expires_at_ms')
+local subject = lease[1]
+if subject == nil then
+    return 0
+end
+local cost = tonumber(lease[2]) or 0
+local settled = lease[3]
+local expires_at = tonumber(lease[4])
+local now = tonumber(ARGV[2])
+
+if settled == '1' then
+    return 2
+end
+if expires_at ~= nil and expires_at > now then
+    return 3
+end
+
+local budget_key = '{' .. ARGV[1] .. 'budget}:subject:' .. subject
+redis.call('HINCRBY', budget_key, 'reserved', -cost)
+-- Keep the counter from drifting negative under a double reclaim: clamp it
+-- back to zero; the next reserve recomputes against the live subjects.
+local reserved = tonumber(redis.call('HGET', budget_key, 'reserved')) or 0
+if reserved < 0 then
+    redis.call('HSET', budget_key, 'reserved', 0)
+end
+redis.call('DEL', KEYS[1])
+return 1
 "#;
 
 /// Redis atomic budget store.
@@ -160,6 +198,131 @@ impl RedisBudgetStore {
                 .inc();
         }
     }
+
+    /// Record a reaper outcome on its own low-cardinality counter.
+    fn record_reaped(&self, outcome: &'static str) {
+        if let Some(meter) = &self.meter {
+            meter
+                .counter("webx_budget_reaper_total", &[("outcome", outcome)])
+                .inc();
+        }
+    }
+
+    /// Pattern matching every lease owned by this store.
+    fn lease_pattern(&self) -> String {
+        if self.prefix.is_empty() {
+            "{budget}:lease:*".to_string()
+        } else {
+            format!("{{{}budget}}:lease:*", self.prefix)
+        }
+    }
+
+    /// One explicit sweep of expired, unsettled leases.
+    ///
+    /// Deletes only leases whose recorded expiry has passed and that have not
+    /// been settled; active and settled leases are left untouched. The sweep
+    /// is idempotent: a lease already reaped is simply absent on the next run.
+    /// A single bad key is logged and skipped instead of aborting the sweep;
+    /// the connection failure itself is reported as [`BudgetError::Unavailable`].
+    /// Returns how many leases were reclaimed.
+    pub async fn reap_expired(&self) -> Result<u64, BudgetError> {
+        let mut connection = self.connection.manager().await.map_err(|error| {
+            BudgetError::Unavailable(format!("budget reaper connection: {error}"))
+        })?;
+        let prefix = self.prefix_arg();
+        let pattern = self.lease_pattern();
+        let now_ms = unix_now_ms();
+        let mut cursor = 0u64;
+        let mut reaped = 0u64;
+
+        loop {
+            let (next, keys): (u64, Vec<String>) = redis::cmd("SCAN")
+                .arg(cursor)
+                .arg("MATCH")
+                .arg(&pattern)
+                .arg("COUNT")
+                .arg(500)
+                .query_async(&mut connection)
+                .await
+                .map_err(|error| {
+                    BudgetError::Unavailable(format!("budget reaper scan: {error}"))
+                })?;
+
+            for key in keys {
+                let code: i64 = match redis::cmd("EVAL")
+                    .arg(REAP_SCRIPT)
+                    .arg(1)
+                    .arg(&key)
+                    .arg(&prefix)
+                    .arg(now_ms)
+                    .query_async(&mut connection)
+                    .await
+                {
+                    Ok(code) => code,
+                    Err(error) => {
+                        tracing::warn!(key = %key, error = %error, "budget lease reaper skipped one lease");
+                        self.record_reaped("skipped_error");
+                        continue;
+                    }
+                };
+                match code {
+                    1 => {
+                        reaped += 1;
+                        self.record_reaped("reaped");
+                    }
+                    2 => self.record_reaped("skipped_settled"),
+                    3 => self.record_reaped("skipped_active"),
+                    _ => self.record_reaped("skipped_gone"),
+                }
+            }
+
+            if next == 0 {
+                break;
+            }
+            cursor = next;
+        }
+
+        Ok(reaped)
+    }
+}
+
+/// Periodic sweep that reclaims expired, unsettled budget leases.
+///
+/// Register it with the framework's background-service entry; each tick runs
+/// [`RedisBudgetStore::reap_expired`]. The sweep leaves active and settled
+/// leases alone and is safe to run on every node.
+pub struct RedisBudgetLeaseReaper {
+    store: Arc<RedisBudgetStore>,
+    interval: Duration,
+}
+
+impl RedisBudgetLeaseReaper {
+    /// A reaper over `store`, sweeping every `interval`.
+    pub fn new(store: Arc<RedisBudgetStore>, interval: Duration) -> Self {
+        Self { store, interval }
+    }
+}
+
+#[async_trait::async_trait]
+impl webx_core::hosted::PeriodicBackgroundService for RedisBudgetLeaseReaper {
+    fn interval(&self) -> Duration {
+        self.interval
+    }
+
+    async fn tick(&self) -> webx_core::error::Result<()> {
+        self.store.reap_expired().await.map_err(|error| {
+            webx_core::error::Error::internal(format!("budget reaper: {error}"))
+        })?;
+        Ok(())
+    }
+}
+
+/// Current Unix time in whole milliseconds (reaper expiry guard).
+fn unix_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 #[async_trait]
@@ -324,5 +487,35 @@ mod tests {
         ));
         let store = RedisBudgetStore::new(connection, "app:", 100);
         assert_eq!(store.lease_key("lease-1"), "{app:budget}:lease:lease-1");
+    }
+
+    #[test]
+    fn lease_pattern_matches_namespaced_keys() {
+        let connection = Arc::new(RedisConnection::new(
+            "redis://127.0.0.1:6379",
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        ));
+        let prefixed = RedisBudgetStore::new(Arc::clone(&connection), "app:", 100);
+        assert_eq!(prefixed.lease_pattern(), "{app:budget}:lease:*");
+        let bare = RedisBudgetStore::new(connection, "", 100);
+        assert_eq!(bare.lease_pattern(), "{budget}:lease:*");
+    }
+
+    #[tokio::test]
+    async fn reap_expired_reports_unavailable_without_a_broker() {
+        // The offline suite has no Redis: the connection failure must surface
+        // as `BudgetError::Unavailable` instead of panicking or succeeding.
+        let store = RedisBudgetStore::new(
+            Arc::new(RedisConnection::new(
+                "redis://127.0.0.1:6379",
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+            )),
+            "app:",
+            100,
+        );
+        let err = store.reap_expired().await.expect_err("no broker available");
+        assert!(matches!(err, BudgetError::Unavailable(_)), "{err}");
     }
 }

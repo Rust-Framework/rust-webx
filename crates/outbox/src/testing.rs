@@ -388,7 +388,10 @@ async fn purge_keeps_pending<S: InboxContractSeeder>(seeder: &S) {
         .await
         .expect("claim pending");
 
-    let removed = store.purge(now + 1).await.expect("purge");
+    // Refresh the cutoff against a fresh clock: the committed row's
+    // `committed_at` is stamped at commit time, so a stale cutoff captured
+    // before the commit could sit on the wrong side of a whole-second rollover.
+    let removed = store.purge(unix_now_secs() + 1).await.expect("purge");
     assert_eq!(removed, 1, "only the committed old row is purged");
 
     let pending = store

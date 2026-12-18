@@ -19,8 +19,8 @@ use webx_core::auth::IClaims;
 use webx_core::http::IClaimsExt;
 use webx_core::middleware::IMiddleware;
 use webx_core::rate_limit::{
-    IRateLimiter, RateLimitDecision, RateLimitPolicy, RateLimitRoute, RateLimitRule,
-    RateLimitSubject,
+    ICostRateLimiter, IRateLimiter, RateLimitDecision, RateLimitPolicy, RateLimitQuotaDecision,
+    RateLimitRoute, RateLimitRule, RateLimitSubject,
 };
 use webx_host::rate_limit::{
     token_bucket, InMemoryRateLimiter, RateLimitMiddleware, DEFAULT_MAX_TRACKED_KEYS,
@@ -383,6 +383,147 @@ async fn token_bucket_builds_a_dedicated_in_memory_budget() {
     let other = token_bucket(RateLimitRoute::Any, RateLimitSubject::Ip, 0.0, 2);
     assert!(!Arc::ptr_eq(&rule.limiter, &other.limiter));
     assert!(other.limiter.check("k").await.allowed);
+}
+
+/// A cost-aware limiter that serves a fixed quota decision, recording the
+/// key it was consulted with.
+struct FakeCostLimiter {
+    quota: RateLimitQuotaDecision,
+    seen: Arc<Mutex<Vec<String>>>,
+}
+
+impl FakeCostLimiter {
+    fn new(quota: RateLimitQuotaDecision) -> (Self, Arc<Mutex<Vec<String>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        (
+            Self {
+                quota,
+                seen: Arc::clone(&seen),
+            },
+            seen,
+        )
+    }
+}
+
+#[async_trait::async_trait]
+impl ICostRateLimiter for FakeCostLimiter {
+    async fn check(&self, key: &str) -> RateLimitDecision {
+        self.seen
+            .lock()
+            .expect("recorded keys poisoned")
+            .push(key.to_string());
+        self.quota.into()
+    }
+
+    async fn check_quota(&self, key: &str, _cost: u32) -> RateLimitQuotaDecision {
+        self.seen
+            .lock()
+            .expect("recorded keys poisoned")
+            .push(key.to_string());
+        self.quota
+    }
+}
+
+#[async_trait::async_trait]
+impl IRateLimiter for FakeCostLimiter {
+    async fn check(&self, key: &str) -> RateLimitDecision {
+        ICostRateLimiter::check(self, key).await
+    }
+
+    fn cost_limiter(&self) -> Option<&dyn ICostRateLimiter> {
+        Some(self)
+    }
+}
+
+#[tokio::test]
+async fn allowed_response_carries_the_quota_headers() {
+    let quota = RateLimitQuotaDecision {
+        allowed: true,
+        limit: 10,
+        remaining: 9,
+        retry_after_secs: 1,
+        reset_after_secs: 60,
+    };
+    let (limiter, _seen) = FakeCostLimiter::new(quota);
+    let middleware = RateLimitMiddleware::from_policy(RateLimitPolicy::new().with_rule(
+        RateLimitRule::new(RateLimitRoute::Any, RateLimitSubject::Ip, Arc::new(limiter)),
+    ));
+
+    let mut ctx = context("/api/invitations", "203.0.113.7");
+    let flow = middleware
+        .invoke(&mut ctx)
+        .await
+        .expect("rate limit middleware cannot fail");
+    assert!(matches!(flow, ControlFlow::Continue(())));
+
+    let (status, headers, _body) = ctx.into_response_parts();
+    assert_eq!(status, 200);
+    assert_eq!(header(&headers, "rate-limit-limit"), Some("10"));
+    assert_eq!(header(&headers, "rate-limit-remaining"), Some("9"));
+    assert_eq!(header(&headers, "rate-limit-reset"), Some("60"));
+    // An admitted request never carries Retry-After.
+    assert!(header(&headers, "retry-after").is_none());
+}
+
+#[tokio::test]
+async fn denied_response_carries_quota_headers_and_retry_after() {
+    let quota = RateLimitQuotaDecision {
+        allowed: false,
+        limit: 10,
+        remaining: 0,
+        retry_after_secs: 3,
+        reset_after_secs: 60,
+    };
+    let (limiter, _seen) = FakeCostLimiter::new(quota);
+    let middleware = RateLimitMiddleware::from_policy(RateLimitPolicy::new().with_rule(
+        RateLimitRule::new(RateLimitRoute::Any, RateLimitSubject::Ip, Arc::new(limiter)),
+    ));
+
+    let mut ctx = context("/api/invitations", "203.0.113.7");
+    let flow = middleware
+        .invoke(&mut ctx)
+        .await
+        .expect("rate limit middleware cannot fail");
+    assert!(matches!(flow, ControlFlow::Break(())));
+
+    let (status, headers, _body) = ctx.into_response_parts();
+    assert_eq!(status, 429);
+    assert_eq!(header(&headers, "rate-limit-limit"), Some("10"));
+    assert_eq!(header(&headers, "rate-limit-remaining"), Some("0"));
+    assert_eq!(header(&headers, "rate-limit-reset"), Some("60"));
+    assert_eq!(header(&headers, "retry-after"), Some("3"));
+}
+
+#[tokio::test]
+async fn plain_limiter_writes_no_quota_headers() {
+    // The in-process store only answers allow/deny; its responses keep the
+    // pre-2.x header contract (Retry-After on deny, nothing else).
+    let middleware = RateLimitMiddleware::from_policy(RateLimitPolicy::new().with_rule(
+        token_bucket(RateLimitRoute::Any, RateLimitSubject::Ip, 0.0, 1),
+    ));
+
+    let mut first = context("/api/invitations", "203.0.113.7");
+    assert!(check(&middleware, &mut first).await);
+    let (_, first_headers, _) = first.into_response_parts();
+    assert!(header(&first_headers, "rate-limit-limit").is_none());
+    assert!(header(&first_headers, "rate-limit-remaining").is_none());
+    assert!(header(&first_headers, "rate-limit-reset").is_none());
+
+    let mut second = context("/api/invitations", "203.0.113.7");
+    assert!(!check(&middleware, &mut second).await);
+    let (status, second_headers, _) = second.into_response_parts();
+    assert_eq!(status, 429);
+    assert!(header(&second_headers, "rate-limit-limit").is_none());
+    assert!(header(&second_headers, "rate-limit-remaining").is_none());
+    assert!(header(&second_headers, "rate-limit-reset").is_none());
+    assert_eq!(header(&second_headers, "retry-after"), Some("1"));
+}
+
+fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str())
 }
 
 #[tokio::test]

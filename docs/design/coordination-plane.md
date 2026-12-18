@@ -42,6 +42,9 @@
   - `DegradeLocal`：回退可选的进程内限流器；未注入本地回退时按 fail-closed 处理。
 - **加权检查**：`check_cost(key, cost: u32)`；`check_quota` 返回配额快照（limit / remaining /
   retry-after / reset-after），供响应头映射。
+- **配额响应头**：具备 `ICostRateLimiter`（`check_quota` 可出决策）时，既有限流中间件把
+  `RateLimit-Limit` / `RateLimit-Remaining` / `RateLimit-Reset` 写入成功响应，429 另写
+  `Retry-After`；普通 `IRateLimiter` 不挂任何 `RateLimit-*` 头，旧行为不变。
 - **按租户覆盖 / 热更新**：`IRateLimitRuleSource::limits_for(key)` 每检一次解析；
   `RateLimitRuleRegistry` 用互斥锁保护覆盖表，可在运行期 `set_override` / `remove_override`。
   覆盖键只允许租户/路由/客户端标识等低基数维度，禁止放入请求 ID 或逐 caller IP。
@@ -59,7 +62,10 @@
 3. `release(lease_id)`：退还估算额并释放槽位；对未知/已结算 lease 是幂等 no-op。
 
 - **TTL 回收**：崩溃请求不能永久占槽。进程内实现惰性过期（下次访问该 subject 时清理），
-  另提供 `purge_expired` 供后台扫描；Redis 实现 lease 键自带 `PEXPIRE`。
+  另提供 `purge_expired` 供后台扫描；Redis 实现 lease 键自带 `PEXPIRE`，并额外提供
+  `RedisBudgetStore::reap_expired()` 与后台服务 `RedisBudgetLeaseReaper` 做主动扫描：
+  只回收已过期且未结算的 lease，活跃/已结算条目保持不动，扫描幂等、单项失败跳过、
+  连接故障按 `BudgetError::Unavailable` 上报。
 - **保守会计口径**（与 AI 配额存储一致）：lease 过期后槽位释放，估算额保守保留，直到
   settle/release 对账。
 - **错误分类**：`BudgetError::Exceeded`（限额拒绝，HTTP 429）、`Unavailable`（后端故障，
@@ -149,12 +155,7 @@ cargo +1.99.1 test -p rust-webx-redis --test coordination
 
 - **Redis SingleFlight 不复制结果**：仅互斥去重；跨节点结果合并需共享结果缓存 + 序列化，
   列为后续迭代，不在本迭代扩张。
-- **Redis 预算无后台 lease reaper**：lease 键靠 TTL 过期；过期估算额按保守口径保留，
-  未做主动对账扫描。
 - **DB 租约表适配、租约任务队列端口**：报告 W-09 标注为 P1，本迭代未实现；当前 Redis
   适配器与进程内实现覆盖内存/Redis 两类后端。
-- **`RateLimit-Limit/Remaining/Reset` 响应头接入中间件**：适配器端口 `check_quota` 已提供
-  全部配额值；既有中间件仍只写 `Retry-After`。把 `RateLimit-*` 头写入响应需要叠加一条
-  加性的规则/限流器类型变更，本迭代保持最小实现，未改既有中间件热路径。
 - **W-11 AI 配额**：本迭代只交付共用 `IAtomicBudgetStore` 底座；公平/优先级、供应商 429
   反馈退避、流式分段结算等属于 W-11 范围，未在此落地。

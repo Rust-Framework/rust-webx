@@ -21,7 +21,9 @@ use serde_json::Value;
 use webx_client::testing::ok_response;
 use webx_client::{HttpClientError, IHttpClient, OutboundRequest, OutboundResponse};
 use webx_core::time::{IClock, TestClock};
-use webx_oauth2::{ClientCredentialsClient, ClientCredentialsConfig, PrivateKeyJwtConfig};
+use webx_oauth2::{
+    ClientCredentialsClient, ClientCredentialsConfig, PrivateKeyJwtConfig, RotatingAssertionKey,
+};
 
 const TOKEN_URL: &str = "https://id.example.com/token";
 /// Frozen clock start (2023-11-14T22:13:20Z).
@@ -78,8 +80,12 @@ struct KeyPair {
 }
 
 fn key_pair() -> KeyPair {
-    let private = PrivateKey::new(&mut TestRng::new(0x5EED_1234), 1024)
-        .expect("deterministic RSA key generation");
+    key_pair_seed(0x5EED_1234)
+}
+
+fn key_pair_seed(seed: u64) -> KeyPair {
+    let private =
+        PrivateKey::new(&mut TestRng::new(seed), 1024).expect("deterministic RSA key generation");
     let public = private.to_public_key();
     let private_pem = private
         .to_pkcs8_pem(LineEnding::LF)
@@ -389,4 +395,73 @@ async fn a_pkcs8_pem_key_is_accepted_and_signs() {
 
     let _ = client.token().await.expect("token");
     assert_eq!(fake.count(), 1);
+}
+
+// ---------------------------------------------------------------- W-13 rotation
+
+#[tokio::test]
+async fn rotating_assertion_signs_with_the_latest_key_after_rotation() {
+    let old = key_pair();
+    let new = key_pair_seed(0xCAFE_9999);
+    let jwt = PrivateKeyJwtConfig::new(old.private_pem.clone());
+    let keys = Arc::new(RotatingAssertionKey::initial(&jwt).expect("initial key parses"));
+    let fake = Arc::new(FakeHttp::new(vec![
+        bearer_token_body(),
+        bearer_token_body(),
+    ]));
+    let clock: Arc<dyn IClock> = Arc::new(TestClock::from_unix(NOW));
+    let config = ClientCredentialsConfig::new(TOKEN_URL, "svc-client", "", Vec::<&str>::new())
+        .with_private_key_jwt(jwt);
+    let http: Arc<dyn IHttpClient> = Arc::clone(&fake) as Arc<dyn IHttpClient>;
+    let client = ClientCredentialsClient::new_with_rotating_assertion(
+        config,
+        http,
+        clock,
+        Arc::clone(&keys),
+    )
+    .expect("rotating-assertion client builds");
+
+    client.token().await.expect("first token");
+    let first = decode_jwt(
+        form_pairs(&fake.requests()[0].body)
+            .get("client_assertion")
+            .expect("assertion"),
+    );
+    let digest = Sha256::digest(first.signing_input.as_bytes());
+    old.public
+        .verify(Pkcs1v15Sign::new::<Sha256>(), &digest, &first.signature)
+        .expect("the old assertion verifies with the old key");
+    assert!(
+        new.public
+            .verify(Pkcs1v15Sign::new::<Sha256>(), &digest, &first.signature)
+            .is_err(),
+        "the old assertion must not verify against the future key"
+    );
+
+    // A malformed rotated key retains the active generation and counts retention.
+    let bad = keys.rotate_pem("-----BEGIN PRIVATE KEY-----\nnot-a-key\n-----END PRIVATE KEY-----");
+    assert!(bad.is_err(), "a bad PEM must fail the rotation");
+    assert_eq!(keys.metrics().retained_total, 1);
+
+    // A good rotation: invalidate, then the next assertion signs with the new key.
+    keys.rotate_pem(&new.private_pem)
+        .expect("rotate to the new key");
+    client.invalidate().await;
+    client.token().await.expect("refreshed token");
+    let second = decode_jwt(
+        form_pairs(&fake.requests()[1].body)
+            .get("client_assertion")
+            .expect("assertion"),
+    );
+    let digest2 = Sha256::digest(second.signing_input.as_bytes());
+    new.public
+        .verify(Pkcs1v15Sign::new::<Sha256>(), &digest2, &second.signature)
+        .expect("the new assertion verifies with the new key");
+    assert!(
+        old.public
+            .verify(Pkcs1v15Sign::new::<Sha256>(), &digest2, &second.signature)
+            .is_err(),
+        "the new assertion must not verify against the retired key"
+    );
+    assert_eq!(keys.metrics().rotated_total, 1);
 }

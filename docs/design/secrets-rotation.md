@@ -3,8 +3,9 @@
 > 基线：`9c4480a`，worktree `rust-webx-w13`，分支 `w13-secrets-rotation`。
 > 约束：2.x 公共 API 只加不改；既有公开 struct 不加字段；既有公开 enum 不加变体；
 > 默认行为不变（轮换能力 opt-in，静态密钥路径保持）；不新增传输 / SHM / RPC / 第三方依赖。
-> 结论先列：核心轮换原语与 mTLS 证书热加载完成；PDP bearer 动态解析完成；JWT 签名密钥、
-> JWKS 验签双窗口接入、服务凭据轮换的运行时装配为有界后续项（见 §6），既有静态路径零变化。
+> 结论先列：核心轮换原语、mTLS 证书热加载、PDP bearer 动态解析完成；JWT 签名密钥、
+> JWKS 发布/验签双窗口、oauth2 服务凭据（client assertion / client credentials）轮换
+> 均已按加性入口接线完成（见 §6），既有静态路径零变化；剩余为真实运行限制（§6.4）。
 
 ## 1. 范围与产物
 
@@ -16,9 +17,9 @@
 | 低基数轮换指标（rotated / retained 计数） | `RotationMetrics` / `SecretSnapshot::metrics_snapshot` | 完成 |
 | mTLS 客户端证书热加载（新连接生效、失败保留旧证书、脱敏） | `crates/client/src/client_identity.rs` | 完成 |
 | PDP bearer 动态解析（快照每请求读取） | `crates/host/src/authorization_http.rs` | 完成 |
-| JWT 签名密钥轮换接入 | host 装配 | 后续项 §6.1 |
-| JWKS 发布 / 验签双窗口、retired keys 运行时接入 | host 装配 | 后续项 §6.2（验签侧既有 retired-key 机制保留） |
-| oauth2 client assertion / client credentials 轮换接入 | auth/oauth2 | 后续项 §6.3 |
+| JWT 签名密钥轮换接入（HS256 当前/上一代 + 非对称密钥集双窗口） | `crates/host/src/auth_jwt.rs` | 完成 |
+| JWKS 发布 / 验签双窗口、retired keys 运行时切换 | `crates/host/src/auth_jwt.rs` `RotatingJwtKeySet` | 完成（验签侧既有 retired-key 机制保留） |
+| oauth2 client assertion / client credentials 轮换接入 | `crates/auth/oauth2/src/client_assertion.rs`、`client_credentials.rs` | 完成 |
 
 ## 2. 核心原语设计（core）
 
@@ -105,12 +106,11 @@
 - 双窗口保留上一代是为在途请求 / 未过期令牌收尾；旧代际只在 `previous` 中保留一代，下一次
   成功轮换即被挤出。验签侧既有 retired-key 机制承担“旧令牌在宽限期内仍可验签”的窗口，
   签名侧不得长期保留多代私钥。
-- 旧代际不参与新签名 / 新断言；后续装配接入时应保证旧密钥只用于验签兼容，不再签发。
+- 旧代际不参与新签名 / 新断言：轮换签发器只取快照当前代际；旧密钥只用于验签兼容窗口。
 
 ### 5.3 时钟
 
-- 轮换原语本身不取系统时钟；令牌寿命 / 刷新提前量仍由既有 `IClock` 决定，避免调用方时钟漂移
-  影响轮换判定。后续接入 JWT / OAuth 时沿用注入时钟，不读 `SystemTime::now()` 做安全判断。
+- JWT / OAuth 接线沿用既有注入时钟，不读 `SystemTime::now()` 做安全判断。
 
 ### 5.4 文件替换半写
 
@@ -133,29 +133,61 @@
 ### 5.7 兼容性核查
 
 - 未改既有公开方法签名；未给公开 struct 加公开字段；未给公开 enum 加变体。
-- PDP 客户端新增的 `rotating_bearer` 是**私有**字段；`AuthorizationHttpConfig` 未动。
+- 新增的轮换字段（PDP `rotating_bearer`、host `rotating_hmac`、oauth2 `rotating_secret` /
+  `rotating_signing`）均为**私有**字段；`SigningMaterial` 是私有枚举，追加变体不触及公开面；
+  `AuthorizationHttpConfig` / `ClientCredentialsConfig` 既有公开字段未动。
 - 无新 crate、无新传输 / SHM / RPC 依赖；Cargo.lock 未引入新第三方包。
 
-## 6. 后续项（有界，未在本切片伪造完成）
+## 6. 运行时接线（加性入口，静态路径零变化）
 
-### 6.1 JWT 签名密钥轮换
+### 6.1 JWT 签名密钥轮换（host）
 
-现状：`JwtTokenIssuer` / `JwtAuth` 在 `Host::build` 内以捕获的静态密钥构造。要接入轮换，需要
-让签发器持有 `Arc<dyn ISecretSnapshot<SigningMaterial>>`，每次签发读在役代际；验签侧并行
-保留旧密钥一代用于在途令牌。约束边界：不得改动既有 `JwtSecret` / 构造路径的公开行为，新入口
-走加性构造函数。
+- HS256：`JwtTokenIssuer::from_rotating_secret(Arc<dyn ISecretSnapshot<SecretValue>>,
+  lifetime)` 每次签发读取在役秘密；`JwtAuth::from_validation_with_rotating_secret(validation,
+  snapshot)` 验签先试当前秘密、再试上一代秘密，首验通过即返回。
+- 非对称密钥集：`RotatingJwtKeySet` 包 `Arc<SecretSnapshot<Arc<JwtSigningKey>>>` + 静态
+  `retired: Vec<Jwk>`；`initial(active)` / `with_retired(active, retired)` /
+  `rotate(next)` / `active()` / `previous()` / `jwks()` / `verification_resolver()` /
+  `metrics()`。`JwtTokenIssuer::from_rotating_key_set(Arc<RotatingJwtKeySet>, lifetime)` 用
+  在役密钥与对应 `kid` 签发新令牌。
+- 既有 `JwtTokenIssuer::from_secret` / `from_key_set`、`JwtAuth::new` /
+  `from_validation` / `from_validation_with_resolver` 把轮换字段置 `None`，静态 HS256
+  与非对称路径行为与此前一致。`SigningMaterial` 是私有枚举，追加变体不触及公开 API。
+- 轮换失败：快照 `try_reload` 保留旧值并计数；在途令牌在双窗口内继续验签，旧代际不参与
+  新签名 / 新断言。
 
-### 6.2 JWKS 双窗口接入
+### 6.2 JWKS 发布 / 验签双窗口（host）
 
-验签侧既有 `RetiredSigningKeys` / local-first resolver 已支持旧公钥宽限期验签；发布侧轮换
-（新 kid 先生成、旧 kid 保留 retired 窗口、到期回收）可复用 `SecretSnapshot` 双窗口装配。
-远端 JWKS 源的热刷新沿用既有 `IJwtKeyResolver` 端口，不在本切片改动。
+- 发布侧 `RotatingJwtKeySet::jwks()` 输出在役公钥 + 上一代公钥（宽限窗口）+ 静态 retired
+  公钥；每个 `kid` 独立可辨。`rotate()` 后上一代进入窗口，再下一次成功轮换即把更早一代
+  挤出。
+- 验签侧 `verification_resolver()` 用 `StaticKeyResolver::push_jwk` 装载在役 / 上一代 /
+  静态 retired 三代密钥；既有 `RetiredSigningKeys` 与 local-first resolver 机制保留不变。
+- 远端 JWKS 源的热刷新仍走既有 `IJwtKeyResolver` 端口，本切片未改动。
 
-### 6.3 服务凭据（oauth2）
+### 6.3 oauth2 服务凭据轮换（client assertion / client credentials）
 
-`ClientCredentialsClient` / assertion 当前持有静态 client_id/secret / 签名 key。轮换接入点：
-凭据改为从快照读取，令牌缓存提供既有 `invalidate()` 在轮换后清空；private_key_jwt 签名 key
-的轮换需要在解析成功后整代替换，失败保留旧 key。既有静态构造路径保持不变。
+- `RotatingAssertionKey`：`initial(config: &PrivateKeyJwtConfig)` 解析初始私钥；
+  `rotate_pem(private_pem: &str) -> Result<()>` 经快照 `try_reload` 整代替换，解析失败
+  保留旧钥并记 retained；`current()`（pub(crate)）与 `metrics()` 暴露在役代际与低基数
+  计数。`Debug` 只带诊断信息，不落私钥材料。
+- `ClientCredentialsClient::new_with_rotating_secret(config, http, clock, snapshot)` 与
+  `new_with_rotating_assertion(config, http, clock, Arc<RotatingAssertionKey>)` 为加性构造；
+  既有 `new` 路径两个轮换字段置 `None`。`build_request` 优先级：轮换 assertion → 静态
+  `config.assertion` → 轮换 secret 在役值 / 静态 `client_secret`。
+- 轮换后已缓存的 access token 仍存活到刷新点；需要强制下次交换使用新钥时调用既有
+  `invalidate()`（见 §6.4）。
+
+### 6.4 真实限制（未伪造完成）
+
+- **缓存令牌存活期**：oauth2 已缓存 access token 在凭据轮换后仍有效到其过期 / 刷新提前量
+  点；轮换不会追溯吊销在途授权。调用方在轮换窗口后按需 `invalidate()` 强制下次交换用新钥。
+- **组合根未自动接线**：新轮换入口是加性构造函数，供 DI / 组合根注册使用；`HostBuilder` /
+  既有 `Jwt.Secret` / `Jwt.Signing` / `RetiredSigningKeys` 启动路径未自动挂载快照，静态
+  启动行为不变。
+- **外部命令占位**：`CommandSecretProvider` 仍是 fail-closed 占位（解析为 `Unavailable`），
+  尚未实现 argv / 超时 / 降权 / 输出解析。
+- **连接复用边界**：mTLS 轮换只对握手后的新连接生效；池化 / 在途连接沿用旧身份（§3.2）。
 
 ## 7. 测试证据
 
@@ -165,6 +197,11 @@
 - client `client_identity`：有效对解析与 Debug 脱敏、空链 / 错配密钥拒绝、快照代际替换与失败
   保留、resolver 最新身份与空身份省略。
 - host PDP：`RotatingBearerSource` 读取最新代际并保留上一代。
+- host JWT：轮换 HS256 旧令牌在窗口内仍可验签、新令牌用新钥、窗口结束后旧钥被拒；轮换失败
+  保留旧秘密；`RotatingJwtKeySet` 轮换后 JWKS 同时含旧新公钥、旧令牌可验、下一代轮换后旧钥
+  从验签窗口移除。
+- oauth2：轮换 assertion 后新断言用新钥验签、旧断言旧钥仍可验、旧钥验新断言失败；轮换 secret
+  后下次取令牌用在役新钥、上一代留在窗口内；解析失败保留旧凭据。
 
 门禁：`cargo +1.99.1 fmt --all -- --check`、`cargo +1.99.1 clippy --workspace --all-targets
 -- -D warnings`、相关包测试（尽量全 workspace）。

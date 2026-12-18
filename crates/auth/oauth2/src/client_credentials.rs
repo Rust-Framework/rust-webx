@@ -48,10 +48,12 @@ use tokio::time::timeout;
 use url::Url;
 use webx_client::{HttpClientError, IHttpClient, OutboundRequest};
 use webx_core::error::{Error, Result};
+use webx_core::secret_rotation::ISecretSnapshot;
+use webx_core::secrets::SecretValue;
 use webx_core::security::IClientCredentials;
 use webx_core::time::IClock;
 
-use crate::client_assertion::{PrivateKeyJwtConfig, SigningKey};
+use crate::client_assertion::{PrivateKeyJwtConfig, RotatingAssertionKey, SigningKey};
 
 /// The machine token, defined once in `rust-webx-core`
 /// ([`webx_core::security::ServiceToken`]) so call sites depend on the port, not
@@ -242,6 +244,11 @@ pub struct ClientCredentialsClient {
     cache: Mutex<Cache>,
     /// Parsed RFC 7523 signing key; `None` for shared-secret authentication.
     signing_key: Option<SigningKey>,
+    /// Rotating shared-secret snapshot (current + previous generation); `None`
+    /// keeps the static `config.client_secret` path.
+    rotating_secret: Option<Arc<dyn ISecretSnapshot<SecretValue>>>,
+    /// Rotating RFC 7523 signing-key holder; `None` keeps the static parsed key.
+    rotating_signing: Option<Arc<RotatingAssertionKey>>,
 }
 
 impl fmt::Debug for ClientCredentialsClient {
@@ -278,7 +285,7 @@ impl ClientCredentialsClient {
         // Parse the signing key up front so a malformed PEM fails at start-up,
         // not on the first outbound call. The key is held outside `Debug`.
         let signing_key = match &config.assertion {
-            Some(jwt) => Some(SigningKey::from_pem(&jwt.private_key_pem)?),
+            Some(jwt) => Some(SigningKey::from_pem(jwt.private_key_pem.as_str())?),
             None => None,
         };
         Ok(Self {
@@ -287,6 +294,56 @@ impl ClientCredentialsClient {
             clock,
             cache: Mutex::new(Cache::new()),
             signing_key,
+            rotating_secret: None,
+            rotating_signing: None,
+        })
+    }
+
+    /// Build a client whose shared secret is a hot-rotating snapshot.
+    ///
+    /// The active secret is read on every token exchange; the previous generation
+    /// stays in the snapshot window so an old secret still works in flight. A
+    /// cached access token remains valid until its refresh point; call
+    /// [`Self::invalidate`] after a rotation to force an immediate fresh exchange.
+    pub fn new_with_rotating_secret(
+        config: ClientCredentialsConfig,
+        http: Arc<dyn IHttpClient>,
+        clock: Arc<dyn IClock>,
+        secret: Arc<dyn ISecretSnapshot<SecretValue>>,
+    ) -> Result<Self> {
+        validate_config(&config)?;
+        Ok(Self {
+            config,
+            http,
+            clock,
+            cache: Mutex::new(Cache::new()),
+            signing_key: None,
+            rotating_secret: Some(secret),
+            rotating_signing: None,
+        })
+    }
+
+    /// Build a client whose RFC 7523 signing key is a hot-rotating holder.
+    ///
+    /// The active assertion key is read on every token exchange; the previous
+    /// generation stays in the holder's window. A malformed rotated key fails the
+    /// rotation without touching the active key. Call [`Self::invalidate`] after
+    /// a rotation to force an immediate fresh exchange with the new assertion.
+    pub fn new_with_rotating_assertion(
+        config: ClientCredentialsConfig,
+        http: Arc<dyn IHttpClient>,
+        clock: Arc<dyn IClock>,
+        keys: Arc<RotatingAssertionKey>,
+    ) -> Result<Self> {
+        validate_config(&config)?;
+        Ok(Self {
+            config,
+            http,
+            clock,
+            cache: Mutex::new(Cache::new()),
+            signing_key: None,
+            rotating_secret: None,
+            rotating_signing: Some(keys),
         })
     }
 
@@ -429,44 +486,66 @@ impl ClientCredentialsClient {
                 "application/x-www-form-urlencoded".to_string(),
             ),
         ];
-        match &self.config.assertion {
+        if let Some(rotating) = &self.rotating_signing {
+            // RFC 7523 `private_key_jwt` from the rotating active key. The
+            // client id rides the assertion (`iss`/`sub`), not the body.
+            let jwt = self
+                .config
+                .assertion
+                .as_ref()
+                .expect("rotating assertion requires a PrivateKeyJwtConfig");
+            let audience = jwt
+                .audience
+                .clone()
+                .unwrap_or_else(|| self.config.token_endpoint.trim().to_string());
+            let assertion = rotating.current().assertion(
+                &self.config.client_id,
+                &audience,
+                self.clock.as_ref(),
+                jwt.assertion_ttl,
+            )?;
+            params.push((
+                "client_assertion_type".to_string(),
+                ASSERTION_TYPE.to_string(),
+            ));
+            params.push(("client_assertion".to_string(), assertion));
+        } else if let Some(jwt) = &self.config.assertion {
             // RFC 7523 `private_key_jwt`: the assertion replaces the secret.
             // The client id rides the assertion (`iss`/`sub`), not the body.
-            Some(jwt) => {
-                let audience = jwt
-                    .audience
-                    .clone()
-                    .unwrap_or_else(|| self.config.token_endpoint.trim().to_string());
-                let assertion = self
-                    .signing_key
-                    .as_ref()
-                    .expect("the signing key is parsed at construction")
-                    .assertion(
-                        &self.config.client_id,
-                        &audience,
-                        self.clock.as_ref(),
-                        jwt.assertion_ttl,
-                    )?;
-                params.push((
-                    "client_assertion_type".to_string(),
-                    ASSERTION_TYPE.to_string(),
-                ));
-                params.push(("client_assertion".to_string(), assertion));
-            }
-            None => match self.config.client_auth {
+            let audience = jwt
+                .audience
+                .clone()
+                .unwrap_or_else(|| self.config.token_endpoint.trim().to_string());
+            let assertion = self
+                .signing_key
+                .as_ref()
+                .expect("the signing key is parsed at construction")
+                .assertion(
+                    &self.config.client_id,
+                    &audience,
+                    self.clock.as_ref(),
+                    jwt.assertion_ttl,
+                )?;
+            params.push((
+                "client_assertion_type".to_string(),
+                ASSERTION_TYPE.to_string(),
+            ));
+            params.push(("client_assertion".to_string(), assertion));
+        } else {
+            let secret = match &self.rotating_secret {
+                Some(rotating) => rotating.current().expose().to_string(),
+                None => self.config.client_secret.clone(),
+            };
+            match self.config.client_auth {
                 ClientSecretAuth::Basic => {
-                    let credentials =
-                        basic_credentials(&self.config.client_id, &self.config.client_secret);
+                    let credentials = basic_credentials(&self.config.client_id, &secret);
                     headers.push(("authorization".to_string(), format!("Basic {credentials}")));
                 }
                 ClientSecretAuth::Post => {
                     params.push(("client_id".to_string(), self.config.client_id.clone()));
-                    params.push((
-                        "client_secret".to_string(),
-                        self.config.client_secret.clone(),
-                    ));
+                    params.push(("client_secret".to_string(), secret));
                 }
-            },
+            }
         }
         Ok((form_encode(&params), headers))
     }

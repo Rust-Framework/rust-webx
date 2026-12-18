@@ -42,7 +42,7 @@ pub mod wechat;
 pub use alipay::{AlipayClient, AlipayConfig, AlipayToken};
 
 pub use client::{OAuth2Authorization, OAuth2Client, OAuth2Config, OAuth2Token, OAuth2User};
-pub use client_assertion::PrivateKeyJwtConfig;
+pub use client_assertion::{PrivateKeyJwtConfig, RotatingAssertionKey};
 pub use client_credentials::{
     ClientCredentialsClient, ClientCredentialsConfig, ClientSecretAuth, ServiceToken,
 };

@@ -72,7 +72,8 @@
 //! ```
 
 use jsonwebtoken::{
-    decode, decode_header, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation,
+    decode, decode_header, encode, Algorithm, DecodingKey, EncodingKey, Header, TokenData,
+    Validation,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -91,6 +92,8 @@ use webx_core::config::{
 use webx_core::error::{Error, Result};
 use webx_core::http::IHttpContext;
 use webx_core::middleware::IMiddleware;
+use webx_core::secret_rotation::{ISecretSnapshot, RotationMetrics, SecretSnapshot};
+use webx_core::secrets::SecretValue;
 use webx_core::security::{ISessionStore, ITokenIssuer, IssuedToken, TokenClaims};
 
 use crate::auth_jwks::{IJwtKeyResolver, Jwk, JwkSet, StaticKeyResolver};
@@ -1269,6 +1272,111 @@ impl JwtKeySet {
     }
 }
 
+/// Hot-rotating asymmetric signing-key set (W-13).
+///
+/// Holds the active signing key and retains the previous active generation in
+/// the publication / verification window. A successful [`Self::rotate`] atomically
+/// promotes the active key to the previous slot; a failed reload never installs a
+/// bad key (the snapshot keeps the current generation). The static `retired`
+/// list mirrors the existing `Jwt.RetiredSigningKeys` configuration.
+///
+/// This is an additive seam: the existing [`JwtKeySet`] startup-loaded path is
+/// unchanged.
+pub struct RotatingJwtKeySet {
+    keys: Arc<SecretSnapshot<Arc<JwtSigningKey>>>,
+    retired: Vec<Jwk>,
+}
+
+impl std::fmt::Debug for RotatingJwtKeySet {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let window = self.keys.window();
+        let active = window.current().key_id().to_string();
+        let previous = window
+            .previous()
+            .map(|previous| previous.key_id().to_string());
+        let retired = self.retired_key_ids();
+        formatter
+            .debug_struct("RotatingJwtKeySet")
+            .field("active", &active)
+            .field("previous", &previous)
+            .field("retired", &retired)
+            .finish()
+    }
+}
+
+impl RotatingJwtKeySet {
+    /// Start from the initial active signing key; no static retired keys.
+    pub fn initial(active: JwtSigningKey) -> Self {
+        Self::with_retired(active, Vec::new())
+    }
+
+    /// Start from the active key plus static retired public keys (the existing
+    /// `Jwt.RetiredSigningKeys` configuration).
+    pub fn with_retired(active: JwtSigningKey, retired: Vec<Jwk>) -> Self {
+        Self {
+            keys: Arc::new(SecretSnapshot::new(Arc::new(active))),
+            retired,
+        }
+    }
+
+    /// Atomically rotate to a new active key. The previous active enters the
+    /// previous-generation verification window; the generation counter advances.
+    pub fn rotate(&self, next: JwtSigningKey) {
+        self.keys.set(Arc::new(next));
+    }
+
+    /// The active signing key new tokens are signed with.
+    pub fn active(&self) -> Arc<JwtSigningKey> {
+        Arc::clone(&self.keys.window().current)
+    }
+
+    /// The previous active generation, when one has been rotated away.
+    pub fn previous(&self) -> Option<Arc<JwtSigningKey>> {
+        self.keys
+            .window()
+            .previous
+            .as_ref()
+            .map(|p| Arc::clone(p.as_ref()))
+    }
+
+    /// Published JWKS: the active public key, the previous active public key
+    /// (grace window), and every static retired public key.
+    pub fn jwks(&self) -> JwkSet {
+        let window = self.keys.window();
+        let mut set = JwkSet::single(window.current().public_jwk());
+        if let Some(previous) = &window.previous {
+            set.keys.push(previous.public_jwk());
+        }
+        set.keys.extend(self.retired.iter().cloned());
+        set
+    }
+
+    /// Verification resolver covering the active, previous and retired keys.
+    pub fn verification_resolver(&self) -> Arc<dyn IJwtKeyResolver> {
+        let mut resolver = StaticKeyResolver::new();
+        for jwk in &self.jwks().keys {
+            // Keys here are built from parsed material; a push failure means the
+            // key is unusable and must be logged, not silently dropped.
+            if let Err(error) = resolver.push_jwk(jwk) {
+                tracing::error!(%error, "rotating JWT signing key skipped by the verification resolver");
+            }
+        }
+        Arc::new(resolver)
+    }
+
+    /// Low-cardinality rotation counters (rotated / retained).
+    pub fn metrics(&self) -> RotationMetrics {
+        self.keys.metrics_snapshot()
+    }
+
+    fn retired_key_ids(&self) -> Vec<&str> {
+        self.retired
+            .iter()
+            .map(|jwk| jwk.kid.as_deref().unwrap_or(""))
+            .collect()
+    }
+}
+
 /// Reject `HS256` for local signing: it stays on `Jwt.Secret`.
 fn require_asymmetric_algorithm(label: &str, algorithm: JwtAlgorithm) -> Result<JwtAlgorithm> {
     if algorithm == JwtAlgorithm::Hs256 {
@@ -1467,6 +1575,9 @@ fn resolve_synchronously(
 pub struct JwtAuth {
     decoding_key: Option<DecodingKey>,
     key_resolver: Option<Arc<dyn IJwtKeyResolver>>,
+    /// Additive rotating HS256 secret snapshot (current + previous generation).
+    /// When set, the fixed [`Self::decoding_key`] is ignored for HS256 verification.
+    rotating_hmac: Option<Arc<dyn ISecretSnapshot<SecretValue>>>,
     validation: Validation,
     max_token_bytes: usize,
     invalid_token_behavior: InvalidTokenBehavior,
@@ -1491,6 +1602,7 @@ impl JwtAuth {
         Self {
             decoding_key: Some(decoding_key),
             key_resolver: None,
+            rotating_hmac: None,
             validation,
             max_token_bytes: DEFAULT_MAX_TOKEN_BYTES,
             invalid_token_behavior: InvalidTokenBehavior::Anonymous,
@@ -1507,6 +1619,7 @@ impl JwtAuth {
         Self {
             decoding_key: Some(decoding_key),
             key_resolver: None,
+            rotating_hmac: None,
             validation: validation.jsonwebtoken_validation(),
             max_token_bytes: validation.max_token_bytes,
             invalid_token_behavior: validation.invalid_token_behavior,
@@ -1529,6 +1642,31 @@ impl JwtAuth {
         Self {
             decoding_key,
             key_resolver: Some(resolver),
+            rotating_hmac: None,
+            validation: validation.jsonwebtoken_validation(),
+            max_token_bytes: validation.max_token_bytes,
+            invalid_token_behavior: validation.invalid_token_behavior,
+            scope_claim: validation.scope_claim.clone(),
+            scope_separator: validation.scope_separator.clone(),
+            require_scope: validation.require_scope,
+            scope_as_permissions: validation.scope_as_permissions,
+        }
+    }
+
+    /// Build from a validated [`JwtValidation`] plus a rotating HS256 secret
+    /// snapshot.
+    ///
+    /// Tokens are verified against the active secret first, then the previous
+    /// generation, so a token minted before a rotation still verifies inside
+    /// the grace window. The fixed `decoding_key` is not consulted in this mode.
+    pub fn from_validation_with_rotating_secret(
+        validation: &JwtValidation,
+        snapshot: Arc<dyn ISecretSnapshot<SecretValue>>,
+    ) -> Self {
+        Self {
+            decoding_key: None,
+            key_resolver: None,
+            rotating_hmac: Some(snapshot),
             validation: validation.jsonwebtoken_validation(),
             max_token_bytes: validation.max_token_bytes,
             invalid_token_behavior: validation.invalid_token_behavior,
@@ -1598,6 +1736,42 @@ impl JwtAuth {
         let now = unix_now();
         issued_at <= now.saturating_add(self.validation.leeway)
     }
+
+    /// Decode an HS256 token against the rotating secret snapshot (current, then
+    /// previous generation), or the fixed `decoding_key` in the static path.
+    ///
+    /// The first generation that verifies wins; every failed generation is
+    /// recorded so a rotation that left only a bad secret is observable.
+    fn decode_hs256(&self, token: &str, validation: &Validation) -> Result<TokenData<RawClaims>> {
+        if let Some(rotating) = &self.rotating_hmac {
+            let window = rotating.window();
+            let mut keys = vec![DecodingKey::from_secret(
+                window.current().expose().as_bytes(),
+            )];
+            if let Some(previous) = window.previous() {
+                keys.push(DecodingKey::from_secret(previous.expose().as_bytes()));
+            }
+            let mut last_error: Option<jsonwebtoken::errors::Error> = None;
+            for key in keys {
+                match decode::<RawClaims>(token, &key, validation) {
+                    Ok(data) => return Ok(data),
+                    Err(error) => last_error = Some(error),
+                }
+            }
+            Err(Error::unauthorized(format!(
+                "JWT decode failed: {}",
+                last_error.expect("at least one HS256 key is configured")
+            )))
+        } else {
+            let Some(key) = &self.decoding_key else {
+                return Err(Error::unauthorized(
+                    "no JWT verification key is configured".to_string(),
+                ));
+            };
+            decode::<RawClaims>(token, key, validation)
+                .map_err(|error| Error::unauthorized(format!("JWT decode failed: {error}")))
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -1655,10 +1829,7 @@ impl JwtAuth {
             let mut validation = self.validation.clone();
             validation.algorithms = vec![header.alg];
             if header.alg == Algorithm::HS256 {
-                let Some(key) = &self.decoding_key else {
-                    return self.reject("HS256 token but no Jwt.Secret is configured");
-                };
-                decode::<RawClaims>(token, key, &validation)
+                self.decode_hs256(token, &validation)
             } else {
                 let kid = header.kid.as_deref().unwrap_or("");
                 let (key, bound_issuer) = match resolver.resolve_bound(kid, header.alg).await {
@@ -1671,12 +1842,10 @@ impl JwtAuth {
                 };
                 key_issuer = bound_issuer;
                 decode::<RawClaims>(token, key.as_ref(), &validation)
+                    .map_err(|error| Error::unauthorized(format!("JWT decode failed: {error}")))
             }
         } else {
-            let Some(key) = &self.decoding_key else {
-                return self.reject("no JWT verification key is configured");
-            };
-            decode::<RawClaims>(token, key, &self.validation)
+            self.decode_hs256(token, &self.validation)
         };
 
         let token_data = match decoded {
@@ -1762,6 +1931,10 @@ enum SigningMaterial {
     Hs256(EncodingKey),
     /// Local asymmetric key set (`Jwt.Signing`), which also verifies itself.
     Asymmetric(Arc<JwtKeySet>),
+    /// Hot-rotating HS256 secret snapshot (current + previous generation).
+    RotatingHs256(Arc<dyn ISecretSnapshot<SecretValue>>),
+    /// Hot-rotating asymmetric signing-key set (active + previous generation).
+    RotatingKeySet(Arc<RotatingJwtKeySet>),
 }
 
 /// JWT token issuer — the default [`ITokenIssuer`].
@@ -1820,6 +1993,37 @@ impl JwtTokenIssuer {
     pub fn from_key_set(keys: Arc<JwtKeySet>, default_lifetime: Duration) -> Self {
         Self {
             material: SigningMaterial::Asymmetric(keys),
+            default_lifetime,
+            issuer: None,
+            audience: None,
+        }
+    }
+
+    /// Build a rotating HS256 issuer from a hot secret snapshot.
+    ///
+    /// The active secret is read on every issuance; a rotated secret applies to
+    /// tokens minted after the snapshot update. The verification side pairs this
+    /// with a rotating secret verifier so tokens signed by the previous
+    /// generation still verify inside the grace window.
+    pub fn from_rotating_secret(
+        snapshot: Arc<dyn ISecretSnapshot<SecretValue>>,
+        default_lifetime: Duration,
+    ) -> Self {
+        Self {
+            material: SigningMaterial::RotatingHs256(snapshot),
+            default_lifetime,
+            issuer: None,
+            audience: None,
+        }
+    }
+
+    /// Build an asymmetric issuer backed by a hot-rotating signing-key set.
+    ///
+    /// New tokens are signed with the active key; the previous generation and
+    /// static retired keys remain in the published JWKS and verification resolver.
+    pub fn from_rotating_key_set(keys: Arc<RotatingJwtKeySet>, default_lifetime: Duration) -> Self {
+        Self {
+            material: SigningMaterial::RotatingKeySet(keys),
             default_lifetime,
             issuer: None,
             audience: None,
@@ -1888,6 +2092,17 @@ impl ITokenIssuer for JwtTokenIssuer {
                 encode(&Header::default(), &claims, encoding_key)
             }
             SigningMaterial::Asymmetric(keys) => {
+                let active = keys.active();
+                let mut header = Header::new(jsonwebtoken_algorithm(active.algorithm()));
+                header.kid = Some(active.key_id().to_string());
+                encode(&header, &claims, &active.encoding_key)
+            }
+            SigningMaterial::RotatingHs256(snapshot) => {
+                let secret = snapshot.current();
+                let encoding_key = EncodingKey::from_secret(secret.expose().as_bytes());
+                encode(&Header::default(), &claims, &encoding_key)
+            }
+            SigningMaterial::RotatingKeySet(keys) => {
                 let active = keys.active();
                 let mut header = Header::new(jsonwebtoken_algorithm(active.algorithm()));
                 header.kid = Some(active.key_id().to_string());
@@ -2182,4 +2397,72 @@ fn verify_secret_file_permissions(path: &Path) -> Result<()> {
 #[cfg(not(unix))]
 fn verify_secret_file_permissions(_path: &Path) -> Result<()> {
     Ok(())
+}
+
+#[cfg(test)]
+mod rotation_tests {
+    use super::*;
+
+    fn validation() -> JwtValidation {
+        JwtValidation::builder()
+            .algorithms([JwtAlgorithm::Hs256])
+            .build()
+            .expect("HS256 validation builds")
+    }
+
+    #[tokio::test]
+    async fn rotating_hmac_keeps_old_token_in_window_then_drops_it() {
+        let concrete = Arc::new(SecretSnapshot::new(SecretValue::new("old-secret")));
+        let snapshot: Arc<dyn ISecretSnapshot<SecretValue>> =
+            Arc::clone(&concrete) as Arc<dyn ISecretSnapshot<SecretValue>>;
+        let auth =
+            JwtAuth::from_validation_with_rotating_secret(&validation(), Arc::clone(&snapshot));
+        let issuer =
+            JwtTokenIssuer::from_rotating_secret(Arc::clone(&snapshot), Duration::from_secs(3600));
+
+        let old = issuer
+            .issue(TokenClaims::new("user-1"))
+            .await
+            .expect("issue old token");
+        // The active generation verifies; JwtAuth decodes against the same snapshot.
+        let active = DecodingKey::from_secret(snapshot.current().expose().as_bytes());
+        assert!(
+            decode::<RawClaims>(&old.token, &active, &Validation::new(Algorithm::HS256)).is_ok()
+        );
+        assert!(auth.decode_hs256(&old.token, &auth.validation).is_ok());
+
+        concrete.set(SecretValue::new("new-secret"));
+        let new = issuer
+            .issue(TokenClaims::new("user-1"))
+            .await
+            .expect("issue new token");
+        assert!(auth.decode_hs256(&new.token, &auth.validation).is_ok());
+        // The old token still verifies against the previous generation in the window.
+        let previous = snapshot.previous().expect("previous in window");
+        let prev_key = DecodingKey::from_secret(previous.expose().as_bytes());
+        assert!(
+            decode::<RawClaims>(&old.token, &prev_key, &Validation::new(Algorithm::HS256)).is_ok()
+        );
+        assert!(auth.decode_hs256(&old.token, &auth.validation).is_ok());
+
+        // A second rotation drops the first generation from the window.
+        concrete.set(SecretValue::new("third-secret"));
+        assert!(auth.decode_hs256(&old.token, &auth.validation).is_err());
+        let fresh = issuer
+            .issue(TokenClaims::new("user-1"))
+            .await
+            .expect("issue fresh token");
+        assert!(auth.decode_hs256(&fresh.token, &auth.validation).is_ok());
+    }
+
+    #[test]
+    fn rotating_hmac_failed_reload_keeps_the_old_secret() {
+        let snapshot = Arc::new(SecretSnapshot::new(SecretValue::new("live-secret")));
+        let retained =
+            snapshot.try_reload(|| Err::<SecretValue, Error>(Error::unavailable("unavailable")));
+        assert!(retained.is_err());
+        assert_eq!(snapshot.current().expose(), "live-secret");
+        assert!(snapshot.previous().is_none());
+        assert_eq!(snapshot.metrics_snapshot().retained_total, 1);
+    }
 }

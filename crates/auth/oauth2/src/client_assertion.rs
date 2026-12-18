@@ -16,6 +16,7 @@
 //! of on the first call.
 
 use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -26,6 +27,7 @@ use rsa::{Pkcs1v15Sign, PrivateKey};
 use serde_json::json;
 use uuid::Uuid;
 use webx_core::error::{Error, Result};
+use webx_core::secret_rotation::{ISecretSnapshot, RotationMetrics, SecretSnapshot};
 use webx_core::time::IClock;
 
 /// Assertion lifetime floor: a zero/negative expiry is rejected outright by
@@ -167,6 +169,52 @@ impl SigningKey {
             .sign(Pkcs1v15Sign::new::<Sha256>(), &digest)
             .map_err(|_| Error::di("OAuth2 private_key_jwt assertion signing failed"))?;
         Ok(format!("{signing_input}.{}", b64url(signature)))
+    }
+}
+
+/// Hot-rotating RFC 7523 signing-key holder (W-13).
+///
+/// Holds the active signing key and retains the previous generation in the
+/// verification window. A key that fails to parse keeps the current key and
+/// records a retention; the old generation stays available so an assertion
+/// minted before the rotation still verifies for its short lifetime.
+pub struct RotatingAssertionKey {
+    inner: Arc<SecretSnapshot<SigningKey>>,
+}
+
+impl fmt::Debug for RotatingAssertionKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RotatingAssertionKey")
+            .field("version", &self.inner.window().version)
+            .finish()
+    }
+}
+
+impl RotatingAssertionKey {
+    /// Start from the signing key described by `config`.
+    pub fn initial(config: &PrivateKeyJwtConfig) -> Result<Self> {
+        let key = SigningKey::from_pem(config.private_key_pem.as_str())?;
+        Ok(Self {
+            inner: Arc::new(SecretSnapshot::new(key)),
+        })
+    }
+
+    /// Rotate to a new PEM private key.
+    ///
+    /// A parse failure leaves the active key in place and records a retention;
+    /// the previous generation remains available in the window.
+    pub fn rotate_pem(&self, private_pem: &str) -> Result<()> {
+        self.inner.try_reload(|| SigningKey::from_pem(private_pem))
+    }
+
+    /// The active signing key.
+    pub(crate) fn current(&self) -> Arc<SigningKey> {
+        self.inner.current()
+    }
+
+    /// Low-cardinality rotation counters.
+    pub fn metrics(&self) -> RotationMetrics {
+        self.inner.metrics_snapshot()
     }
 }
 

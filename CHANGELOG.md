@@ -301,10 +301,23 @@ transport/SHM/RPC/dependency).**
 - **PDP bearer dynamic resolution.** `RotatingBearerSource` reads a rotating secret snapshot per
   check through the additive `HttpAuthorizationClient::new_with_rotating_bearer` constructor; the
   static and store-backed bearer paths are unchanged.
+- **JWT signing-key rotation.** Additive `JwtTokenIssuer::from_rotating_secret` /
+  `from_rotating_key_set` and `JwtAuth::from_validation_with_rotating_secret` hold a hot snapshot
+  with a current/previous dual window. The verifier tries the active secret then the previous
+  generation; a failed reload keeps the old secret. `RotatingJwtKeySet` publishes the active and
+  previous public keys plus static retired keys, and its verification resolver covers the same
+  generations. Static `from_secret` / `from_key_set` and the existing validation constructors keep
+  their exact previous behaviour.
+- **oauth2 service credentials rotation.** `RotatingAssertionKey` parses an initial private key and
+  rotates via `rotate_pem`, retaining the old key on a failed parse;
+  `ClientCredentialsClient::new_with_rotating_secret` / `new_with_rotating_assertion` read the
+  rotating secret or assertion per exchange. The existing `new` constructor is unchanged. A cached
+  access token survives until its refresh point; call `invalidate()` to force the next exchange to
+  use the new credential.
 - **Compatibility.** No public fields were added to existing public structs, existing public enums
-  gained no variants, and the static secret path keeps its exact previous behaviour. JWT signing-key,
-  JWKS verify-window and service-credential runtime wiring remain bounded follow-ups (see
-  `docs/design/secrets-rotation.md` §6).
+  gained no variants, and the static secret path keeps its exact previous behaviour. New rotation
+  fields are private; the composition root does not auto-wire the new constructors. See
+  `docs/design/secrets-rotation.md` §6.4 for the remaining real limits.
 
 ### 简体中文
 
@@ -323,9 +336,18 @@ transport/SHM/RPC/dependency).**
 - **PDP bearer 动态解析。** `RotatingBearerSource` 经加性构造函数
   `HttpAuthorizationClient::new_with_rotating_bearer` 每检查读取轮换快照；静态与 store 来源
   路径不变。
+- **JWT 签名密钥轮换。** 加性的 `JwtTokenIssuer::from_rotating_secret` /
+  `from_rotating_key_set` 与 `JwtAuth::from_validation_with_rotating_secret` 持有热快照与
+  当前/上一代双窗口；验签先试当前秘密、再试上一代，轮换失败保留旧秘密。`RotatingJwtKeySet`
+  发布在役与上一代公钥及静态 retired 公钥，验签 resolver 覆盖同三代密钥。静态
+  `from_secret` / `from_key_set` 与既有验签构造函数行为不变。
+- **oauth2 服务凭据轮换。** `RotatingAssertionKey` 解析初始私钥并经 `rotate_pem` 轮换，解析
+  失败保留旧钥；`ClientCredentialsClient::new_with_rotating_secret` /
+  `new_with_rotating_assertion` 每次交换读取轮换 secret 或 assertion。既有 `new` 构造不变。
+  已缓存的 access token 存活到刷新点；如需强制下次交换用新钥，调用 `invalidate()`。
 - **兼容性。** 既有公开 struct 未加公开字段，既有公开 enum 未加变体，静态密钥路径行为与此前
-  完全一致。JWT 签名密钥、JWKS 验签窗口与服务凭据的运行时装配为有界后续项（见
-  `docs/design/secrets-rotation.md` §6）。
+  完全一致。新增轮换字段均为私有；组合根未自动接线新构造函数。剩余真实限制见
+  `docs/design/secrets-rotation.md` §6.4。
 
 
 ## [Unreleased] — 协调平面：限流 / 原子预算 / fencing / 选主 / SingleFlight（W-08 / W-09）

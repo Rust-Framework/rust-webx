@@ -16,6 +16,8 @@ use async_trait::async_trait;
 use tokio::sync::{watch, Barrier};
 use webx_client::testing::ok_response;
 use webx_client::{HttpClientError, IHttpClient, OutboundRequest, OutboundResponse};
+use webx_core::secret_rotation::{ISecretSnapshot, SecretSnapshot};
+use webx_core::secrets::SecretValue;
 use webx_core::security::IClientCredentials;
 use webx_core::time::{IClock, TestClock};
 use webx_oauth2::{
@@ -998,4 +1000,61 @@ fn debug_output_redacts_the_secret_and_the_access_token() {
     assert!(debug.contains("<redacted>"));
     assert!(debug.contains("\"read\""));
     assert!(!debug.contains("tok-secret"), "leaked: {debug}");
+}
+
+// ---------------------------------------------------------------- W-13 rotation
+
+#[tokio::test]
+async fn rotating_secret_uses_the_latest_generation_after_invalidate() {
+    let concrete = Arc::new(SecretSnapshot::new(SecretValue::new("old-secret")));
+    let snapshot: Arc<dyn ISecretSnapshot<SecretValue>> =
+        Arc::clone(&concrete) as Arc<dyn ISecretSnapshot<SecretValue>>;
+    let fake = Arc::new(FakeHttp::new(vec![
+        Script::Body(r#"{"access_token":"tok-1","expires_in":3600}"#),
+        Script::Body(r#"{"access_token":"tok-2","expires_in":3600}"#),
+    ]));
+    let http: Arc<dyn IHttpClient> = Arc::clone(&fake) as Arc<dyn IHttpClient>;
+    let clock = Arc::new(TestClock::from_unix(NOW));
+    let client = ClientCredentialsClient::new_with_rotating_secret(
+        ClientCredentialsConfig::new(TOKEN_URL, "svc-client", "ignored", ["read"])
+            .with_client_auth(ClientSecretAuth::Post),
+        http,
+        clock,
+        Arc::clone(&snapshot),
+    )
+    .expect("rotating-secret client builds");
+
+    client.token().await.expect("first token");
+    let first = form_pairs(&fake.requests()[0]);
+    assert_eq!(
+        first.get("client_secret").map(String::as_str),
+        Some("old-secret")
+    );
+
+    // Rotate the secret; the cached token stays valid until a refresh, so the
+    // caller invalidates to force the next exchange to use the new generation.
+    concrete.set(SecretValue::new("new-secret"));
+    assert_eq!(
+        snapshot.previous().expect("previous in window").expose(),
+        "old-secret"
+    );
+    client.invalidate().await;
+    client.token().await.expect("refreshed token");
+    let second = form_pairs(&fake.requests()[1]);
+    assert_eq!(
+        second.get("client_secret").map(String::as_str),
+        Some("new-secret")
+    );
+    assert_eq!(fake.count(), 2);
+}
+
+#[tokio::test]
+async fn rotating_secret_failed_reload_keeps_the_old_generation() {
+    let snapshot = Arc::new(SecretSnapshot::new(SecretValue::new("live-secret")));
+    let attempted: Result<SecretValue, &str> = Err("unavailable");
+    let retained = snapshot.try_reload(|| attempted);
+    assert!(retained.is_err());
+    assert_eq!(snapshot.current().expose(), "live-secret");
+    assert!(snapshot.previous().is_none());
+    assert_eq!(snapshot.metrics_snapshot().retained_total, 1);
 }

@@ -22,7 +22,9 @@ use webx_core::security::{ITokenIssuer, TokenClaims};
 use webx_host::auth_jwks::{
     IJwtKeyResolver, Jwk, JwkSet, LocalFirstKeyResolver, StaticKeyResolver,
 };
-use webx_host::auth_jwt::{JwtKeySet, JwtSigningKey, JwtTokenIssuer, JwtValidation};
+use webx_host::auth_jwt::{
+    JwtKeySet, JwtSigningKey, JwtTokenIssuer, JwtValidation, RotatingJwtKeySet,
+};
 use webx_host::server::Host;
 
 const HS256_SECRET: &str = "f1-auth-signing-test-hs256-secret-32-bytes";
@@ -1151,4 +1153,89 @@ fn pem_shaped_hs256_secret_is_rejected() {
         error.to_string().contains("Jwt.Secret"),
         "the error must name Jwt.Secret: {error}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// W-13 hot rotation: rotating signing key set (active + previous generation)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn rotating_jwks_set_publishes_old_and_new_key_then_drops_old_after_window() {
+    let (old_private, _) = ec_key_pair();
+    let (new_private, _) = ec_key_pair();
+
+    let old_key = JwtSigningKey::from_pem(JwtAlgorithm::Es256, "2026-10-a", old_private.as_bytes())
+        .expect("old signing key");
+    let set = Arc::new(RotatingJwtKeySet::initial(old_key));
+
+    // Old token verifies through the resolver before any rotation.
+    let old_token = es256_token(&old_private, "2026-10-a", "user-old");
+    let resolver = set.verification_resolver();
+    let old_dec = resolver
+        .resolve("2026-10-a", Algorithm::ES256)
+        .await
+        .expect("old kid resolves");
+    decode::<Value>(&old_token, old_dec.as_ref(), &es256_validation()).expect("old token verifies");
+
+    // Rotate to the new active signing key.
+    let new_key = JwtSigningKey::from_pem(JwtAlgorithm::Es256, "2026-11-a", new_private.as_bytes())
+        .expect("new signing key");
+    set.rotate(new_key);
+
+    // The published JWKS carries both the active and the previous generation.
+    let jwks = set.jwks();
+    let kids: Vec<&str> = jwks
+        .keys
+        .iter()
+        .filter_map(|key| key.kid.as_deref())
+        .collect();
+    assert!(
+        kids.contains(&"2026-10-a"),
+        "previous generation is published"
+    );
+    assert!(
+        kids.contains(&"2026-11-a"),
+        "active generation is published"
+    );
+
+    // The old token still verifies against the previous generation; the issuer
+    // signs new tokens with the active kid.
+    let resolver = set.verification_resolver();
+    let old_dec = resolver
+        .resolve("2026-10-a", Algorithm::ES256)
+        .await
+        .expect("old kid still resolves in the window");
+    decode::<Value>(&old_token, old_dec.as_ref(), &es256_validation())
+        .expect("old token still verifies");
+
+    let issuer = JwtTokenIssuer::from_rotating_key_set(Arc::clone(&set), Duration::from_secs(3600));
+    let issued = issuer
+        .issue(TokenClaims::new("user-new"))
+        .await
+        .expect("issue rotated token");
+    assert_eq!(
+        decode_header(&issued.token).expect("header").kid.as_deref(),
+        Some("2026-11-a")
+    );
+
+    // A second rotation promotes the new key to previous and drops the first
+    // generation from the verification window.
+    let (third_private, _) = ec_key_pair();
+    let third_key =
+        JwtSigningKey::from_pem(JwtAlgorithm::Es256, "2026-12-a", third_private.as_bytes())
+            .expect("third signing key");
+    set.rotate(third_key);
+    let resolver = set.verification_resolver();
+    assert!(
+        resolver
+            .resolve("2026-10-a", Algorithm::ES256)
+            .await
+            .is_err(),
+        "the first generation has left the verification window"
+    );
+    // The active generation still resolves.
+    resolver
+        .resolve("2026-12-a", Algorithm::ES256)
+        .await
+        .expect("active kid resolves");
 }

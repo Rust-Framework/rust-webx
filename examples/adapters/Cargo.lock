@@ -2168,22 +2168,24 @@ dependencies = [
 
 [[package]]
 name = "rust-dix"
-version = "1.2.0"
+version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4e05593a5b361ad2790f888c4f14ab380babd1293e631996704f1a8d0c3f1f56"
+checksum = "7d197a4a260b59b4e802f3e9190e92a88e5e7aec1eacdf04f1a3b15ac0f0a660"
 dependencies = [
  "futures",
  "inventory",
  "rust-core",
  "rust-dix-macros",
+ "serde",
+ "serde_json",
  "thiserror 1.0.69",
 ]
 
 [[package]]
 name = "rust-dix-macros"
-version = "1.1.0"
+version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5ffe474e316a318483e9b7cb1698b00c63f17894214a6c00c30007939dae647f"
+checksum = "0ba39cf2a89616a6bfeda4b44dcead7b9a10ae988ef12371d8133098518cc355"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -2275,7 +2277,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-ai"
-version = "2.12.0"
+version = "2.13.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -2293,7 +2295,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-ai-ef"
-version = "2.12.0"
+version = "2.13.0"
 dependencies = [
  "async-trait",
  "rust-ef",
@@ -2308,7 +2310,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-auth-ef"
-version = "2.12.0"
+version = "2.13.0"
 dependencies = [
  "async-trait",
  "rust-ef",
@@ -2321,7 +2323,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-client"
-version = "2.12.0"
+version = "2.13.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2339,12 +2341,13 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tower-service",
+ "tracing",
  "webpki-roots",
 ]
 
 [[package]]
 name = "rust-webx-core"
-version = "2.12.0"
+version = "2.13.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2370,7 +2373,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-engine"
-version = "2.12.0"
+version = "2.13.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2398,7 +2401,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-host"
-version = "2.12.0"
+version = "2.13.0"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -2445,7 +2448,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-idempotency-ef"
-version = "2.12.0"
+version = "2.13.0"
 dependencies = [
  "async-trait",
  "rust-ef",
@@ -2462,7 +2465,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-openapi"
-version = "2.12.0"
+version = "2.13.0"
 dependencies = [
  "inventory",
  "rust-webx-core",
@@ -2471,7 +2474,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-pay"
-version = "2.12.0"
+version = "2.13.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2489,7 +2492,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-pay-ef"
-version = "2.12.0"
+version = "2.13.0"
 dependencies = [
  "async-trait",
  "rust-dix",
@@ -2508,7 +2511,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-spa"
-version = "2.12.0"
+version = "2.13.0"
 dependencies = [
  "async-trait",
  "brotli-decompressor",

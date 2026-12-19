@@ -33,6 +33,7 @@ use crate::health::{
 };
 use crate::memory_cache::{CacheOptions, MemoryCache};
 use crate::metrics::{HttpMetrics, MetricsEndpoint, MetricsMiddleware};
+use crate::openapi::{OpenApiEndpoint, OpenApiExposure};
 use crate::pipeline::MiddlewarePipeline;
 use crate::rate_limit::RateLimitMiddleware;
 use jsonwebtoken::DecodingKey;
@@ -273,6 +274,7 @@ impl MiddlewareSpec {
 pub struct HostBuilder {
     service_configs: Vec<ServiceConfig>,
     mode: AppMode,
+    openapi_exposure: OpenApiExposure,
     spa_source: Option<SpaSource>,
     spa_disabled: bool,
     options_modifiers: Vec<Box<dyn FnOnce(&mut AppOptions) + Send>>,
@@ -436,6 +438,7 @@ impl HostBuilder {
             // 默认从 `APP_ENV` 环境变量解析运行模式；未设置时为 Production。
             // 应用可通过 `.mode()` 显式覆盖（本机开发通常设 APP_ENV=Development）。
             mode: AppMode::from_env(),
+            openapi_exposure: OpenApiExposure::default(),
             spa_source: None,
             spa_disabled: false,
             options_modifiers: Vec::new(),
@@ -640,6 +643,32 @@ impl HostBuilder {
 
     pub fn mode(mut self, mode: AppMode) -> Self {
         self.mode = mode;
+        self
+    }
+
+    /// Choose who may fetch the built-in OpenAPI document endpoints
+    /// (`/api/openapi.json`, `/api/openapi.html`).
+    ///
+    /// * [`OpenApiExposure::Development`] (default) keeps the 2.12.0 behaviour:
+    ///   mounted only when the host runs in [`AppMode::Development`].
+    /// * [`OpenApiExposure::Internal`] mounts the endpoints in every mode and
+    ///   requires an authenticated principal (a service token is enough);
+    ///   anonymous requests receive `401 invalid_token` with a `Bearer`
+    ///   challenge. The host must configure authentication
+    ///   ([`Self::use_authentication`] or [`Self::add_authentication_scheme`]),
+    ///   otherwise startup fails. Layer audience/scope requirements with
+    ///   [`Self::use_route_access`] on `/api/openapi` when needed.
+    /// * [`OpenApiExposure::Off`] never mounts the endpoints.
+    ///
+    /// ```ignore
+    /// Host::builder()
+    ///     .mode(AppMode::Production)
+    ///     .use_authentication()
+    ///     .openapi_exposure(OpenApiExposure::Internal)
+    ///     .build();
+    /// ```
+    pub fn openapi_exposure(mut self, exposure: OpenApiExposure) -> Self {
+        self.openapi_exposure = exposure;
         self
     }
 
@@ -2751,6 +2780,19 @@ impl HostBuilder {
             }
         }
 
+        // Internal OpenAPI exposure is an authenticated surface: a host with
+        // no usable authentication scheme would mount a document nobody can
+        // read (and a misconfigured auth setup would silently turn every
+        // fetch into 401). Fail closed at startup instead.
+        if self.openapi_exposure.requires_authentication() && auth_schemes.is_empty() {
+            return Err(Error::di(
+                "OpenApi.Exposure=Internal requires authentication: call \
+                 use_authentication() with Jwt settings or register a scheme with \
+                 add_authentication_scheme(..)"
+                    .to_string(),
+            ));
+        }
+
         if !auth_schemes.is_empty() {
             let mut middleware = AuthenticationMiddleware::new(auth_schemes)
                 .with_route_policies(self.auth_route_policies.clone())
@@ -3138,16 +3180,23 @@ impl HostBuilder {
             env!("CARGO_PKG_VERSION"),
             localizer.as_ref(),
         );
-        if self.mode == AppMode::Development {
+        let openapi_mounted = self.openapi_exposure.is_mounted(self.mode);
+        if openapi_mounted {
+            let require_auth = self.openapi_exposure.requires_authentication();
             let openapi_bytes = serde_json::to_vec(&openapi_spec).unwrap_or_default();
-            let openapi_json: Arc<dyn IEndpoint> = Arc::new(StaticJsonEndpoint::new(openapi_bytes));
+            let openapi_json: Arc<dyn IEndpoint> = Arc::new(OpenApiEndpoint::new(
+                Arc::new(StaticJsonEndpoint::new(openapi_bytes)),
+                require_auth,
+            ));
             engine_router.try_insert(
                 HttpMethod::Get,
                 "/api/openapi.json",
                 Arc::new(webx_engine::EndpointTarget::new(openapi_json)),
             )?;
-            let openapi_html: Arc<dyn IEndpoint> =
-                Arc::new(StaticHtmlEndpoint { body: APIUI_HTML });
+            let openapi_html: Arc<dyn IEndpoint> = Arc::new(OpenApiEndpoint::new(
+                Arc::new(StaticHtmlEndpoint { body: APIUI_HTML }),
+                require_auth,
+            ));
             engine_router.try_insert(
                 HttpMethod::Get,
                 "/api/openapi.html",
@@ -3290,9 +3339,11 @@ impl HostBuilder {
                     .map(|u| u.replace("0.0.0.0", "localhost"))
                     .collect::<Vec<_>>()
             };
-            for url in &banner_urls {
-                tracing::info!("    OpenAPI:  {}/api/openapi.html", url);
-                tracing::info!("    OpenAPI:  {}/api/openapi.json", url);
+            if openapi_mounted {
+                for url in &banner_urls {
+                    tracing::info!("    OpenAPI:  {}/api/openapi.html", url);
+                    tracing::info!("    OpenAPI:  {}/api/openapi.json", url);
+                }
             }
             tracing::info!("  ----------------------------------------------------------------");
             tracing::info!("");

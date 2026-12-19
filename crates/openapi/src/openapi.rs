@@ -11,6 +11,31 @@
 //! [`EndpointGuid::from_request_id`](webx_core::route::catalog::EndpointGuid::from_request_id)).
 //! `operationId` stays the human-facing camelCase name derived from the request
 //! type; the extensions are the machine-readable join key.
+//!
+//! # `x-webx-authorize` (2.13.0)
+//!
+//! Non-public operations (those carrying `#[authorize]`, static or dynamic)
+//! also emit `x-webx-authorize`, the same declaration the runtime gate and the
+//! endpoint catalog enforce:
+//!
+//! ```json
+//! "x-webx-authorize": {
+//!   "requiresAuth": true,
+//!   "dynamic": false,
+//!   "tenant": false,
+//!   "rules": [{ "roles": ["admin"], "permissions": ["blog.read"] }]
+//! }
+//! ```
+//!
+//! * `rules` keeps declaration order; every rule is ANDed with the others and
+//!   each rule's `roles` / `permissions` are any-of. Empty arrays leave that
+//!   dimension unconstrained (both empty = any authenticated principal).
+//! * The framework's tenant gate is reported as `tenant: true` and is not
+//!   emitted as a role name; the `"authenticated"` role sentinel is normalized
+//!   away (an unconstrained rule is `roles: []`).
+//! * Public operations omit the extension entirely.
+//! * `dynamic: true` means the rules are the requirement handed to registered
+//!   `IDynamicAuthorizer`s; the endpoint still requires authentication.
 
 use serde_json::{json, Value as JsonValue};
 use std::collections::{BTreeSet, HashMap};
@@ -18,6 +43,44 @@ use webx_core::localization::IStringLocalizer;
 use webx_core::route::catalog::EndpointGuid;
 use webx_core::route::scan::{ParamConstraint, ParamMeta, RequestParamEntry, RouteEntry};
 use webx_core::routing::HttpMethod;
+
+/// Build the `x-webx-authorize` extension for a non-public route.
+///
+/// Mirrors `EndpointDescriptor::{authorization, dynamic, requires_auth}`: the
+/// route is non-public when it declares `#[authorize]` or `#[authorize(dynamic)]`.
+/// Returns `None` for public routes so their operations stay unchanged.
+fn authorize_extension(entry: &RouteEntry) -> Option<JsonValue> {
+    let requires_auth = entry.authorization_dynamic || !entry.authorization.is_empty();
+    if !requires_auth {
+        return None;
+    }
+
+    let tenant = entry.authorization.iter().any(|rule| rule.is_tenant());
+    let rules: Vec<JsonValue> = entry
+        .authorization
+        .iter()
+        .filter(|rule| !rule.is_tenant())
+        .map(|rule| {
+            let roles: Vec<&str> = rule
+                .roles
+                .iter()
+                .copied()
+                .filter(|role| *role != "authenticated")
+                .collect();
+            json!({
+                "roles": roles,
+                "permissions": rule.permissions,
+            })
+        })
+        .collect();
+
+    Some(json!({
+        "requiresAuth": true,
+        "dynamic": entry.authorization_dynamic,
+        "tenant": tenant,
+        "rules": rules,
+    }))
+}
 
 /// Generate an OpenAPI 3.0.3 specification from registered routes.
 ///
@@ -107,6 +170,10 @@ pub fn generate_openapi_spec(
             "responses": build_responses(entry.rsp_type, &mut schema_names),
             "tags": [tag],
         });
+
+        if let Some(authorize) = authorize_extension(&entry) {
+            operation["x-webx-authorize"] = authorize;
+        }
 
         let description = localizer.resolve(entry.description).value;
         if !description.is_empty() {

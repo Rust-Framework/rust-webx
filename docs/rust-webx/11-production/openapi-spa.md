@@ -2,12 +2,44 @@
 
 ## OpenAPI 自动生成
 
-框架从编译时收集的路由元数据自动生成 OpenAPI 3.0 规范。两个端点**只在
-Development 下注册**，Production 下不存在：
+框架从编译时收集的路由元数据自动生成 OpenAPI 3.0 规范。两个端点的暴露档位由
+`HostBuilder::openapi_exposure(OpenApiExposure)` 决定（2.13.0 起；默认保持旧行为）：
 
 ```
 GET /api/openapi.json    → OpenAPI 规范 JSON
 GET /api/openapi.html    → 内置 API 文档页
+```
+
+| 档位 | 挂载时机 | 鉴权 |
+|---|---|---|
+| `Development`（默认） | 仅 `AppMode::Development`；Production 不挂载（2.12 行为） | 无额外门禁 |
+| `Internal` | 任何模式都挂载（含 Production） | 必须已认证主体（服务令牌即可）；匿名请求 `401 invalid_token` + `Bearer` 挑战；宿主未配置任何认证方案时启动失败。需要受众/scope 约束时叠加 `use_route_access("/api/openapi", ..)` |
+| `Off` | 任何模式都不挂载（含 Development） | — |
+
+每个非公开操作（声明了 `#[authorize]`，静态或 `dynamic`）还会输出 `x-webx-authorize`
+扩展，与运行时门禁和 `IEndpointCatalog` 的声明同源：
+
+```json
+"x-webx-authorize": {
+  "requiresAuth": true,
+  "dynamic": false,
+  "tenant": false,
+  "rules": [{ "roles": ["admin"], "permissions": ["blog.read"] }]
+}
+```
+
+* `rules` 保持声明顺序；多条规则之间是 AND，单条规则内 `roles` / `permissions` 是
+  any-of；两维皆空表示「任意已认证主体」。
+* 框架的租户门禁以 `tenant: true` 表达，不会把内部哨兵写成角色名；`authenticated`
+  哨兵角色归一化为空列表。
+* 公开端点不输出该扩展。`dynamic: true` 表示规则交给已注册的 `IDynamicAuthorizer`
+  判定，端点本身仍要求已认证。
+
+```rust
+Host::builder()
+    .use_authentication()
+    .openapi_exposure(OpenApiExposure::Internal) // 内网服务发现：服务令牌拉取
+    .build();
 ```
 
 每个操作的 `summary` / `description` 来自端点元数据：`#[display]` / `#[description]` 优先

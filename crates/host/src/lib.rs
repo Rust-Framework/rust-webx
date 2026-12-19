@@ -33,6 +33,7 @@ pub mod login;
 pub mod memory_cache;
 pub mod metrics;
 pub mod notifications;
+pub mod openapi;
 pub mod options_watch;
 #[cfg(feature = "password-argon2")]
 pub mod password_argon2;
@@ -84,6 +85,7 @@ pub use login::*;
 pub use memory_cache::*;
 pub use metrics::*;
 pub use notifications::*;
+pub use openapi::*;
 pub use options_watch::*;
 #[cfg(feature = "password-argon2")]
 pub use password_argon2::*;

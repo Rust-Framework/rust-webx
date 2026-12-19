@@ -2,6 +2,35 @@
 
 All notable changes to **rust-webx** are documented in this file.
 
+## [Unreleased]
+
+### English
+
+**OpenAPI contract and exposure (2.13.0).**
+
+- `webx-openapi`: non-public operations (`#[authorize]`, static or dynamic) now emit
+  `x-webx-authorize` (`requiresAuth`, `dynamic`, `tenant`, `rules`) derived from
+  `RouteEntry.authorization` / `authorization_dynamic`; public operations are unchanged.
+- `webx-host`: new `OpenApiExposure` (`Development` default, `Internal`, `Off`) and
+  `HostBuilder::openapi_exposure(..)`. `Internal` mounts `/api/openapi.json` and
+  `/api/openapi.html` in every mode and requires an authenticated principal
+  (`401 invalid_token` + `Bearer` challenge otherwise); startup fails when no
+  authentication scheme is configured.
+- Umbrella `webx` re-exports `OpenApiExposure`.
+
+### 简体中文
+
+**OpenAPI 契约与暴露档位（2.13.0）。**
+
+- `webx-openapi`：非公开操作（声明了 `#[authorize]`，静态或 dynamic）输出
+  `x-webx-authorize`（`requiresAuth`、`dynamic`、`tenant`、`rules`），与
+  `RouteEntry.authorization` / `authorization_dynamic` 及端点目录同源；公开端点不变。
+- `webx-host`：新增 `OpenApiExposure`（默认 `Development`、`Internal`、`Off`）与
+  `HostBuilder::openapi_exposure(..)`。`Internal` 在任何模式挂载 `/api/openapi.json`
+  与 `/api/openapi.html`，要求已认证主体（匿名返回 `401 invalid_token` + `Bearer`
+  挑战）；宿主未配置认证方案时启动失败。
+- 伞 crate `webx` 重导出 `OpenApiExposure`。
+
 ## [2.12.0] — 2026-12-18 — 生产化基线：安全、协调平面、实时集群、可观测审计与密钥轮换
 
 ### English

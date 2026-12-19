@@ -224,6 +224,7 @@ pub use webx_host::login::{
 pub use webx_host::memory_cache::CacheOptions;
 pub use webx_host::memory_cache::MemoryCache;
 pub use webx_host::notifications::{InMemoryEmailSender, InMemorySmsSender};
+pub use webx_host::openapi::OpenApiExposure;
 #[cfg(feature = "password-argon2")]
 pub use webx_host::password_argon2::{Argon2Params, Argon2PasswordHasher};
 pub use webx_host::pipeline::{HandlerFn, MiddlewarePipeline};

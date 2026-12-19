@@ -65,6 +65,71 @@ inventory::submit! {
     )
 }
 
+// Authorization fixtures for `x-webx-authorize` (2.13.0):
+// multiple rules (ANDed) with any-of roles/permissions per rule.
+inventory::submit! {
+    RouteEntry::new(
+        HttpMethod::Get,
+        "/api/orders",
+        "ListOrdersAuthorizedRequest",
+        "String",
+        TextRef::text("订单列表"),
+        TextRef::text(""),
+        TextRef::text(""),
+        &[],
+        &[
+            AuthorizeRule { roles: &["admin", "auditor"], permissions: &["orders.read"] },
+            AuthorizeRule { roles: &[], permissions: &["orders.export"] },
+        ],
+    )
+}
+
+// Tenant gate only: surfaced as `tenant: true`, never as a role name.
+inventory::submit! {
+    RouteEntry::new(
+        HttpMethod::Get,
+        "/api/tenant-only",
+        "TenantOnlyRequest",
+        "String",
+        TextRef::text("租户门禁"),
+        TextRef::text(""),
+        TextRef::text(""),
+        &[],
+        &[AuthorizeRule::tenant()],
+    )
+}
+
+// Authenticated only: one unconstrained rule.
+inventory::submit! {
+    RouteEntry::new(
+        HttpMethod::Get,
+        "/api/any-authenticated",
+        "AnyAuthenticatedRequest",
+        "String",
+        TextRef::text("任意已认证用户"),
+        TextRef::text(""),
+        TextRef::text(""),
+        &[],
+        &[AuthorizeRule::authenticated()],
+    )
+}
+
+// Dynamic authorization: authenticated, rules handed to dynamic authorizers.
+inventory::submit! {
+    RouteEntry::new(
+        HttpMethod::Get,
+        "/api/dynamic-check",
+        "DynamicCheckRequest",
+        "String",
+        TextRef::text("动态授权"),
+        TextRef::text(""),
+        TextRef::text(""),
+        &[],
+        &[AuthorizeRule { roles: &[], permissions: &["docs.dynamic"] }],
+    )
+    .with_dynamic_authorization()
+}
+
 // A write endpoint: its request body fields become documented properties.
 inventory::submit! {
     RouteEntry::new(
@@ -752,4 +817,130 @@ fn operation_id_stays_the_human_facing_request_name() {
     let create = &spec["paths"]["/api/blog"]["post"];
     assert_eq!(create["operationId"], "createBlog");
     assert_eq!(create["x-webx-endpoint-id"], "CreateBlogRequest");
+}
+
+// ---------------------------------------------------------------------------
+// `x-webx-authorize` extension (2.13.0)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn authorize_extension_mirrors_declared_rules() {
+    let spec = generate_openapi_spec("Test API", "1.0.0", &localizer("zh-CN"));
+
+    // Single static role rule.
+    assert_eq!(
+        spec["paths"]["/api/blog"]["get"]["x-webx-authorize"],
+        serde_json::json!({
+            "requiresAuth": true,
+            "dynamic": false,
+            "tenant": false,
+            "rules": [{ "roles": ["admin"], "permissions": [] }],
+        })
+    );
+
+    // Multiple rules keep declaration order and their any-of lists.
+    let orders = &spec["paths"]["/api/orders"]["get"]["x-webx-authorize"];
+    assert_eq!(
+        orders,
+        &serde_json::json!({
+            "requiresAuth": true,
+            "dynamic": false,
+            "tenant": false,
+            "rules": [
+                { "roles": ["admin", "auditor"], "permissions": ["orders.read"] },
+                { "roles": [], "permissions": ["orders.export"] },
+            ],
+        })
+    );
+
+    // Tenant gate: reported as `tenant: true`, not leaked as a role name.
+    let tenant = &spec["paths"]["/api/tenant-only"]["get"]["x-webx-authorize"];
+    assert_eq!(tenant["tenant"], true);
+    assert_eq!(tenant["requiresAuth"], true);
+    assert_eq!(tenant["rules"], serde_json::json!([]));
+    assert!(!tenant.to_string().contains("__webx_tenant__"));
+
+    // Authenticated-only: one unconstrained rule.
+    let any = &spec["paths"]["/api/any-authenticated"]["get"]["x-webx-authorize"];
+    assert_eq!(
+        any["rules"],
+        serde_json::json!([{ "roles": [], "permissions": [] }])
+    );
+    assert_eq!(any["tenant"], false);
+
+    // Dynamic: authenticated, rules handed to the registered dynamic authorizer.
+    let dynamic = &spec["paths"]["/api/dynamic-check"]["get"]["x-webx-authorize"];
+    assert_eq!(dynamic["dynamic"], true);
+    assert_eq!(dynamic["requiresAuth"], true);
+    assert_eq!(
+        dynamic["rules"],
+        serde_json::json!([{ "roles": [], "permissions": ["docs.dynamic"] }])
+    );
+}
+
+#[test]
+fn public_operations_omit_the_authorize_extension() {
+    let spec = generate_openapi_spec("Test API", "1.0.0", &localizer("zh-CN"));
+    for (path, method) in [
+        ("/api/search", "get"),
+        ("/api/blog", "post"),
+        ("/api/settings", "put"),
+        ("/api/qualified", "get"),
+    ] {
+        let operation = &spec["paths"][path][method];
+        assert!(
+            operation.get("x-webx-authorize").is_none(),
+            "{method} {path} is public and must not emit x-webx-authorize"
+        );
+    }
+}
+
+#[test]
+fn authorize_extension_agrees_with_the_endpoint_catalog() {
+    let catalog = webx_core::route::catalog::EndpointCatalog::try_from_inventory()
+        .expect("test route table has unique endpoint ids");
+    let spec = generate_openapi_spec("Test API", "1.0.0", &localizer("zh-CN"));
+
+    for (path, method, operation) in operations(&spec) {
+        let id = operation["x-webx-endpoint-id"].as_str().unwrap();
+        let descriptor = catalog
+            .get_by_id(id)
+            .unwrap_or_else(|| panic!("{method} {path}: id {id} is not in the catalog"));
+
+        match operation.get("x-webx-authorize") {
+            None => assert!(
+                !descriptor.requires_auth,
+                "{method} {path}: catalog requires auth but the spec omits x-webx-authorize"
+            ),
+            Some(ext) => {
+                assert!(descriptor.requires_auth);
+                assert_eq!(ext["requiresAuth"], serde_json::json!(true));
+                assert_eq!(ext["dynamic"], serde_json::json!(descriptor.dynamic));
+                assert_eq!(
+                    ext["tenant"],
+                    serde_json::json!(descriptor.authorization.iter().any(|r| r.is_tenant())),
+                    "{method} {path}: tenant gate must mirror the catalog"
+                );
+                let expected_rules: Vec<serde_json::Value> = descriptor
+                    .authorization
+                    .iter()
+                    .filter(|r| !r.is_tenant())
+                    .map(|r| {
+                        let roles: Vec<&str> = r
+                            .roles
+                            .iter()
+                            .copied()
+                            .filter(|role| *role != "authenticated")
+                            .collect();
+                        serde_json::json!({ "roles": roles, "permissions": r.permissions })
+                    })
+                    .collect();
+                assert_eq!(
+                    ext["rules"],
+                    serde_json::json!(expected_rules),
+                    "{method} {path}: rules must mirror the catalog"
+                );
+            }
+        }
+    }
 }

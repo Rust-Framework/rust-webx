@@ -130,6 +130,9 @@ pub use webx_core::route::diagnostics::{
 };
 pub use webx_core::route::scan::ParamConstraint;
 pub use webx_core::routing::{HttpMethod, IEndpoint, IRouter, RouteMeta};
+pub use webx_core::schema;
+pub use webx_core::schema::{ResponseSchemaEntry, SchemaEntry, SchemaNode};
+pub use webx_core::schema_node_of;
 pub use webx_core::secrets::{
     ChainSecretStore, EnvSecretStore, FileSecretStore, ISecretProtector, ISecretStore, SecretError,
     SecretRef, SecretValue, PROTECTED_SECRET_PREFIX,
@@ -296,7 +299,7 @@ pub use webx_macros::__webx_max_body_size;
 pub use webx_macros::{__webx_authorize, __webx_category, __webx_description, __webx_display};
 pub use webx_macros::{
     authorize, category, delete, description, display, embed_assets, endpoint, get, handler, main,
-    max_body_size, post, put, WebxRequestMeta,
+    max_body_size, post, put, WebxRequestMeta, WebxSchema,
 };
 
 // --- Re-export rust_dix (for manual registration, #[inject] auto-registration, and module blocks) ---

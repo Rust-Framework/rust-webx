@@ -6,6 +6,7 @@
 //! - `#[webx::main]` / `#[webx::main(embed)]` — application entry + asset embedding
 //! - `#[webx::embed_assets]` — asset table include for integration tests
 //! - `#[derive(WebxRequestMeta)]` — OpenAPI parameter metadata
+//! - `#[derive(WebxSchema)]` — OpenAPI component schema metadata for response DTOs
 //! - `#[authorize]` — declarative route authorization
 //! - `#[display]` / `#[description]` — endpoint name and description resource
 //!   references
@@ -24,6 +25,7 @@ mod app_main;
 mod endpoint;
 mod handler;
 mod request_meta;
+mod schema;
 
 use proc_macro::TokenStream;
 use quote::quote;
@@ -230,6 +232,45 @@ pub fn handler(attr: TokenStream, item: TokenStream) -> TokenStream {
 )]
 pub fn webx_request_meta(input: TokenStream) -> TokenStream {
     request_meta::derive_request_meta(input)
+}
+
+/// `#[derive(WebxSchema)]` — describe a response DTO's JSON shape for OpenAPI.
+///
+/// The derive registers a `webx::SchemaEntry` for the type so the OpenAPI
+/// generator can emit a real `components.schemas` entry (`properties`,
+/// `required`, `nullable`, `enum`, nested `$ref`s, `allOf` for
+/// `#[serde(flatten)]`) instead of the placeholder object.
+///
+/// ```ignore
+/// #[derive(serde::Serialize, webx::WebxSchema)]
+/// #[serde(rename_all = "camelCase")]
+/// pub struct UserView {
+///     pub id: u64,
+///     pub display_name: String,
+///     #[serde(skip_serializing_if = "Option::is_none")]
+///     pub tenant_id: Option<String>,
+/// }
+/// ```
+///
+/// * Serde's serialize-side attributes are honored: `rename`, `rename_all`
+///   (including `serialize = "..."`), `skip`, `skip_serializing`,
+///   `skip_serializing_if`, `flatten`.
+/// * `Option<T>` is `nullable: true`; it stays `required` unless
+///   `skip_serializing_if` can drop the key (serialization semantics).
+/// * Field and type doc comments become `description`.
+/// * Supported shapes: named-field structs, single-field newtypes and unit
+///   enums. Framework wrappers `Vec<T>`, `Option<T>`, `HashMap<K, V>`,
+///   `PagedResult<T>`, `OperationResult<T>` and `CursorPage<T>` are expanded
+///   automatically, both in fields and in route response types.
+/// * `#[webx_schema(name = "...")]` overrides the component key.
+///
+/// Generic DTOs, data-carrying enums and tagged enums are rejected at compile
+/// time (the type would need a schema that cannot be registered per
+/// monomorphization). Types without the derive keep the explicitly marked
+/// placeholder component (`x-webx-placeholder: true`).
+#[proc_macro_derive(WebxSchema, attributes(webx_schema, serde))]
+pub fn webx_schema(input: TokenStream) -> TokenStream {
+    schema::derive_schema(input)
 }
 
 // ---------------------------------------------------------------------------

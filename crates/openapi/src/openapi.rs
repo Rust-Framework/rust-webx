@@ -36,13 +36,27 @@
 //! * Public operations omit the extension entirely.
 //! * `dynamic: true` means the rules are the requirement handed to registered
 //!   `IDynamicAuthorizer`s; the endpoint still requires authentication.
+//!
+//! # Component schemas (2.14.0)
+//!
+//! A response DTO that derives `WebxSchema` registers a
+//! [`SchemaEntry`](webx_core::schema::SchemaEntry); the route macros also
+//! register a [`ResponseSchemaEntry`](webx_core::schema::ResponseSchemaEntry)
+//! for the declared response type (including generic wrappers such as
+//! `Vec<T>` and `PagedResult<T>`). The generator walks those nodes into real
+//! `components.schemas` objects (`properties`, `required`, `nullable`, `enum`,
+//! nested `$ref`, `allOf` for `#[serde(flatten)]`). Referenced types without a
+//! schema entry keep a placeholder component explicitly marked with
+//! `x-webx-placeholder: true`.
 
 use serde_json::{json, Value as JsonValue};
-use std::collections::{BTreeSet, HashMap};
+use std::any::TypeId;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use webx_core::localization::IStringLocalizer;
 use webx_core::route::catalog::EndpointGuid;
 use webx_core::route::scan::{ParamConstraint, ParamMeta, RequestParamEntry, RouteEntry};
 use webx_core::routing::HttpMethod;
+use webx_core::schema::{ObjectSchema, ResponseSchemaEntry, SchemaEntry, SchemaNode};
 
 /// Build the `x-webx-authorize` extension for a non-public route.
 ///
@@ -95,9 +109,10 @@ pub fn generate_openapi_spec(
     localizer: &dyn IStringLocalizer,
 ) -> JsonValue {
     let request_index = RequestParams::collect();
+    let registry = SchemaRegistry::collect();
+    let mut components = Components::new(&registry);
     let mut paths = serde_json::Map::new();
     let mut tags_set = BTreeSet::new();
-    let mut schema_names = BTreeSet::new();
 
     for entry in inventory::iter::<RouteEntry> {
         let entry = entry.clone();
@@ -167,7 +182,7 @@ pub fn generate_openapi_spec(
             "summary": summary,
             "x-webx-endpoint-id": entry.request_id,
             "x-webx-endpoint-guid": endpoint_guid,
-            "responses": build_responses(entry.rsp_type, &mut schema_names),
+            "responses": build_responses(&entry, &mut components),
             "tags": [tag],
         });
 
@@ -217,24 +232,10 @@ pub fn generate_openapi_spec(
 
     let tags: Vec<JsonValue> = tags_set.iter().map(|t| json!({"name": t})).collect();
 
-    // The body shape of a DTO is not reflected at runtime (Rust has no
-    // reflection), so a `$ref` would dangle. Emit one placeholder component per
-    // referenced name: the document stays valid, and the endpoint's own
-    // `rsp_type` still names the type a reader should look up in the code.
-    let schemas: serde_json::Map<String, JsonValue> = schema_names
-        .into_iter()
-        .map(|name| {
-            (
-                name.clone(),
-                json!({
-                    "type": "object",
-                    "description": format!(
-                        "Placeholder for `{name}` — see the Rust type for its fields."
-                    ),
-                }),
-            )
-        })
-        .collect();
+    // Every referenced type is emitted exactly once: a registered `WebxSchema`
+    // type as its real object/enum schema, anything else as a placeholder that
+    // stays valid (`$ref` never dangles) and is explicitly marked.
+    let schemas = components.finish();
 
     json!({
         "openapi": "3.0.3",
@@ -450,12 +451,9 @@ fn apply_constraints(schema: &mut JsonValue, constraints: &[ParamConstraint]) {
     }
 }
 
-/// Build a responses object based on the response type name.
-///
-/// `schema_names` collects every referenced component so the caller can emit a
-/// placeholder schema for it (this generator cannot reflect DTO fields).
-fn build_responses(rsp_type: &str, schema_names: &mut BTreeSet<String>) -> JsonValue {
-    let schema = response_schema(rsp_type, schema_names);
+/// Build a responses object based on the declared response type.
+fn build_responses(entry: &RouteEntry, components: &mut Components<'_>) -> JsonValue {
+    let schema = response_schema(entry, components);
 
     json!({
         "200": {
@@ -471,7 +469,8 @@ fn build_responses(rsp_type: &str, schema_names: &mut BTreeSet<String>) -> JsonV
 }
 
 /// The success-body schema for one declared response type.
-fn response_schema(rsp_type: &str, schema_names: &mut BTreeSet<String>) -> JsonValue {
+fn response_schema(entry: &RouteEntry, components: &mut Components<'_>) -> JsonValue {
+    let rsp_type = entry.rsp_type;
     if rsp_type == "()" || rsp_type == "unknown" {
         return json!({ "type": "object" });
     }
@@ -491,16 +490,37 @@ fn response_schema(rsp_type: &str, schema_names: &mut BTreeSet<String>) -> JsonV
             "description": "Response written by the handler (IActionResult: status, headers and body are runtime values).",
         });
     }
+    // Route macros register the schema node for the exact declared response
+    // type (2.14.0). A node that resolves to the unregistered fallback
+    // reference means the response type has not opted into `WebxSchema`:
+    // fall through to the legacy name-based placeholder so the document keeps
+    // its previous shape (`Vec<T>` → array of placeholder `T`, etc.) until
+    // the DTO derives the trait.
+    let registry = components.registry;
+    if let Some(type_id) = entry.rsp_type_id {
+        if let Some(build) = registry.responses.get(&type_id).copied() {
+            let node = build();
+            let opted_out = matches!(
+                &node,
+                SchemaNode::Ref { type_id, .. } if !registry.by_type.contains_key(type_id)
+            );
+            if !opted_out {
+                return render_node(node, components);
+            }
+        }
+    }
+    // Legacy string-only fallback for response types that have not opted in
+    // (and for hand-written `RouteEntry` values without a `ResponseSchemaEntry`).
     if let Some(inner) = rsp_type
         .strip_prefix("Vec<")
         .and_then(|rest| rest.strip_suffix('>'))
     {
         return json!({
             "type": "array",
-            "items": schema_ref(inner, schema_names),
+            "items": components.ref_by_name(inner),
         });
     }
-    schema_ref(rsp_type, schema_names)
+    components.ref_by_name(rsp_type)
 }
 
 /// The last segment of a (possibly qualified) Rust type name.
@@ -516,11 +536,277 @@ fn is_response_control_type(rsp_type: &str) -> bool {
     last_type_segment(rsp_type) == "Response" || rsp_type.contains("IActionResult")
 }
 
-/// A `$ref` to a placeholder component, named after the Rust type.
-fn schema_ref(rsp_type: &str, schema_names: &mut BTreeSet<String>) -> JsonValue {
-    let name = component_name(rsp_type);
-    schema_names.insert(name.clone());
-    json!({ "$ref": format!("#/components/schemas/{}", name) })
+// ---------------------------------------------------------------------------
+// Schema registry & component collector (2.14.0)
+// ---------------------------------------------------------------------------
+
+/// All registered DTO schemas and route response schemas, indexed for lookup.
+struct SchemaRegistry {
+    /// `TypeId` → registered DTO schema (from `#[derive(WebxSchema)]`).
+    by_type: HashMap<TypeId, &'static SchemaEntry>,
+    /// `TypeId` → collision-resolved component key.
+    keys: HashMap<TypeId, String>,
+    /// Resolved component key or unique type name → entry. Lets hand-written
+    /// routes that only know a type's spelled name still reach a real schema.
+    by_name: HashMap<String, &'static SchemaEntry>,
+    /// Route response `TypeId` → node builder (emitted by the route macros).
+    responses: HashMap<TypeId, fn() -> SchemaNode>,
+}
+
+impl SchemaRegistry {
+    fn collect() -> Self {
+        let mut entries: Vec<&'static SchemaEntry> =
+            inventory::iter::<SchemaEntry>.into_iter().collect();
+        // Inventory iteration order follows link order; sort first so every
+        // key assignment (including collision suffixes) is deterministic.
+        entries.sort_by_key(|entry| (entry.type_name, entry.name));
+
+        let mut name_counts: HashMap<&'static str, usize> = HashMap::new();
+        for entry in &entries {
+            *name_counts.entry(entry.name).or_insert(0) += 1;
+        }
+
+        let mut by_type = HashMap::new();
+        let mut keys = HashMap::new();
+        let mut by_name: HashMap<String, &'static SchemaEntry> = HashMap::new();
+        let mut used: HashSet<String> = HashSet::new();
+
+        for entry in &entries {
+            let name = entry.name;
+            let unique = name_counts.get(name).copied().unwrap_or(0) == 1;
+            let mut key = if unique {
+                name.to_string()
+            } else {
+                // Same bare name on two types: qualify with the type path.
+                component_name(entry.type_name)
+            };
+            if used.contains(&key) {
+                let base = key.clone();
+                let mut suffix = 2_u32;
+                loop {
+                    let candidate = format!("{base}_{suffix}");
+                    if !used.contains(&candidate) {
+                        key = candidate;
+                        break;
+                    }
+                    suffix += 1;
+                }
+            }
+            used.insert(key.clone());
+            by_type.insert(entry.type_id, *entry);
+            keys.insert(entry.type_id, key.clone());
+            by_name.entry(key).or_insert(*entry);
+            if unique {
+                by_name.entry(name.to_string()).or_insert(*entry);
+            }
+        }
+
+        let mut responses = HashMap::new();
+        for entry in inventory::iter::<ResponseSchemaEntry> {
+            responses.insert(entry.rsp_type_id, entry.schema);
+        }
+
+        Self {
+            by_type,
+            keys,
+            by_name,
+            responses,
+        }
+    }
+
+    fn key(&self, type_id: TypeId) -> Option<&str> {
+        self.keys.get(&type_id).map(String::as_str)
+    }
+}
+
+/// Collects `components.schemas` while the document is generated.
+struct Components<'a> {
+    registry: &'a SchemaRegistry,
+    /// Keys already emitted (or currently being emitted — breaks cycles).
+    emitted: BTreeSet<String>,
+    schemas: BTreeMap<String, JsonValue>,
+}
+
+impl<'a> Components<'a> {
+    fn new(registry: &'a SchemaRegistry) -> Self {
+        Self {
+            registry,
+            emitted: BTreeSet::new(),
+            schemas: BTreeMap::new(),
+        }
+    }
+
+    fn finish(self) -> serde_json::Map<String, JsonValue> {
+        self.schemas.into_iter().collect()
+    }
+
+    /// Emit the explicitly marked placeholder component for an unregistered
+    /// type and return the `$ref` to it.
+    fn placeholder(&mut self, key: String) -> JsonValue {
+        if self.emitted.insert(key.clone()) {
+            self.schemas.insert(
+                key.clone(),
+                json!({
+                    "type": "object",
+                    "description": format!(
+                        "Placeholder for `{key}` — see the Rust type for its fields."
+                    ),
+                    "x-webx-placeholder": true,
+                }),
+            );
+        }
+        json!({ "$ref": format!("#/components/schemas/{key}") })
+    }
+
+    /// Emit the real component for a registered DTO (once).
+    fn ensure_entry(&mut self, entry: &'static SchemaEntry) {
+        let Some(key) = self.registry.key(entry.type_id).map(str::to_string) else {
+            return;
+        };
+        if !self.emitted.insert(key.clone()) {
+            return;
+        }
+        let schema = render_node((entry.schema)(), self);
+        self.schemas.insert(key, schema);
+    }
+
+    /// `$ref` for a `SchemaNode::Ref`, using the registered schema when the
+    /// type derives `WebxSchema` and a marked placeholder otherwise.
+    fn ref_for_type(
+        &mut self,
+        type_id: TypeId,
+        type_name: &'static str,
+        hint: &'static str,
+    ) -> JsonValue {
+        if let Some(entry) = self.registry.by_type.get(&type_id).copied() {
+            self.ensure_entry(entry);
+            if let Some(key) = self.registry.key(type_id) {
+                return json!({ "$ref": format!("#/components/schemas/{key}") });
+            }
+        }
+        // Unregistered type: keep the bare type name as the placeholder key,
+        // unless a registered component already owns that key (two different
+        // types with the same bare name) — then qualify with the full path.
+        let hint = if hint.is_empty() { type_name } else { hint };
+        let bare = component_name(last_type_segment(hint));
+        let key = if self.registry.by_name.contains_key(&bare) {
+            component_name(type_name)
+        } else {
+            bare
+        };
+        self.placeholder(key)
+    }
+
+    /// `$ref` for a response type known only by its spelled name (hand-written
+    /// `RouteEntry` without a `ResponseSchemaEntry`).
+    fn ref_by_name(&mut self, rsp_type: &str) -> JsonValue {
+        let key = component_name(rsp_type);
+        if let Some(entry) = self.registry.by_name.get(&key).copied() {
+            self.ensure_entry(entry);
+            if let Some(resolved) = self.registry.key(entry.type_id) {
+                return json!({ "$ref": format!("#/components/schemas/{resolved}") });
+            }
+        }
+        self.placeholder(key)
+    }
+}
+
+/// Render one [`SchemaNode`] to its OpenAPI JSON schema.
+fn render_node(node: SchemaNode, components: &mut Components<'_>) -> JsonValue {
+    match node {
+        SchemaNode::Any => json!({}),
+        SchemaNode::Scalar { ty, format } => {
+            let mut schema = json!({ "type": ty.openapi_type() });
+            if let Some(format) = format {
+                schema["format"] = json!(format);
+            }
+            schema
+        }
+        SchemaNode::StringEnum(values) => json!({ "type": "string", "enum": values }),
+        SchemaNode::Array(items) => json!({
+            "type": "array",
+            "items": render_node(*items, components),
+        }),
+        SchemaNode::Map(values) => json!({
+            "type": "object",
+            "additionalProperties": render_node(*values, components),
+        }),
+        SchemaNode::Nullable(inner) => make_nullable(render_node(*inner, components)),
+        SchemaNode::Described { description, inner } => {
+            let mut schema = render_node(*inner, components);
+            apply_description(&mut schema, description);
+            schema
+        }
+        SchemaNode::Ref {
+            type_id,
+            type_name,
+            hint,
+        } => components.ref_for_type(type_id, type_name, hint),
+        SchemaNode::Object(object) => render_object(object, components),
+    }
+}
+
+/// Mark a rendered schema nullable (OpenAPI 3.0 `nullable: true`).
+///
+/// A bare `$ref` cannot carry siblings in OpenAPI 3.0, so a nullable reference
+/// is expressed as `allOf: [$ref]` + `nullable: true`.
+fn make_nullable(schema: JsonValue) -> JsonValue {
+    if schema.get("$ref").is_some() {
+        return json!({ "nullable": true, "allOf": [schema] });
+    }
+    match schema {
+        JsonValue::Object(mut map) => {
+            map.insert("nullable".to_string(), json!(true));
+            JsonValue::Object(map)
+        }
+        other => json!({ "nullable": true, "allOf": [other] }),
+    }
+}
+
+/// Render a DTO object: `properties` in declaration order, `required` for
+/// fields always serialized, and `allOf` for `#[serde(flatten)]` parts.
+fn render_object(object: ObjectSchema, components: &mut Components<'_>) -> JsonValue {
+    let mut properties = serde_json::Map::new();
+    let mut required = Vec::new();
+    for field in object.fields {
+        let mut schema = render_node(field.schema, components);
+        apply_description(&mut schema, field.description);
+        properties.insert(field.name.to_string(), schema);
+        if field.required {
+            required.push(json!(field.name));
+        }
+    }
+
+    let mut schema = json!({ "type": "object" });
+    if !properties.is_empty() {
+        schema["properties"] = JsonValue::Object(properties);
+        schema["required"] = json!(required);
+    }
+    if !object.flattened.is_empty() {
+        let all_of: Vec<JsonValue> = object
+            .flattened
+            .into_iter()
+            .map(|node| render_node(node, components))
+            .collect();
+        schema["allOf"] = json!(all_of);
+    }
+    schema
+}
+
+/// Attach a field description without producing an invalid sibling of `$ref`.
+fn apply_description(schema: &mut JsonValue, description: &str) {
+    if description.is_empty() {
+        return;
+    }
+    if schema.get("$ref").is_some() {
+        let reference = schema.clone();
+        *schema = json!({ "allOf": [reference], "description": description });
+        return;
+    }
+    if let Some(map) = schema.as_object_mut() {
+        map.entry("description")
+            .or_insert_with(|| json!(description));
+    }
 }
 
 /// Turn a Rust type name into an OpenAPI component key.

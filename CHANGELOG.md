@@ -2,6 +2,51 @@
 
 All notable changes to **rust-webx** are documented in this file.
 
+## [Unreleased]
+
+### English
+
+**OpenAPI field-level DTO schemas (UF-03).**
+
+- `webx-core`: new `schema` module with `WebxSchema`, `SchemaNode`, `SchemaEntry`,
+  `ResponseSchemaEntry` and `schema_node_of!`. Every Rust-to-schema mapping lives in
+  trait impls (scalars, collections, `Option`, `Box`/`Arc`, maps and the rust-core
+  envelopes `OperationResult<T>`, `PagedResult<T>`, `CursorPage<T>`); container impls
+  require `T: WebxSchema`, mirroring serde's bound propagation.
+- `webx-macros`: new `#[derive(WebxSchema)]` for named-field structs, unit structs,
+  single-field tuple / `#[serde(transparent)]` newtypes and unit enums. It mirrors serde's
+  serialize-side `rename`, `rename_all`, `skip`, `skip_serializing`,
+  `skip_serializing_if`, `flatten` and doc comments, and supports
+  `#[webx_schema(name = "...")]` plus generic DTOs (inlined at use sites). Endpoint macros
+  now submit a `ResponseSchemaEntry` per route carrying the resolved response node.
+- `webx-openapi`: response schemas resolve through the registry into real
+  `components.schemas` entries (`properties`, `required`, enums, descriptions) with
+  nested `$ref`s, `nullable`/`allOf` handling for `Option<T>` and flattened objects.
+  DTOs without `WebxSchema` keep the 2.13 placeholder shape and are marked
+  `"x-webx-placeholder": true`.
+- Umbrella `webx` re-exports the schema module and `WebxSchema` derive. Additive; no
+  migration required.
+
+### 简体中文
+
+**OpenAPI 字段级 DTO schema（UF-03）。**
+
+- `webx-core`：新增 `schema` 模块（`WebxSchema`、`SchemaNode`、`SchemaEntry`、
+  `ResponseSchemaEntry`、`schema_node_of!`）。Rust 类型到 schema 的映射全部由 trait impl
+  表达（标量、集合、`Option`、`Box`/`Arc`、Map 以及 rust-core 信封
+  `OperationResult<T>`、`PagedResult<T>`、`CursorPage<T>`）；容器 impl 要求
+  `T: WebxSchema`，与 serde 的 bound 传播一致。
+- `webx-macros`：新增 `#[derive(WebxSchema)]`，支持命名字段结构体、单元结构体、单字段
+  tuple / `#[serde(transparent)]` newtype 与单元枚举；与 serde 序列化侧一致的 `rename`、
+  `rename_all`、`skip`、`skip_serializing`、`skip_serializing_if`、`flatten` 和文档注释，
+  并支持 `#[webx_schema(name = "...")]` 与泛型 DTO（使用点内联）。端点的路由宏为每个具名
+  响应类型提交 `ResponseSchemaEntry`。
+- `webx-openapi`：响应 schema 通过注册表解析为真实 `components.schemas`
+  （`properties`、`required`、枚举、描述，嵌套 `$ref`），并处理 `Option<T>` 的
+  `nullable`/`allOf` 与 `flatten` 对象合并。未派生 `WebxSchema` 的 DTO 保留 2.13 占位
+  形状并标记 `"x-webx-placeholder": true`。
+- 伞 crate `webx` 重导出 schema 模块与 `WebxSchema` 派生。加性变更，无需迁移。
+
 ## [2.13.0] ? 2026-12-19
 
 ### English

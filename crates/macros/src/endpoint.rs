@@ -1,4 +1,5 @@
 use proc_macro::TokenStream;
+use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote};
 use syn::{
     parse::{Parse, ParseStream},
@@ -225,6 +226,36 @@ fn expand_endpoint(
         route_entry
     };
 
+    // OpenAPI response shape (2.14.0): register the node of the exact
+    // declared response type. `schema_node_of!` expands here, where the type
+    // is concrete: `WebxSchema` implementors (primitives, containers,
+    // derived DTOs, the rust-core envelopes) resolve to their node, and any
+    // other type to a named reference that the generator documents with the
+    // legacy placeholder shape.
+    let response_schema = if is_raw_response || is_unit_response {
+        TokenStream2::new()
+    } else {
+        let schema_fn_name = format_ident!(
+            "__webx_rsp_schema_{}_{}",
+            method_str.to_lowercase(),
+            req_type_name.replace("::", "_")
+        );
+        quote! {
+            #[doc(hidden)]
+            #[allow(non_snake_case, dead_code)]
+            fn #schema_fn_name() -> ::webx::SchemaNode {
+                ::webx::schema_node_of!(#rsp_type)
+            }
+
+            ::webx::inventory::submit! {
+                ::webx::ResponseSchemaEntry {
+                    rsp_type_id: ::std::any::TypeId::of::<#rsp_type>(),
+                    schema: #schema_fn_name,
+                }
+            }
+        }
+    };
+
     let expanded = quote! {
         #item_impl
 
@@ -233,6 +264,8 @@ fn expand_endpoint(
         #encoder_fn
 
         #bind_fn
+
+        #response_schema
 
         ::webx::inventory::submit! {
             ::webx::DirectResponseEncoder {

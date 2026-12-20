@@ -56,9 +56,53 @@ let spec = generate_openapi_spec("My API", "1.0.0", host.localizer());
 OpenAPI 标准没有多语言 operation 文本；需要在另一种语言下发布时，用该语言作为
 `Culture.Default` 的 Host 构建，或直接用 `localizer.get_in(culture, ..)` 生成自定义规范。
 
-**响应体 schema 只有占位**：Rust 没有运行时反射，生成器为每个被引用的响应 DTO 名称写入一个
-占位 `components.schemas` 条目，保证 `$ref` 不悬空（字段请查 Rust 类型）。`IRequest<Response>`
-端点标记为 opaque：状态码、响应头与响应体由 handler 在运行时决定，文档不声明具体 schema。
+### 字段级响应 schema（2.14.0）
+
+响应 DTO 派生 `WebxSchema` 后，生成器把真实字段级 schema 写入 `components.schemas`
+（`properties`、`required`、枚举值、文档注释），并与 serde 的序列化行为保持一致：
+
+```rust
+use serde::Serialize;
+use webx::WebxSchema;
+
+#[derive(Serialize, WebxSchema)]
+#[serde(rename_all = "camelCase")]
+struct OrderView {
+    /// Order id.
+    id: u64,
+    status: OrderStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
+}
+
+#[derive(Serialize, WebxSchema)]
+#[serde(rename_all = "snake_case")]
+enum OrderStatus {
+    Draft,
+    Paid,
+    OnHold,
+}
+```
+
+* `#[derive(WebxSchema)]` 识别 `rename`、`rename_all`、`skip`、`skip_serializing`、
+  `skip_serializing_if`、`flatten`、`transparent`、单字段 tuple newtype、单元枚举，
+  以及结构体/枚举/字段的 `///` 文档注释。
+* `Option<T>` 无 `skip_serializing_if` 时输出 `required` + `nullable`；带
+  `skip_serializing_if` 时从 `required` 移除。
+* 框架信封（`OperationResult<T>`、`PagedResult<T>`、`CursorPage<T>`）与容器
+  （`Vec<T>`、`Option<T>`、`Map` 等）自动展开，元素/载荷类型同样需要 `WebxSchema`；
+  泛型 DTO 在使用点内联，不生成组件名。
+* 没有派生 `WebxSchema` 的响应 DTO 保留占位组件（`"x-webx-placeholder": true`），
+  OpenAPI 形状与 2.13 兼容；增量迁移不影响现有下游。
+* 外部类型（`chrono::DateTime`、`uuid::Uuid` 等）请用 newtype 派生或手写
+  `impl WebxSchema`；不支持带数据的枚举变体、内部标记枚举（`serde(tag = ...)`）与
+  多字段 tuple struct，派生时会给出编译期错误。
+
+完整设计、serde 语义矩阵与验收见
+[openapi-schemas-2.14.md](../../design/openapi-schemas-2.14.md)。
+
+`IRequest<Response>` 端点标记为 opaque：状态码、响应头与响应体由 handler 在运行时决定，
+文档不声明具体 schema。
 
 资源注册、`#[display]` / `#[description]` / `#[category]` 的写法与回退链见
 [路由宏](../05-request-pattern/route-macros.md#端点名称与描述资源键)。

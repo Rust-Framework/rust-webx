@@ -2,7 +2,7 @@
 
 All notable changes to **rust-webx** are documented in this file.
 
-## [Unreleased]
+## [2.14.0] — 2026-12-20
 
 ### English
 

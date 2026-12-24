@@ -3,6 +3,7 @@
 use serde_json;
 use std::sync::Arc;
 use tracing::Instrument;
+use webx_core::auth::AuthorizeContext;
 use webx_core::error::Result;
 use webx_core::http::IClaimsExt as _;
 use webx_core::http::IHttpContext;
@@ -176,36 +177,40 @@ impl StubEndpoint {
                                 .to_string(),
                         )
                     })?;
-                if let Some(claims) = ctx.claims() {
-                    let resource_key = ctx.request().route_pattern().unwrap_or(self.path);
-                    let method = ctx.request().method();
-                    authorizers
-                        .authorize_with_declared_rules(
-                            claims,
-                            resource_key,
-                            method,
-                            self.authorization,
-                        )
-                        .await?;
-                }
-            } else if let Some(authorizers) = self.authorizers.as_ref() {
-                if !authorizers.is_empty() {
-                    if let Some(claims) = ctx.claims() {
-                        let resource_key = ctx.request().route_pattern().unwrap_or(self.path);
-                        let method = ctx.request().method();
-                        authorizers
-                            .authorize_with_declared_rules(
-                                claims,
-                                resource_key,
-                                method,
-                                self.authorization,
-                            )
-                            .await?;
-                    }
-                }
+                self.run_authorizers(ctx, authorizers).await?;
+            } else if let Some(authorizers) =
+                self.authorizers.as_ref().filter(|set| !set.is_empty())
+            {
+                self.run_authorizers(ctx, authorizers).await?;
             }
         }
         Ok(true)
+    }
+
+    /// Run the registered authorizers against the request's borrowed route state.
+    ///
+    /// The context borrows `route_params()` directly from the live request: no
+    /// decoding, normalization, copying, or reparsing. A missing principal
+    /// (anonymous request) already failed the 401 gate above, so reaching here
+    /// with no claims is a no-op.
+    async fn run_authorizers(
+        &self,
+        ctx: &mut dyn IHttpContext,
+        authorizers: &AuthorizerSet,
+    ) -> Result<()> {
+        let Some(claims) = ctx.claims() else {
+            return Ok(());
+        };
+        let resource_key = ctx.request().route_pattern().unwrap_or(self.path);
+        let method = ctx.request().method();
+        let authorize_ctx = AuthorizeContext {
+            claims,
+            route_pattern: resource_key,
+            method,
+            declared: self.authorization,
+            path_params: ctx.request().route_params(),
+        };
+        authorizers.authorize_ctx(&authorize_ctx).await
     }
 }
 
@@ -358,7 +363,25 @@ impl IEndpoint for ControllerEndpoint {
             kind = "controller",
             status = tracing::field::Empty,
         );
-        let outcome = (self.handler)(ctx).instrument(span.clone()).await;
+        // Controller endpoints get the same request context as the other
+        // dispatch modes: the handler runs inside the identity/trace/baggage
+        // scope, so controller code that reads `RequestContext` sees the same
+        // identity and trace the authentication middleware attached.
+        let identity = ctx
+            .claims()
+            .map(|claims| Arc::new(webx_core::auth::IdentityUser::from_claims(claims)));
+        let trace_id = ctx.trace_id().map(Arc::<str>::from);
+        let baggage = ctx.baggage();
+        // Build the handler future inside the scope, matching
+        // `RequestEndpoint` and `StubEndpoint`.
+        let outcome = webx_core::request_context::RequestContext::run_with_trace_and_baggage(
+            identity,
+            trace_id,
+            baggage,
+            async { (self.handler)(ctx).await },
+        )
+        .instrument(span.clone())
+        .await;
         span.record("status", u64::from(ctx.response().status()));
         outcome
     }

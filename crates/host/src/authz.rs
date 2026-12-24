@@ -26,8 +26,9 @@
 //! svc.singleton::<dyn IDynamicAuthorizer>(|_| Arc::new(RoleAuthorizer::default()))
 //! ```
 
+use std::collections::HashMap;
 use std::sync::Arc;
-use webx_core::auth::{IClaims, IDynamicAuthorizer};
+use webx_core::auth::{AuthorizeContext, IClaims, IDynamicAuthorizer};
 use webx_core::error::Result;
 
 // ---------------------------------------------------------------------------
@@ -50,11 +51,25 @@ impl AuthorizerSet {
         Self { authorizers }
     }
 
+    /// Run all registered authorizers in sequence against the shared
+    /// authorization context.
+    ///
+    /// Every authorizer sees the same [`AuthorizeContext`] (and therefore the
+    /// same borrowed `path_params`). Returns `Ok(())` if ALL authorizers pass.
+    /// Returns the first `Err` if any denies.
+    pub async fn authorize_ctx(&self, ctx: &AuthorizeContext<'_>) -> Result<()> {
+        for authorizer in &self.authorizers {
+            authorizer.authorize_ctx(ctx).await?;
+        }
+        Ok(())
+    }
+
     /// Run all registered authorizers in sequence through the rule-less
     /// [`IDynamicAuthorizer::authorize`] entry.
     ///
-    /// Use [`AuthorizerSet::authorize_with_declared_rules`] when the matched
-    /// endpoint declared `#[authorize]` rules.
+    /// Kept for source compatibility; the context carries an empty path-parameter
+    /// map. Use [`AuthorizerSet::authorize_ctx`] when the matched route's
+    /// parameters are available.
     ///
     /// Returns `Ok(())` if ALL authorizers pass. Returns the first `Err` if any denies.
     pub async fn authorize(
@@ -63,10 +78,15 @@ impl AuthorizerSet {
         route_pattern: &str,
         method: &str,
     ) -> Result<()> {
-        for authorizer in &self.authorizers {
-            authorizer.authorize(claims, route_pattern, method).await?;
-        }
-        Ok(())
+        let empty_params = HashMap::new();
+        let ctx = AuthorizeContext {
+            claims,
+            route_pattern,
+            method,
+            declared: &[],
+            path_params: &empty_params,
+        };
+        self.authorize_ctx(&ctx).await
     }
 
     /// Run all registered authorizers in sequence, handing them the matched
@@ -77,7 +97,8 @@ impl AuthorizerSet {
     /// `&'static [AuthorizeRule]` a dynamic endpoint delegates in full
     /// (`#[authorize(dynamic)]`). Implementations that override only the
     /// rule-less `authorize` keep working through the trait's default
-    /// forwarding.
+    /// forwarding. Kept for source compatibility; the context carries an empty
+    /// path-parameter map.
     ///
     /// Returns `Ok(())` if ALL authorizers pass. Returns the first `Err` if any denies.
     pub async fn authorize_with_declared_rules(
@@ -87,12 +108,15 @@ impl AuthorizerSet {
         method: &str,
         declared: &'static [webx_core::route::scan::AuthorizeRule],
     ) -> Result<()> {
-        for authorizer in &self.authorizers {
-            authorizer
-                .authorize_with_declared_rules(claims, route_pattern, method, declared)
-                .await?;
-        }
-        Ok(())
+        let empty_params = HashMap::new();
+        let ctx = AuthorizeContext {
+            claims,
+            route_pattern,
+            method,
+            declared,
+            path_params: &empty_params,
+        };
+        self.authorize_ctx(&ctx).await
     }
 
     /// Returns `true` if there are no authorizers registered.

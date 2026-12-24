@@ -12,6 +12,16 @@
 //! use webx::*;
 //! ```
 //!
+//! A dynamic authorizer receives the read-only [`AuthorizeContext`] for one
+//! request; the umbrella re-exports it alongside the rest of the auth surface:
+//!
+//! ```rust
+//! use webx::AuthorizeContext;
+//!
+//! // A dynamic authorizer inspects the borrowed context for one request.
+//! fn inspect(_ctx: &AuthorizeContext<'_>) {}
+//! ```
+//!
 //! The dependency name is `rust-webx`; the import name is `webx`. The same
 //! applies to the sub-crates (`rust-webx-core` → `webx_core`,
 //! `rust-webx-host` → `webx_host`, `rust-webx-macros` → `webx_macros`,
@@ -24,8 +34,8 @@ pub use webx_core::action::{
 };
 pub use webx_core::app::IHost;
 pub use webx_core::auth::{
-    IAuthenticationHandler, IAuthenticationScheme, IClaims, IDynamicAuthorizer, IdentityUser,
-    RequestUser,
+    AuthorizeContext, IAuthenticationHandler, IAuthenticationScheme, IClaims, IDynamicAuthorizer,
+    IdentityUser, RequestUser,
 };
 pub use webx_core::authorization::{AccessCheck, AccessDecision, IAuthorizationClient};
 pub use webx_core::cache::{

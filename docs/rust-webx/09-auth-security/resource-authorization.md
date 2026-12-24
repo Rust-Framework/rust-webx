@@ -26,7 +26,9 @@
 ```
 
 参数变化不改变键，所以路由模式适合做主键（`IEndpointCatalog`、DB 授权表、缓存键）；
-具体路径参数只在 Handler 里可见。
+路由匹配捕获的具体路径参数通过 `AuthorizeContext::path_params` 只读借用给动态授权器
+（仅用于路由作用域断言，如路径租户 == 令牌租户），与 Handler 绑定看到的值同源同值；
+它不改变「授权资源键是路由模式」这一约定。
 
 端点声明要授权的路由，并把声明交给动态授权器：
 
@@ -71,7 +73,9 @@ impl IDynamicAuthorizer for RouteGrantAuthorizer {
 ```
 
 - `#[authorize(dynamic)]` 路由存在但没注册授权器 → `Host::build()` 失败（fail-closed）；
-- 授权器看不到路径参数、请求体、`IHttpContext`；
+- 授权器只能拿到 `AuthorizeContext`（claims、route_pattern、method、declared 与只读借用的
+  `path_params`），看不到请求体、`IHttpContext` 与响应；`path_params` 只作路由作用域断言输入，
+  不替代 Handler 的资源存在性/归属校验；
 - token 里不需要 permissions 快照：DB 是权限真相时用 dynamic，授权改动下一次请求即生效。
 
 `use_authentication()` 只注册 JWT 中间件，让受保护端点拿到 claims；`#[authorize]` 的规则是
@@ -197,7 +201,8 @@ impl IRequestHandler<PayInvoiceRequest, InvoiceDto> for PayInvoiceHandler {
   也不会把一次授权检查拖过预算。
 - `check_batch` 超过 `max_batch` 是配置错误（500），不是 PDP 故障。
 - 注册是"注册端口"：框架**不会**自动给路由挂 PDP。要么 Handler 显式调用，要么在
-  `#[authorize(dynamic)]` 的 `IDynamicAuthorizer` 里转调该端口（那条路仍然拿不到路径参数）。
+  `#[authorize(dynamic)]` 的 `IDynamicAuthorizer` 里转调该端口（可通过
+  `AuthorizeContext::path_params` 读取只读路径参数）。
 - 不要建角色/权限目录：框架只声明端口与适配器，权限模型、角色层级与决策逻辑属于 PDP 侧；
   框架也不提供决策实现。
 

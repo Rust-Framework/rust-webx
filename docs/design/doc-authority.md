@@ -26,6 +26,7 @@
 | keyset 分页、`KeysetRequest`/`CursorPage` | [pagination.md](../rust-webx/05-request-pattern/pagination.md) | 同上 | 同上 |
 | 实时/续传/presence/Redis 边界 | [known-boundaries.md](known-boundaries.md) | 使用页保留必要行为 + 指针 | 重复权威表扫描 + 评审 |
 | 联邦认证能力判定（F1–F4）、API 形状、落地轮次与"不做"清单 | [federated-auth.md](federated-auth.md) | 手册只写用法 + 指针，不复制判定表 | 评审 + 重复权威表扫描 |
+| 请求级类型化扩展容器（`RequestContext::{insert,get,remove}`）的契约与生命周期；动态授权器只读 `AuthorizeContext`（`path_params`）的边界与同源语义 | [request-context.md](request-context.md) | 手册只写用法、生命周期表与边界摘要 + 指针，不复制完整契约 | 评审 + 手册链接/版本门禁 |
 | 微信登录协议（网页扫码 / 小程序 `code2session`）能力边界、API 形状、配置状态与"不做"清单 | [wechat.md](wechat.md) | 手册只写用法 + 指针，不复制判定表 | 评审 + 重复权威表扫描 |
 | broker 投递语义（竞争/广播/at-least-once 等） | [broker-capability-matrix.md](broker-capability-matrix.md) | 使用页只写结论 + 链接 | 重复权威表扫描 |
 | HTTP 错误码 / WebSocket 关闭码 | [error-codes.md](error-codes.md) / [close-codes.md](close-codes.md) | 使用页引用码值 | 重复权威表扫描 |

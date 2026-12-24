@@ -1,9 +1,24 @@
 //! Per-request ambient context for handler and persistence layers.
 
+use std::any::{Any, TypeId};
+use std::collections::HashMap;
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::auth::IdentityUser;
+
+/// Request-scoped typed extension values.
+///
+/// Keys are the value's [`TypeId`] (one slot per type); the value is held as an
+/// `Arc<dyn Any + Send + Sync>` and returned as the original `Arc<T>`.
+type ExtensionMap = Mutex<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>;
+
+/// Lazily initialized slot holding the request's extension container.
+///
+/// The slot lives inline in the task-local frame; the `Arc<HashMap>` is created
+/// on the first [`RequestContext::insert`], so a request that never touches the
+/// extension API pays no heap allocation for it.
+struct ExtensionSlot(OnceLock<Arc<ExtensionMap>>);
 
 tokio::task_local! {
     /// The full authenticated identity of the current request, if any.
@@ -14,6 +29,10 @@ tokio::task_local! {
     static BAGGAGE: Option<Arc<crate::baggage::Baggage>>;
     /// The real-time connection a message is being processed for.
     static CONNECTION: Arc<crate::realtime::ConnectionContext>;
+    /// Per-request typed extension container (R1), bound to the outermost
+    /// request entry. Nested `run*` entries reuse the ambient slot; real-time
+    /// messages install a fresh one per message.
+    static EXTENSIONS: ExtensionSlot;
 }
 
 /// Scoped identity **and trace id** of the current request, shared by every
@@ -53,6 +72,16 @@ tokio::task_local! {
 /// })
 /// .await;
 /// ```
+///
+/// In addition to identity/trace/baggage/connection, the context carries an
+/// optional request-scoped typed extension container ([`Self::insert`],
+/// [`Self::get`], [`Self::remove`]) for values resolved by an earlier layer
+/// (for example an authorizer) and read by a later one in the same request.
+/// The container is bound to the outermost request entry, inherited unchanged
+/// by nested dispatch/handler bridges, isolated between concurrent requests,
+/// dropped when the outermost entry exits, not inherited by `tokio::spawn`,
+/// and started fresh for every real-time message. It is a read-only
+/// projection channel: not a cache, service locator or DI scope.
 pub struct RequestContext;
 
 impl RequestContext {
@@ -126,12 +155,38 @@ impl RequestContext {
     where
         F: Future<Output = R>,
     {
-        CONNECTION
-            .scope(
-                connection,
-                IDENTITY.scope(identity, TRACE_ID.scope(trace_id, BAGGAGE.scope(None, f))),
-            )
-            .await
+        // Real-time messages are isolated per message: the extension container
+        // shadows any outer one, so a value written for one message never
+        // reaches the next message of the same connection.
+        Self::scope_extensions(true, async {
+            CONNECTION
+                .scope(
+                    connection,
+                    IDENTITY.scope(identity, TRACE_ID.scope(trace_id, BAGGAGE.scope(None, f))),
+                )
+                .await
+        })
+        .await
+    }
+
+    /// Wrap `f` in the extension container scope.
+    ///
+    /// When `fresh` is `true` (real-time messages) a brand-new lazy slot is
+    /// installed, shadowing whatever outer container exists. Otherwise an
+    /// ambient container is reused unchanged: nested dispatch/handler bridges
+    /// share the same container, and only the outermost entry installs a slot.
+    async fn scope_extensions<F, R>(fresh: bool, f: F) -> R
+    where
+        F: Future<Output = R>,
+    {
+        if fresh {
+            EXTENSIONS.scope(ExtensionSlot(OnceLock::new()), f).await
+        } else {
+            match EXTENSIONS.try_with(|_| ()) {
+                Ok(()) => f.await,
+                Err(_) => EXTENSIONS.scope(ExtensionSlot(OnceLock::new()), f).await,
+            }
+        }
     }
 
     async fn scope_with_connection<F, R>(
@@ -144,27 +199,32 @@ impl RequestContext {
     where
         F: Future<Output = R>,
     {
-        match connection {
-            Some(connection) => {
-                CONNECTION
-                    .scope(
-                        connection,
-                        IDENTITY.scope(
+        // Reuse an ambient container; only the outermost request entry installs
+        // a fresh lazy slot.
+        Self::scope_extensions(false, async {
+            match connection {
+                Some(connection) => {
+                    CONNECTION
+                        .scope(
+                            connection,
+                            IDENTITY.scope(
+                                identity,
+                                TRACE_ID.scope(trace_id, BAGGAGE.scope(baggage, f)),
+                            ),
+                        )
+                        .await
+                }
+                None => {
+                    IDENTITY
+                        .scope(
                             identity,
                             TRACE_ID.scope(trace_id, BAGGAGE.scope(baggage, f)),
-                        ),
-                    )
-                    .await
+                        )
+                        .await
+                }
             }
-            None => {
-                IDENTITY
-                    .scope(
-                        identity,
-                        TRACE_ID.scope(trace_id, BAGGAGE.scope(baggage, f)),
-                    )
-                    .await
-            }
-        }
+        })
+        .await
     }
 
     /// The real-time connection the current message belongs to, if any.
@@ -212,6 +272,82 @@ impl RequestContext {
     /// an identity — audit code should record those as System.
     pub fn operator_id() -> Option<String> {
         Self::identity().map(|identity| identity.id.clone())
+    }
+
+    /// Insert a typed value into the current request's extension container.
+    ///
+    /// The key is the value's [`TypeId`]: one slot per type, there are no
+    /// string keys, and `T` does not need to be `Clone`. If a value of the
+    /// same type is already present it is overwritten and the previous value
+    /// is returned (HashMap semantics).
+    ///
+    /// The container is bound to the outermost request entry: an authorizer,
+    /// binder, handler and any persistence callback running in the same request
+    /// see the same `Arc<T>`. Values written here do not survive the request,
+    /// do not leak into `tokio::spawn`ed tasks, and real-time messages start
+    /// with an empty container.
+    ///
+    /// # Boundaries
+    ///
+    /// This is a single-request **read-only projection** channel, not a cache,
+    /// a service locator or a DI scope:
+    ///
+    /// * do not reuse a value across requests (no background task may hold it
+    ///   to read later);
+    /// * do not store mutable business state — the `Arc<T>` is shared, so
+    ///   interior mutability would race between layers;
+    /// * do not replace a proper request-scoped DI service with a container
+    ///   lookup.
+    pub fn insert<T: Send + Sync + 'static>(value: Arc<T>) -> Option<Arc<T>> {
+        let type_id = TypeId::of::<T>();
+        EXTENSIONS
+            .try_with(|slot| {
+                let map = slot.0.get_or_init(|| Arc::new(Mutex::new(HashMap::new())));
+                let mut guard = map.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let any: Arc<dyn Any + Send + Sync> = value.clone();
+                guard
+                    .insert(type_id, any)
+                    .map(|old| old.downcast::<T>().expect("TypeId matches the stored type"))
+            })
+            .ok()
+            .flatten()
+    }
+
+    /// Read a typed value from the current request's extension container.
+    ///
+    /// Returns the very `Arc<T>` stored by [`Self::insert`] (so two reads
+    /// share the same allocation), or `None` when no value of that type is in
+    /// scope: outside a request, after the outermost entry exits, in a
+    /// `tokio::spawn`ed task, or before the extension was inserted.
+    pub fn get<T: Send + Sync + 'static>() -> Option<Arc<T>> {
+        EXTENSIONS
+            .try_with(|slot| {
+                let map = slot.0.get()?;
+                let guard = map.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard
+                    .get(&TypeId::of::<T>())
+                    .cloned()
+                    .and_then(|any| any.downcast::<T>().ok())
+            })
+            .ok()
+            .flatten()
+    }
+
+    /// Remove a typed value from the current request's extension container.
+    ///
+    /// Returns the removed `Arc<T>`, or `None` when no value of that type was
+    /// present. A later [`Self::get`] for the same type then returns `None`.
+    pub fn remove<T: Send + Sync + 'static>() -> Option<Arc<T>> {
+        EXTENSIONS
+            .try_with(|slot| {
+                let map = slot.0.get()?;
+                let mut guard = map.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard
+                    .remove(&TypeId::of::<T>())
+                    .and_then(|any| any.downcast::<T>().ok())
+            })
+            .ok()
+            .flatten()
     }
 }
 

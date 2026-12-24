@@ -102,6 +102,7 @@ AUTHORITY_PAGES = [
     "docs/design/close-codes.md",
     "docs/design/compatibility.md",
     "docs/design/deprecations.md",
+    "docs/design/request-context.md",
     "docs/rust-webx/04-architecture/crate-layout.md",
     "docs/rust-webx/05-request-pattern/pagination.md",
 ]

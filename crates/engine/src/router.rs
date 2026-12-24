@@ -703,4 +703,25 @@ mod tests {
             Some("42")
         );
     }
+
+    #[tokio::test]
+    async fn matched_route_preserves_percent_encoded_capture() {
+        // The router captures the raw segment: authorization context and
+        // handler binding both receive this same undecoded value.
+        let mut router = get_router();
+        router.insert(HttpMethod::Get, "/api/users/{id}", target());
+
+        let matched = router
+            .match_route("GET", "/api/users/a%20b")
+            .expect("dynamic route matches");
+        assert_eq!(
+            matched
+                .params
+                .iter()
+                .find(|(key, _)| *key == "id")
+                .map(|(_, value)| value.as_str()),
+            Some("a%20b"),
+            "route params stay raw (no percent-decoding or normalization)"
+        );
+    }
 }

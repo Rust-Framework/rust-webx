@@ -60,8 +60,9 @@ impl IRequest<OrderModel> for CreateOrderRequest {}
   `catalog.requires_tenant(method, path)` 查询；
 - Handler 里的 `req.user.require_tenant()` 仍可作为深度防御保留，但不是必须。
 
-实例级归属（`require_same_tenant` / `require_owner`）**不纳入**宏：授权器只拿到路由模式，
-看不到路径参数值与资源，先查资源再判归属的两步流程必须留在 Handler。
+实例级归属（`require_same_tenant` / `require_owner`）**不纳入**宏：授权器可以读到路由捕获的
+路径参数（用于路由作用域断言，例如「路径租户 == 令牌租户」），但看不到资源实体；先查资源再判
+归属的两步流程必须留在 Handler。
 
 ## 状态码速查
 
@@ -162,7 +163,11 @@ Handler 里 `req.user.id`、`req.user.tenant_id`、`req.user.is_in_role("admin")
 ```rust
 #[async_trait]
 pub trait IDynamicAuthorizer: Send + Sync {
-    // 无规则兜底：只看身份 + 路由 + 方法
+    // 上下文入口：身份 + 路由模式 + 方法 + 声明规则 + 借用的路径参数
+    // 默认转调 authorize_with_declared_rules，旧实现不改一行仍工作
+    async fn authorize_ctx(&self, ctx: &AuthorizeContext<'_>) -> Result<()>;
+
+    // 无规则兜底：只看身份 + 路由 + 方法（保留兼容）
     async fn authorize(
         &self,
         claims: &dyn IClaims,
@@ -170,7 +175,7 @@ pub trait IDynamicAuthorizer: Send + Sync {
         method: &str,        // 大写方法，如 POST
     ) -> Result<()>;
 
-    // 声明规则入口：直接传 RouteEntry.authorization 切片
+    // 声明规则入口：直接传 RouteEntry.authorization 切片（保留兼容）
     async fn authorize_with_declared_rules(
         &self,
         claims: &dyn IClaims,
@@ -179,11 +184,20 @@ pub trait IDynamicAuthorizer: Send + Sync {
         declared: &'static [AuthorizeRule],
     ) -> Result<()>;
 }
+
+/// 只读授权上下文，授权器借用整个请求期间的路由状态。
+pub struct AuthorizeContext<'a> {
+    pub claims: &'a dyn IClaims,
+    pub route_pattern: &'a str,
+    pub method: &'a str,
+    pub declared: &'static [AuthorizeRule],
+    pub path_params: &'a HashMap<String, String>,
+}
 ```
 
-只覆写 `authorize` 即可获得无规则兜底：`authorize_with_declared_rules` 的默认实现转调它。
-需要端点声明的角色/权限（`#[authorize]` 的字面量）时实现 `authorize_with_declared_rules`；
-框架调用的就是后者，没有第二套声明视图（`DeclaredRules` / `authorize_with_rules` 已在 2.9.1 删除）。 <!-- docs:allow-stale-api -->
+框架统一调用 `authorize_ctx`。它的默认实现转调 `authorize_with_declared_rules`，后者的默认实现
+再转调 `authorize`：只覆写旧方法的既有实现**不改一行**仍能工作。新实现覆写 `authorize_ctx` 即可
+读到 `path_params`。没有第二套声明视图（`DeclaredRules` / `authorize_with_rules` 已在 2.9.1 删除）。 <!-- docs:allow-stale-api -->
 
 - `route_pattern` 与 `IEndpointCatalog` 的 `path`、运行时 `route_pattern()` 是同一个字符串；
   它**不是**具体请求路径，参数变化不会改变键，适合做授权资源键。
@@ -191,7 +205,10 @@ pub trait IDynamicAuthorizer: Send + Sync {
 - 执行到这里时 `claims` 一定存在：无 claims 的请求在静态阶段已经 401。
 - `declared` 是端点 `#[authorize]` 的**原始切片**：每条属性一个 `AuthorizeRule`，规则之间 AND、
   规则内 any-of。动态模式下它是授权器的完整输入，不属于"提前拦截"的 gate。
-- 拿不到 `IHttpContext`、路径参数或请求体。需要按资源实例（例如「只能改自己的博客」）判断时，
+- `path_params` 是路由匹配捕获值的**直接借用**，与 handler 绑定看到的 `route_params()` 同源同值；
+  框架不做 percent-decode、归一化或复制。缺失的键直接不在 map 里，需要由授权器 fail-closed 判空，
+  框架不替应用判断。
+- 仍然拿不到 `IHttpContext`、请求体或响应。需要按资源实例（例如「只能改自己的博客」）判断时，
   应在 handler 里做，或自定义 `IEndpoint`；不要硬塞进 `IDynamicAuthorizer`。
 
 ### 执行顺序与触发条件
@@ -351,21 +368,49 @@ Ok(())
 功能开关、维护模式、按路由的授权缓存都适合放在这里；全局限流、CORS 这类请求级策略
 仍应使用中间件，不要混入授权器。
 
-> 租户或资源实例隔离通常需要路径参数（`{tenant}` / `{id}`）的具体值。`IDynamicAuthorizer`
-> 只能看到路由模式，看不到具体值；这类判断放到 handler 或自定义 endpoint。
+### 场景 3：路由作用域断言（路径租户 == 令牌租户）
+
+`authorize_ctx` 拿到的 `path_params` 是路由捕获值的只读借用，可做纯值比较的路由作用域断言，
+例如「路径里的 `{tenant}` 必须等于令牌的活跃租户」，平台管理员跨租户例外也在这条策略里：
+
+```rust
+#[async_trait]
+impl IDynamicAuthorizer for TenantScopeAuthorizer {
+    async fn authorize_ctx(&self, ctx: &AuthorizeContext<'_>) -> Result<()> {
+        // 平台管理员例外由应用策略决定；框架只提供只读参数。
+        if ctx.claims.has_role("platform.admin") {
+            return Ok(());
+        }
+        let path_tenant = ctx
+            .path_params
+            .get("tenant")
+            .ok_or_else(|| Error::forbidden("missing tenant path parameter".into()))?;
+        let token_tenant = ctx.claims.get_tenantid().unwrap_or_default();
+        if path_tenant.as_str() == token_tenant {
+            Ok(())
+        } else {
+            Err(Error::forbidden("cross-tenant access is not allowed".into()))
+        }
+    }
+}
+```
+
+`path_params` 是路由匹配的**原始捕获值**（当前未 percent-decode），与 handler 绑定看到的
+`route_params()` 同源同值；编码、大小写、空白不做隐式归一。缺失/意外的参数由授权器自行判空
+并 fail-closed，框架不替应用判断。
 
 ### 不要用它做资源所有权判断
 
-`IDynamicAuthorizer` 只拿到 `claims`、`route_pattern`、`method`，没有 `IHttpContext`、路径参数
-或请求体。因此：
+`IDynamicAuthorizer` 仍然拿不到 `IHttpContext`、请求体或响应；`path_params` 只作为断言输入，
+**不是**权限真相。因此：
 
 | 需求 | 正确位置 |
 |------|---------|
 | 「用户是否有权访问这类路由」 | `#[authorize]` 或 `IDynamicAuthorizer` |
-| 「用户是否能修改 id=123 这条记录」 | Handler 内读取路径参数/实体后判断 |
-| 「租户只能访问自己租户的数据」 | Handler 内按路径参数/实体判断 |
+| 「路径声明的租户/主体作用域是否与令牌一致（含管理员例外策略）」 | `IDynamicAuthorizer` + `path_params`（纯值比较，不查对象） |
+| 「id=123 这条记录是否存在、归属谁、是否属于该租户」 | Handler 内读取路径参数/实体后判断 |
 | 全局限流、CORS、压缩 | 中间件 |
-| 自定义策略（按路由/开关） | `IDynamicAuthorizer`（实现 `authorize` 或 `authorize_with_declared_rules`） |
+| 自定义策略（按路由/开关/路径作用域） | `IDynamicAuthorizer`（覆写 `authorize_ctx`；旧实现覆写 `authorize` / `authorize_with_declared_rules` 仍兼容） |
 
 ### 选择哪种授权
 
@@ -373,8 +418,8 @@ Ok(())
 |---------|---------|------|------|
 | `#[authorize]` | 编译期元数据 + token claims | endpoint 内、动态之前 | 固定角色/权限、bare 认证 |
 | `#[authorize(dynamic)]` | 编译期声明作为输入，运行时由授权器裁决 | endpoint 内（跳过 claim gate） | DB 为权限真相、每请求动态判定 |
-| `IDynamicAuthorizer` | DB/cache/配置 | 静态规则之后（dynamic 端点上代替静态规则） | 路由级动态授权、功能开关、维护模式 |
-| Handler 检查 | 请求上下文/实体 | handler 内 | 资源实例所有权、租户隔离 |
+| `IDynamicAuthorizer` | DB/cache/配置 + 只读路径参数 | 静态规则之后（dynamic 端点上代替静态规则） | 路由级动态授权、功能开关、维护模式、路由作用域断言 |
+| Handler 检查 | 请求上下文/实体 | handler 内 | 资源实例存在性与归属校验 |
 
 静态与动态的差异：
 

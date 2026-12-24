@@ -161,6 +161,43 @@ pub trait IAuthenticationScheme: Send + Sync {
     async fn authenticate(&self, ctx: &mut dyn IHttpContext) -> Result<Option<Box<dyn IClaims>>>;
 }
 
+/// Read-only authorization context handed to a dynamic authorizer for one
+/// request.
+///
+/// The framework builds this at the authorization guard and borrows every field
+/// from the live request: nothing is decoded, normalized, copied, or reparsed.
+/// [`AuthorizeContext::path_params`] is the same map the handler later binds
+/// from (`IHttpRequest::route_params()`), so authorizer and handler always
+/// see the same captured values.
+///
+/// # Scope
+///
+/// This context is for **route-scope assertions** only — e.g. "the tenant
+/// captured in the path matches the token's tenant". It does not replace the
+/// handler's resource existence/ownership check: a captured parameter is an
+/// assertion input, never proof that the target record exists or belongs to the
+/// caller. A missing or unexpected parameter must be rejected by the
+/// application authorizer (fail-closed); the framework does not judge emptiness.
+pub struct AuthorizeContext<'a> {
+    /// The authenticated principal's claims.
+    pub claims: &'a dyn IClaims,
+    /// The matched route pattern, e.g. `/api/orders/{id}` — not the concrete
+    /// request path.
+    pub route_pattern: &'a str,
+    /// The uppercase HTTP method, e.g. `POST`.
+    pub method: &'a str,
+    /// The endpoint's declared `#[authorize]` rules (`RouteEntry.authorization`
+    /// slice itself).
+    pub declared: &'static [crate::route::scan::AuthorizeRule],
+    /// Path parameters captured by route matching, borrowed as-is from
+    /// [`IHttpRequest::route_params`](crate::http::IHttpRequest::route_params).
+    ///
+    /// These are the router's raw captured values; they are **not**
+    /// percent-decoded, normalized, or trimmed, and they are identical to what
+    /// the handler binds. Missing keys simply are absent from the map.
+    pub path_params: &'a HashMap<String, String>,
+}
+
 /// Dynamic authorizer interface — pluggable authorization for protected routes.
 ///
 /// Implement this trait and register it in the DI container:
@@ -180,6 +217,12 @@ pub trait IAuthenticationScheme: Send + Sync {
 ///
 /// # Methods
 ///
+/// * `authorize_ctx` — the context entry: receives the whole
+///   [`AuthorizeContext`] (claims, route pattern, method, declared rules, and
+///   borrowed path parameters). The default forwards to
+///   `authorize_with_declared_rules`, so an existing implementation that only
+///   overrides `authorize` or `authorize_with_declared_rules` keeps working
+///   unchanged.
 /// * `authorize_with_declared_rules` — receives the endpoint's
 ///   `&'static [AuthorizeRule]` slice directly (zero allocation, the same slice
 ///   as `RouteEntry.authorization`). Override this to see *which*
@@ -226,6 +269,19 @@ pub trait IDynamicAuthorizer: Send + Sync {
         _declared: &'static [crate::route::scan::AuthorizeRule],
     ) -> Result<()> {
         self.authorize(claims, route_pattern, method).await
+    }
+
+    /// Validate access against the full request authorization context.
+    ///
+    /// This is the framework's unified entry: it exposes the borrowed path
+    /// parameters alongside the claims, route pattern, method, and declared rules.
+    /// The default forwards to
+    /// [`IDynamicAuthorizer::authorize_with_declared_rules`], so an
+    /// implementation that overrides only the older methods keeps working
+    /// unchanged; override this to read [`AuthorizeContext::path_params`].
+    async fn authorize_ctx(&self, ctx: &AuthorizeContext<'_>) -> Result<()> {
+        self.authorize_with_declared_rules(ctx.claims, ctx.route_pattern, ctx.method, ctx.declared)
+            .await
     }
 }
 
@@ -697,6 +753,111 @@ mod tests {
             authorizer.calls.lock().unwrap().as_slice(),
             &[("/api/orders".to_string(), "POST".to_string())],
             "the rules-aware default keeps an `authorize`-only implementation working"
+        );
+    }
+
+    /// Implementation that overrides only the rules-aware entry, recording the
+    /// route pattern, method, and the declared slice itself.
+    #[derive(Default)]
+    struct RulesOnly {
+        seen: std::sync::Mutex<Vec<(&'static [crate::route::scan::AuthorizeRule], String, String)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl IDynamicAuthorizer for RulesOnly {
+        async fn authorize(
+            &self,
+            _claims: &dyn IClaims,
+            _route_pattern: &str,
+            _method: &str,
+        ) -> Result<()> {
+            panic!("`authorize` must not run when the rules-aware entry is overridden");
+        }
+
+        async fn authorize_with_declared_rules(
+            &self,
+            _claims: &dyn IClaims,
+            route_pattern: &str,
+            method: &str,
+            declared: &'static [crate::route::scan::AuthorizeRule],
+        ) -> Result<()> {
+            self.seen.lock().unwrap().push((
+                declared,
+                route_pattern.to_string(),
+                method.to_string(),
+            ));
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn authorize_ctx_default_forwards_to_authorize_only() {
+        let authorizer = AuthorizeOnly::default();
+        let params: HashMap<String, String> = HashMap::from([("tenant".into(), "acme".into())]);
+        let ctx = AuthorizeContext {
+            claims: &TestClaims,
+            route_pattern: "/api/orders/{tenant}",
+            method: "GET",
+            declared: TWO_RULES,
+            path_params: &params,
+        };
+
+        authorizer
+            .authorize_ctx(&ctx)
+            .await
+            .expect("the default must reach an `authorize`-only implementation");
+        assert_eq!(
+            authorizer.calls.lock().unwrap().as_slice(),
+            &[("/api/orders/{tenant}".to_string(), "GET".to_string())],
+            "the context default forwards through the rules-aware entry to `authorize`"
+        );
+    }
+
+    #[tokio::test]
+    async fn authorize_ctx_default_forwards_to_declared_rules_override() {
+        let authorizer = RulesOnly::default();
+        let params: HashMap<String, String> = HashMap::from([("id".into(), "7".into())]);
+        let ctx = AuthorizeContext {
+            claims: &TestClaims,
+            route_pattern: "/api/orders/{id}",
+            method: "DELETE",
+            declared: TWO_RULES,
+            path_params: &params,
+        };
+
+        authorizer
+            .authorize_ctx(&ctx)
+            .await
+            .expect("the default must reach the rules-aware override");
+        let seen = authorizer.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        let (declared, pattern, method) = &seen[0];
+        assert_eq!(pattern, "/api/orders/{id}");
+        assert_eq!(method, "DELETE");
+        assert!(
+            std::ptr::eq(declared.as_ptr(), TWO_RULES.as_ptr()),
+            "the declared slice is passed through as-is"
+        );
+    }
+
+    #[test]
+    fn authorize_context_keeps_raw_borrowed_path_params() {
+        let mut params = HashMap::new();
+        // A raw captured value (still percent-encoded); the context must not
+        // decode, normalize, or copy it.
+        params.insert("id".into(), "a%20b".into());
+        let ctx = AuthorizeContext {
+            claims: &TestClaims,
+            route_pattern: "/p/{id}",
+            method: "GET",
+            declared: &[],
+            path_params: &params,
+        };
+
+        assert_eq!(ctx.path_params.get("id"), Some(&"a%20b".to_string()));
+        assert!(
+            std::ptr::eq(ctx.path_params, &params),
+            "path_params borrows the request map directly, no copy"
         );
     }
 

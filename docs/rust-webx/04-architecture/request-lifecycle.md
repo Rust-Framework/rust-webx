@@ -67,12 +67,109 @@ sequenceDiagram
 
 `#[handler]` 生成的 `HandlerDispatch` 按 `(请求类型, 响应类型)` 的 `TypeId` 注册；`Host` 启动时把它和 `#[get]` 等路由 join：
 
-1. 进入 `RequestContext`（identity/trace 作用域）：动态授权器、binder、Handler 与审计 helper 读到同一份身份；
+1. 进入 `RequestContext`（identity/trace/baggage 作用域，外加可选的类型化扩展容器）：动态授权器、binder、Handler 与审计 helper 读到同一份身份；
 2. 先执行静态 `#[authorize]` 规则，再运行已注册的 `IDynamicAuthorizer`（仅限有 `#[authorize]` 的路由）；全部通过才继续
 3. 从 route params、query、body 绑定 Request struct（claims 已由认证中间件在步骤 2 注入 `IHttpContext`）
 4. 若没有注册任何 `IPipelineBehavior`：直接构造 handler 并 `handle(request)`（不经过 `Mediator`、`Box<dyn Any>`、`JsonResult` 装箱）；有 behavior 时回退到 mediated 路径
 5. `#[handler(inject)]` 按请求开一个 DI scope；普通 handler 不创建 scope
 6. 响应转为 `EndpointResult::{Empty, Json(Bytes), Action(Response)}`，由 engine 写入状态/头/body
+
+### 4.1 请求上下文与类型化扩展容器（RequestContext）
+
+进入端点后，`RequestContext` 以 task-local 形式承载本请求的 ambient 信息：身份（identity）、trace id、白名单过滤后的 baggage、实时连接。此外还提供一个**请求级类型化扩展容器**（`RequestContext::insert` / `get` / `remove`），用于把前一层（如动态授权器）解析出的派生值在同一请求内传递给后一层（binder、handler、审计或持久化回调）。容器以 `TypeId` 为键（一个类型一个槽，无字符串键），值以 `Arc<T>` 持有，`T` 不需要 `Clone`。
+
+生命周期边界：
+
+- **绑定最外层入口**：容器在 `run` / `run_with_trace` / `run_with_trace_and_baggage` / `run_in_connection` 的最外层请求入口建立；同一请求内的嵌套 dispatch 桥、handler 桥直接复用同一容器，不 shadow、不新建。
+- **嵌套继承不切断**：`run()` 保留外层 trace id；收窄 identity 的嵌套 `run_with_trace*` 同样不会切断请求级扩展容器——授权器在端点入口写入的值，经过多层嵌套后 handler 仍能读到同一个 `Arc<T>`。
+- **并发隔离**：不同并发请求各有独立容器，互不可见；最外层入口退出后 `get()` 为 `None`；`tokio::spawn` 出的后台任务不继承该容器。
+- **实时消息逐消息隔离**：`run_in_connection` 无论外层是否已有容器，都按每条消息强制新建容器，一条消息写入的值不会进入同一连接的下一条消息。
+- **惰性分配**：未使用扩展时不分配容器；容器（`HashMap`）仅在首次 `insert` 时惰性创建，未使用扩展的请求没有额外堆开销。
+- **只读投影，不是服务定位器**：容器是单请求的只读投影通道，不是缓存、服务定位器或 DI scope。禁止跨请求复用值、禁止在其中存放可变业务状态（`Arc<T>` 共享，内部可变性会在层间产生竞态），也不能替代请求级 DI 服务。
+
+路径边界：
+
+- 受保护路由（`StubEndpoint` / `DirectRouteTarget` / `RequestEndpoint`）：scope 覆盖授权 + dispatch，容器对授权器与 handler 同时可见。
+- 无规则公开路由的直达快路径（`direct()`）：不经过授权器，没有授权器写入；其 handler 桥内部才建立 scope。
+- `ControllerEndpoint`：与 `RequestEndpoint` / `StubEndpoint` 一致，同样在进入 handler 前建立 `RequestContext` scope（identity / trace / baggage + 扩展容器）。
+- WebSocket / 实时：容器按消息生命周期隔离，不挂到连接级。
+
+最小示例（授权器解析一次，handler 直接复用同一 `Arc`）：
+
+```rust
+use std::sync::Arc;
+use webx::*;
+
+/// 请求级只读派生上下文：授权器解析，handler 读取。
+#[derive(Debug)]
+pub struct AccessContext {
+    pub tenant_id: String,
+    pub can_write: bool,
+}
+
+#[async_trait::async_trait]
+impl IDynamicAuthorizer for AccessAuthorizer {
+    // 旧方法仍需保留一个桩（trait 源码兼容）；实际入口是 authorize_ctx。
+    async fn authorize(&self, _: &dyn IClaims, _: &str, _: &str) -> Result<()> {
+        Ok(())
+    }
+
+    async fn authorize_ctx(&self, ctx: &AuthorizeContext<'_>) -> Result<()> {
+        // 1) 路由作用域断言：路径租户 == 令牌租户（平台管理员例外由应用策略决定）
+        let path_tenant = ctx
+            .path_params
+            .get("tenant")
+            .ok_or_else(|| Error::forbidden("missing tenant path parameter".into()))?;
+        let token_tenant = ctx.claims.get_tenantid().unwrap_or_default();
+        if !ctx.claims.has_role("platform.admin") && path_tenant.as_str() != token_tenant {
+            return Err(Error::forbidden("cross-tenant access is not allowed".into()));
+        }
+        // 2) 解析结果写入请求级容器（同类型重复 insert 覆盖并返回旧值）
+        RequestContext::insert(Arc::new(AccessContext {
+            tenant_id: path_tenant.clone(),
+            can_write: ctx.method != "GET",
+        }));
+        Ok(())
+    }
+}
+
+#[derive(Default, WebxRequestMeta)]
+pub struct GetOrderRequest {
+    #[frompath]
+    pub tenant: String,
+    #[frompath]
+    pub id: String,
+}
+
+#[derive(serde::Serialize)]
+pub struct OrderView {
+    pub order_id: String,
+}
+
+#[get("/api/tenants/{tenant}/orders/{id}")]
+#[authorize(dynamic, permission = "order.read")]
+impl IRequest<OrderView> for GetOrderRequest {}
+
+#[handler]
+#[async_trait::async_trait]
+impl IRequestHandler<GetOrderRequest, OrderView> for GetOrderHandler {
+    async fn handle(&mut self, req: GetOrderRequest) -> ActionResult<OrderView> {
+        // 与授权器写入的是同一个 Arc（Arc::ptr_eq 成立），无需重复查库；
+        // 资源是否存在/属于谁仍在这里用实体 + req.user.require_owner/require_same_tenant 校验。
+        let access = RequestContext::get::<AccessContext>()
+            .ok_or_else(|| Error::internal("AccessContext missing".into()))?;
+        let _ = (req.id.as_str(), access.tenant_id.as_str(), access.can_write);
+        // ... load + instance ownership check + return view
+        Ok(OrderView {
+            order_id: req.id,
+        })
+    }
+}
+```
+
+示例细节（trait 形状、`AuthorizeContext` 字段、路由租户策略）见
+[authorize-macro.md](../09-auth-security/authorize-macro.md)；权威契约见
+[request-context.md](../../design/request-context.md)。
 
 ### 5. 错误处理
 

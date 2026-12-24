@@ -38,7 +38,7 @@
 | 6 | 邮箱验证 / 密码重置 | **已覆盖（2.7.0）** | `IEmailSender`/`ISmsSender` + `EmailMessage`/`SmsMessage` 校验；`HostBuilder::use_email`/`use_sms`（2.7.0 引入时名为 `use_email_sender`/`use_sms_sender`，2.9.1 改名）；有界捕获实现（默认不注册，缺适配器即解析失败） | 账号状态与流程 handler 属应用；一次性令牌用 `OneTimeSecret` + 防枚举配方 |
 | 7 | 登录失败 / 锁定策略 | **已覆盖** | `crates/host/src/login.rs`：`ILoginThrottle`/`MemoryLoginThrottle`（账号+客户端、指数退避、窗口、有界） | 下游删 `auth_login_attempt` |
 | 8 | 敏感配置 / 密钥保护 | **已覆盖（2.7.0）** | `ISecretStore`（env/file/chain）+ `ISecretProtector`/`AesGcmSecretProtector`（AES-256-GCM、`webx1:<key-id>:…` 自描述密文、key ring 轮换、篡改失败关闭）；`HostBuilder::use_secret_protector` | KMS/Vault 实现同一 trait；TOTP secret 等按 key id 轮换 |
-| 9 | 资源 / 实例级授权 | **已覆盖（2.7.0）** | 路由级 `#[authorize(dynamic, …)]` + `IDynamicAuthorizer`；实例级 `RequestUser::require_owner` / `require_same_tenant`（401/403 分离、403 不泄露 id） | 不做资源授权器：资源形状只有应用知道，实例归属仍在 Handler |
+| 9 | 资源 / 实例级授权 | **已覆盖（2.7.0；路径参数随 2.15.0 补入授权上下文）** | 路由级 `#[authorize(dynamic, …)]` + `IDynamicAuthorizer`（`AuthorizeContext.path_params` 只读借用路由捕获值，做路由作用域断言，如路径租户 == 令牌租户）；实例级 `RequestUser::require_owner` / `require_same_tenant`（401/403 分离、403 不泄露 id） | 不做资源授权器：资源形状只有应用知道，记录存在性/归属仍在 Handler；`path_params` 为路由匹配原始捕获值（当前未 percent-decode），不替应用判空归一 |
 | 10 | 权限目录 / 策略管理 | **不做** | `IEndpointCatalog`（`Host::endpoints()`）导出端点与规则 | 角色种子/授予子集是应用领域模型；框架不建第二套权限库 |
 | 11 | 版本化迁移基线与历史 | **已覆盖** | rust-ef `ctx.migrate(dir)` + `MigrationStore` + `__ef_migrations_history`；`bootstrap`；`MigrationEngine::diff/apply_diff`；`has_drift` | 下游删 `sys_schema_migration`；readiness 用 `has_drift()` 接 `IHealthCheck` |
 | 12 | 分布式锁 / 配额原子性 | **已覆盖（2.7.0）** | `IAdvisoryLock`/`AdvisoryLease`（`try_acquire`/`release`/`renew`，冲突 `None`、过期可回收）；`InMemoryAdvisoryLock`；Redis `RedisAdvisoryLock` + `add_redis_advisory_lock`；`HostBuilder::use_advisory_lock` | 配额优先原子 SQL；多步读改写用租约；PG advisory lock 归 rust-ef 侧实现同一 trait |
@@ -74,8 +74,9 @@
   跨节点投递仍由事件传输完成；共享实现负责多实例回放：Redis Stream 实现已交付
   （`RedisRealtimeEventStore`）；PG 表需应用实现 `IRealtimeEventStore`，框架不提供
   （见 [known-boundaries.md](known-boundaries.md) C2-01）。
-- **#9/#10 授权边界**：框架执行端点声明规则（静态 + 动态）；资源实例的归属判断依赖应用数据模型，
-  只能留在 Handler。框架补 owner/tenant 校验 helper，但不提供 `IResourceAuthorizer` 与权限目录，
+- **#9/#10 授权边界**：框架执行端点声明规则（静态 + 动态）；动态授权器可借只读 `AuthorizeContext`
+  拿到路由捕获的路径参数做路由作用域断言，但资源实例的存在性/归属判断依赖应用数据模型，只能
+  留在 Handler。框架补 owner/tenant 校验 helper，但不提供 `IResourceAuthorizer` 与权限目录，
   避免第二套权限模型。
 - **#13/#17 依赖分层**：框架只给端口 + 默认实现（如 `rust-webx-outbox` 的 `InMemoryOutbox` 与派发器），
   core/umbrella 不链接 rust-ef；与 ORM/数据库耦合的持久化适配是下游的数据适配，

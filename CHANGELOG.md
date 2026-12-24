@@ -2,6 +2,51 @@
 
 All notable changes to **rust-webx** are documented in this file.
 
+## [2.15.0] — 2026-12-24
+
+### English
+
+**Request-level typed context and read-only authorization context (additive).**
+
+- `webx-core`: `RequestContext` gains a request-scoped typed extension container —
+  `insert<T: Send + Sync + 'static>(Arc<T>) -> Option<Arc<T>>` (overwrites and returns the
+  previous value), `get<T>() -> Option<Arc<T>>`, `remove<T>() -> Option<Arc<T>>`. Keys are
+  `TypeId`s (no string keys, no `Clone` bound). The container is bound to the outermost
+  request entry and inherited unchanged by nested `run` / `run_with_trace*` bridges
+  (endpoint → dispatch macro → handler macro), isolated between concurrent requests,
+  dropped when the outermost entry exits, not inherited by `tokio::spawn`, and started
+  fresh for every real-time message in `run_in_connection`. Allocation is lazy: requests
+  that never use the extension API pay no heap allocation (enforced by
+  `testing/alloc-probe/src/bin/r1_alloc_gate.rs`: 0 allocations over 1000 nested scope
+  entries with `get()`).
+- `webx-host`: `ControllerEndpoint::handle` now establishes the same `RequestContext`
+  scope as `RequestEndpoint` / `StubEndpoint` (identity, trace id, baggage, extension
+  container), so every HTTP endpoint path has one consistent request-context semantics.
+- `webx-core`: new read-only `AuthorizeContext<'a>` (`claims`, `route_pattern`, `method`,
+  `declared`, `path_params`) and default-forwarding `IDynamicAuthorizer::authorize_ctx`,
+  re-exported by the umbrella crate `webx`. `path_params` borrows
+  `IHttpRequest::route_params()` directly — same map the handler binds from, no URL
+  decoding, normalization, or copy. The existing `authorize` and
+  `authorize_with_declared_rules` remain source-compatible.
+- `webx-host`: `AuthorizerSet::authorize_ctx` is the unified entry and `StubEndpoint` /
+  `DirectRouteTarget` pass the borrowed route parameters; the public direct fast path
+  (`direct_safe` / `direct`) is unchanged with zero added overhead. Scope boundary:
+  `path_params` is for route-scope assertions (e.g. path tenant == token tenant) and does
+  not replace the handler's resource existence/ownership checks; an application
+  authorizer must reject missing parameters (fail-closed).
+- Design authority: [`docs/design/request-context.md`](docs/design/request-context.md).
+  Additive; no migration required.
+
+### 简体中文
+
+**请求级类型化上下文与只读授权上下文（加性）。**
+
+- `webx-core`：`RequestContext` 新增请求级类型化扩展容器——`insert<T: Send + Sync + 'static>(Arc<T>) -> Option<Arc<T>>`（覆盖并返回旧值）、`get<T>() -> Option<Arc<T>>`、`remove<T>() -> Option<Arc<T>>`。键为 `TypeId`（无字符串键、无 `Clone` 约束）。容器绑定到最外层请求入口，嵌套 `run` / `run_with_trace*` 桥（端点 → dispatch 宏 → handler 宏）继承同一容器；并发请求隔离，最外层退出即清理，`tokio::spawn` 不继承，`run_in_connection` 按每条实时消息新建容器。惰性分配：未使用扩展 API 的请求零堆分配（由 `testing/alloc-probe/src/bin/r1_alloc_gate.rs` 强制门禁：1000 次嵌套 scope + `get()` 分配增量为 0）。
+- `webx-host`：`ControllerEndpoint::handle` 与 `RequestEndpoint` / `StubEndpoint` 对齐，建立同一 `RequestContext` scope（identity、trace、baggage、扩展容器），全部 HTTP 端点路径语义一致。
+- `webx-core`：新增只读 `AuthorizeContext<'a>`（`claims`、`route_pattern`、`method`、`declared`、`path_params`）与默认转发的 `IDynamicAuthorizer::authorize_ctx`，并由伞 crate `webx` 重导出。`path_params` 直接借用 `IHttpRequest::route_params()`——与 handler 绑定看到的是同一份 map，不做 URL 解码、归一化或复制。既有 `authorize` / `authorize_with_declared_rules` 保持源码兼容。
+- `webx-host`：`AuthorizerSet::authorize_ctx` 作为统一入口，`StubEndpoint` / `DirectRouteTarget` 传入借用的路由参数；无规则公开路由直达快路径（`direct_safe` / `direct`）不变、零新增开销。边界：`path_params` 仅用于路由作用域断言（如路径租户 == 令牌租户），不替代 handler 的资源存在性/归属校验；缺失参数由应用授权器 fail-closed 拒绝。
+- 设计权威：[`docs/design/request-context.md`](docs/design/request-context.md)。加性变更，无需迁移。
+
 ## [2.14.0] — 2026-12-20
 
 ### English

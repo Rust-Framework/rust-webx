@@ -1,6 +1,6 @@
 # 兼容性政策（SemVer、N-2 升级、锁步版本）
 
-> 当前发布 rust-webx 2.12.0；SemVer 门禁基线 v2.11.2。门禁在 `.github/workflows/ci.yml` 的
+> 当前发布 rust-webx 2.15.0；SemVer 门禁基线 v2.11.2。门禁在 `.github/workflows/ci.yml` 的
 > `semver`、`upgrade`、`lint`（内部版本钉）三个 job。
 
 ## 1. 三条承诺
@@ -269,10 +269,10 @@ let blogs = ctx.set::<Blog>().query().to_list().await?;
 | 持久层错误 → `AppError` | 不需要额外 crate；用 `rust-ef` 的 `From<EFError> for AppError`（2.9.1 起） |
 | 持久化 `Idempotency-Key` store | 框架端口 `IIdempotencyStore`；持久化实现由下游提供，参考适配器 `examples/adapters/idempotency/ef`（非发布，可复制） |
 
-配对发布：2.9.1 时是 **rust-ef 2.9.1 → rust-webx 2.9.1**（历史顺序）；当前 2.12.0 按
-`rust-ef` 2.13 配对验证（发布顺序为
-**rust-ef 2.13 → rust-webx 2.12.0**）。workspace 依赖写
-`rust-ef = "2.13"`（semver 范围，已含 2.13.x，本版按 2.13.0 验证），不收紧为精确 pin——
+配对发布：2.9.1 时是 **rust-ef 2.9.1 → rust-webx 2.9.1**（历史顺序）；当前 2.15.0 按
+`rust-ef` 2.14 配对验证（发布顺序为
+**rust-ef 2.14 → rust-webx 2.15.0**）。workspace 依赖写
+`rust-ef = "2.13"`（semver 范围，已含 2.13.x / 2.14.x，本版按 2.14.0 验证），不收紧为精确 pin——
 否则在 ORM 发布前 `Cargo.lock` 不可解析。
 
 > **2.12.0 的影响（"bootstrap 幂等"）**：rust-ef 2.12 让 `bootstrap()` 先内省当前库、
@@ -322,8 +322,8 @@ host 写入日志。新增 rust-ef 变体走同一隐藏 500 分支，升级依�
 
 ### 配对验证（pairing verified）的证据边界
 
-发布顺序：2.9.1 时为 **rust-ef 2.9.1 → rust-webx 2.9.1**；当前 2.12.0 为
-**rust-ef 2.13 → rust-webx 2.12.0**（见上）。发布前用本地 rust-ef
+发布顺序：2.9.1 时为 **rust-ef 2.9.1 → rust-webx 2.9.1**；当前 2.15.0 为
+**rust-ef 2.14 → rust-webx 2.15.0**（见上）。发布前用本地 rust-ef
 checkout 做编译级配对验证：
 
 ```bash
@@ -347,9 +347,9 @@ checkout）时运行；未配置时打印 notice 并跳过，不阻塞普通 PR�
 （由 CI 真库 job 覆盖）。发布记录里写证据时应同时记录 rust-ef 的 commit/tag 与
 rust-webx 的 commit，例如 "pairing verified: rust-ef@<sha> × rust-webx@<sha>"。
 
-在 rust-ef 2.12.0 上线 crates.io 之前，`Cargo.lock` 允许继续解析到已发布的旧版本（保持可构建）；
-rust-ef 发布后、给 rust-webx 打 tag 前，执行 `cargo update -p rust-ef --precise 2.12.0`
-（`rust-ef-sqlite` / providers 同步），确认 `cargo tree -i rust-ef` 只有 2.12.0，再提交锁文件。
+在 rust-ef 2.14.0 上线 crates.io 之前，`Cargo.lock` 允许继续解析到已发布的旧版本（保持可构建）；
+rust-ef 发布后、给 rust-webx 打 tag 前，执行 `cargo update -p rust-ef --precise 2.14.0`
+（`rust-ef-sqlite` / providers 同步），确认 `cargo tree -i rust-ef` 只有 2.14.0，再提交锁文件。
 
 ## 5. 弃用政策
 
@@ -407,7 +407,7 @@ rust-ef 发布后、给 rust-webx 打 tag 前，执行 `cargo update -p rust-ef 
   2.9.4 的 `extra` 保留 claim 剥离、多 issuer 启动收紧、JWKS 重复 `kid` 拒绝（§3 第 8 条）
 □ 启动校验只对不可工作配置硬失败：2.9.2 可运行的 clamp 数值（`max_len`/`read_count`/`block_ms`/
   `claim_idle_ms`/`max_deliveries = 0`）保持可用（仅 warn），`dead_letter_stream == stream` 仅 warn
-□ 配对 ORM 已先行发布（rust-ef x.y.z → rust-webx x.y.z；当前 rust-ef 2.13 → rust-webx 2.12.0；`rust-ef = "2.13"` 范围覆盖 2.13.x，不收紧为精确 pin）
+□ 配对 ORM 已先行发布（rust-ef x.y.z → rust-webx x.y.z；当前 rust-ef 2.14 → rust-webx 2.15.0；`rust-ef = "2.13"` 范围覆盖 2.13.x / 2.14.x，不收紧为精确 pin）
 □ 配对验证已跑：`RUST_EF_PATH=… bash scripts/check-pairing-rust-ef.sh`（或 CI `pairing` job）通过，证据边界见 §4
 □ semver-checks 对上一发布通过（例外仅 §3）
 □ N-2 冒烟通过（testing/upgrade-smoke；2.12.x 的 N-2 = rust-webx 2.10.0）

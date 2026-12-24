@@ -1289,7 +1289,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2103,7 +2103,7 @@ checksum = "3640c1c38b8e4e43584d8df18be5fc6b0aa314ce6ebf51b53313d4306cca8e46"
 dependencies = [
  "hermit-abi",
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3145,7 +3145,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3583,9 +3583,9 @@ dependencies = [
 
 [[package]]
 name = "rust-ef"
-version = "2.13.0"
+version = "2.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2fa8a660bfab96caec960beb7b6597449e822ad58e4b73bc15b7fee02ccaa0cb"
+checksum = "cbb39b7dcc136e8415b95a484ad05d24e6316778ea1facc0a41a36fba4f84e82"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3602,9 +3602,9 @@ dependencies = [
 
 [[package]]
 name = "rust-ef-macros"
-version = "2.13.0"
+version = "2.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "849433b05de5bb213b4a200f669d7130ddea9976dfe715c550b80b84599f5eeb"
+checksum = "5f4b8d948970f96de35adc97b92ba2f97723445603014ce091da159eb9848e4e"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -3614,9 +3614,9 @@ dependencies = [
 
 [[package]]
 name = "rust-ef-mysql"
-version = "2.13.0"
+version = "2.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3febfb913f3170af6f8d886f0b31371f0f943eaf69da1524deabc526449962e3"
+checksum = "501ba7877b4ef531f5823b31ca8388899b7b8b3dfb1acdbd9a4a5eff845e0298"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3630,9 +3630,9 @@ dependencies = [
 
 [[package]]
 name = "rust-ef-postgres"
-version = "2.13.0"
+version = "2.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cf06ae1b0854b2fa820cc795d68bf1ad2c5d05ba701781ee145abebd13856001"
+checksum = "7c0ac622bd8363cd076ae00a2543b738da1a2c385baf1da9abd9a74b293901e6"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3649,9 +3649,9 @@ dependencies = [
 
 [[package]]
 name = "rust-ef-sqlite"
-version = "2.13.0"
+version = "2.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2359f8101372fade13cf0257e60bfde74b01dcf14dc725eb44d79b9f3995cc55"
+checksum = "78f5d9a5ecd73424ef529c1acdfffb7cd1bd3c18db4fde8aa7ad6f833cf7de36"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3665,7 +3665,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx"
-version = "2.14.0"
+version = "2.15.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3700,7 +3700,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-ai"
-version = "2.14.0"
+version = "2.15.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -3719,7 +3719,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-ai-gateway"
-version = "2.14.0"
+version = "2.15.0"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -3737,7 +3737,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-ai-redis"
-version = "2.14.0"
+version = "2.15.0"
 dependencies = [
  "async-trait",
  "redis",
@@ -3752,7 +3752,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-apns"
-version = "2.14.0"
+version = "2.15.0"
 dependencies = [
  "async-trait",
  "jsonwebtoken",
@@ -3766,7 +3766,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-build"
-version = "2.14.0"
+version = "2.15.0"
 dependencies = [
  "brotli",
  "mime_guess",
@@ -3776,7 +3776,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-client"
-version = "2.14.0"
+version = "2.15.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3816,7 +3816,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-core"
-version = "2.14.0"
+version = "2.15.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3842,7 +3842,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-engine"
-version = "2.14.0"
+version = "2.15.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3873,7 +3873,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-fcm"
-version = "2.14.0"
+version = "2.15.0"
 dependencies = [
  "async-trait",
  "jsonwebtoken",
@@ -3887,7 +3887,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-h3"
-version = "2.14.0"
+version = "2.15.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3914,7 +3914,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-host"
-version = "2.14.0"
+version = "2.15.0"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -3966,7 +3966,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-kafka"
-version = "2.14.0"
+version = "2.15.0"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -3983,7 +3983,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-macros"
-version = "2.14.0"
+version = "2.15.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3993,7 +3993,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-mfa"
-version = "2.14.0"
+version = "2.15.0"
 dependencies = [
  "data-encoding",
  "getrandom 0.4.3",
@@ -4007,7 +4007,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-nats"
-version = "2.14.0"
+version = "2.15.0"
 dependencies = [
  "async-nats",
  "async-trait",
@@ -4025,7 +4025,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-oauth2"
-version = "2.14.0"
+version = "2.15.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -4047,7 +4047,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-oidc"
-version = "2.14.0"
+version = "2.15.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -4070,7 +4070,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-openapi"
-version = "2.14.0"
+version = "2.15.0"
 dependencies = [
  "inventory",
  "rust-webx-core",
@@ -4079,7 +4079,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-outbox"
-version = "2.14.0"
+version = "2.15.0"
 dependencies = [
  "async-trait",
  "inventory",
@@ -4094,7 +4094,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-outbox-ef"
-version = "2.14.0"
+version = "2.15.0"
 dependencies = [
  "async-trait",
  "inventory",
@@ -4116,7 +4116,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-pay"
-version = "2.14.0"
+version = "2.15.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4136,7 +4136,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-pay-adyen"
-version = "2.14.0"
+version = "2.15.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4157,7 +4157,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-pay-alipay"
-version = "2.14.0"
+version = "2.15.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -4184,7 +4184,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-pay-paypal"
-version = "2.14.0"
+version = "2.15.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -4204,7 +4204,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-pay-square"
-version = "2.14.0"
+version = "2.15.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -4225,7 +4225,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-pay-stripe"
-version = "2.14.0"
+version = "2.15.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4249,7 +4249,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-pay-wechatpay"
-version = "2.14.0"
+version = "2.15.0"
 dependencies = [
  "aes-gcm",
  "async-trait",
@@ -4273,7 +4273,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-rabbitmq"
-version = "2.14.0"
+version = "2.15.0"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -4291,7 +4291,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-readiness-ef"
-version = "2.14.0"
+version = "2.15.0"
 dependencies = [
  "async-trait",
  "rust-ef",
@@ -4302,7 +4302,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-redis"
-version = "2.14.0"
+version = "2.15.0"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -4322,7 +4322,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-spa"
-version = "2.14.0"
+version = "2.15.0"
 dependencies = [
  "async-trait",
  "brotli",
@@ -4335,7 +4335,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-webauthn"
-version = "2.14.0"
+version = "2.15.0"
 dependencies = [
  "base64 0.22.1",
  "ciborium",
@@ -4400,7 +4400,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4473,7 +4473,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5103,7 +5103,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5915,7 +5915,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

@@ -2060,9 +2060,9 @@ dependencies = [
 
 [[package]]
 name = "rust-ef"
-version = "2.12.0"
+version = "2.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "509dd884261561ff6a8258e1e351608000b2316ae8b2eac64a6aa77e5fa0dac1"
+checksum = "cbb39b7dcc136e8415b95a484ad05d24e6316778ea1facc0a41a36fba4f84e82"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2079,9 +2079,9 @@ dependencies = [
 
 [[package]]
 name = "rust-ef-macros"
-version = "2.12.0"
+version = "2.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d584b5f73ff57c8f2b082f4bd803759cc327989cbc616fedd1e0f5e2b9df02e7"
+checksum = "5f4b8d948970f96de35adc97b92ba2f97723445603014ce091da159eb9848e4e"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -2091,9 +2091,9 @@ dependencies = [
 
 [[package]]
 name = "rust-ef-sqlite"
-version = "2.12.0"
+version = "2.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "31da5713c7459e50607d39a5904d6a48d433a53a155c253e5fac0b852dcfd1f0"
+checksum = "78f5d9a5ecd73424ef529c1acdfffb7cd1bd3c18db4fde8aa7ad6f833cf7de36"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2107,7 +2107,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx"
-version = "2.14.0"
+version = "2.15.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2130,7 +2130,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-client"
-version = "2.14.0"
+version = "2.15.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2154,7 +2154,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-core"
-version = "2.14.0"
+version = "2.15.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2180,7 +2180,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-engine"
-version = "2.14.0"
+version = "2.15.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2208,7 +2208,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-host"
-version = "2.14.0"
+version = "2.15.0"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -2256,7 +2256,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-macros"
-version = "2.14.0"
+version = "2.15.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2266,7 +2266,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-openapi"
-version = "2.14.0"
+version = "2.15.0"
 dependencies = [
  "inventory",
  "rust-webx-core",
@@ -2275,7 +2275,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-outbox"
-version = "2.14.0"
+version = "2.15.0"
 dependencies = [
  "async-trait",
  "rust-dix",
@@ -2288,7 +2288,7 @@ dependencies = [
 
 [[package]]
 name = "rust-webx-spa"
-version = "2.14.0"
+version = "2.15.0"
 dependencies = [
  "async-trait",
  "brotli-decompressor",

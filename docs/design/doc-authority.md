@@ -38,6 +38,18 @@
 | 框架设计准则（不可违反的架构约束） | [framework-constitution.md](framework-constitution.md) | 各专题页给场景结论 | 评审 |
 | IM 硬化设计历史 | [im-hardening.md](im-hardening.md)（2.9.2 历史，不再作为现状） | 现状边界一律指向 known-boundaries | 链接/评审 |
 | mdBook 章节索引 | `docs/rust-webx/INDEX.json`（生成 `INDEX.md`/`SUMMARY.md`） | 手册正文不再手写全量目录 | `gen-mdbook-summary.py` + `check-docs.sh` |
+| AI 网关契约：OpenAI 错误信封与 `IOpenAiErrorMapper` 优先级、`UsageEvent` 加性字段与 meter key 约定、计费舍入（legacy 逐桶 ceil vs 聚合舍入）、网关组合点（claims 策略 / principal 投影 / wire options / `AiGatewayOptions` 默认等价性） | [ai-contracts.md](ai-contracts.md)（§1–§4 契约，§5 组合点） | 手册/适配器页只写用法结论 + 指针，不复制字段表、mapper 优先级与策略枚举 | 评审 + 重复权威表扫描 |
+| 支付事件引用（`PaymentEvent` 的退款/争议实体引用与各渠道载荷映射、alipay 不适用） | [payments.md](payments.md) §6.3.1 | 适配器页只写本渠道填充结论 + 指针 | 评审 |
+| 支付配置字段 schema（`ConfigSchema`/`ConfigFieldSchema` 形状、校验/组装语义、6 家字段与密钥分类、枚举值域、不含文案边界） | [payments.md](payments.md) §6.4.2 | 适配器页/手册只写"声明了哪些密钥字段"摘要 + 指针，不复制字段表 | 评审 + 重复权威表扫描 |
+| 支付 provider 健康探测（端口、`health_probe()` 三态语义、各渠道支持矩阵、`validate()` 不联网边界） | [payments.md](payments.md) §6.8 | 适配器页只写本渠道支持结论 + 指针 | 评审 |
+| 支付缓存失效受控入口（`apply_config_change` 变更粒度/驱逐/通知语义、观察者、与 TTL 的关系、调用时机约束） | [payment-runtime-factory.md](payment-runtime-factory.md) §10 | 手册只写调用时机一句结论 + 指针 | 评审 |
+| 密钥写端口与首次启动自举（`ISecretWriter`、`FileSecretStore` 写规则、`SecretFile`、`AesGcmSecretProtector::from_key_dir` 与多实例语义） | [secrets-rotation.md](secrets-rotation.md) §2.4 | 手册只写调用示例 + 指针 | 评审 |
+| AI 配额租约（表结构、事务与并发模型、幂等语义、settled outbox 事件格式、`expire_stale` 运维契约、方言矩阵） | [ai-contracts.md](ai-contracts.md) §6 | 适配器 README 只写本 crate 摘要 + 指针 | 评审 |
+| AI 非 chat 能力端口（能力位↔端口对照表、`CapabilitySet`/`ICapabilityProfile`/`AiServiceRegistry`、未注册能力的 fail-closed 语义） | [ai-contracts.md](ai-contracts.md) §7 | 手册/适配器页只写用法结论 + 指针，不复制能力位表 | 评审 + 重复权威表扫描 |
+| 支付对账端口与三态结算模型（`SettlementRecord` 字段表、匹配键/容差/重复键规则、`reconcile` 语义） | [payments.md](payments.md) §6.9 | 适配器页只写本渠道适配结论 + 指针 | 评审 |
+| rust-ef 适配器家族（crate 清单、表与迁移 id 表、迁移集装配、sqlite/postgres/mysql 支持矩阵、发布线） | [ef-adapters.md](ef-adapters.md) | 各 crate README 只写本 crate 摘要 + 指针，不复制迁移 id 总表 | 评审 + 重复权威表扫描 |
+| rust-ef 迁移 CLI/库（`--check`/`--apply` 门控语义、漂移定义、退出码表、库 API） | [ef-migrate.md](ef-migrate.md) | README 只写摘要 + 指针 | 评审 |
+| 对象存储 S3 适配器（能力矩阵、配置项、错误语义、SigV4 依赖与预签名口径） | [storage-s3.md](storage-s3.md) | crate rustdoc 只写摘要 + 指针 | 评审 |
 
 ## 新增/变更事实的流程
 

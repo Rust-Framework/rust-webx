@@ -1,0 +1,44 @@
+[package]
+name = "rust-webx-ef-migrate"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+documentation.workspace = true
+description = "Migration check/apply CLI and library for rust-webx rust-ef adapters (--check first, --apply gated by the check)"
+readme = "README.md"
+keywords = ["web", "orm", "migrations", "cli", "rust-ef"]
+categories = ["web-programming", "database", "command-line-utilities"]
+
+[lib]
+name = "rust_webx_ef_migrate"
+
+[[bin]]
+name = "webx-ef-migrate"
+path = "src/main.rs"
+
+[dependencies]
+rust-ef.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+rust-ef-sqlite.workspace = true
+rust-webx-ef-migrations.workspace = true
+rust-ef-postgres = { workspace = true, optional = true }
+rust-ef-mysql = { workspace = true, optional = true }
+native-tls = { workspace = true, optional = true }
+
+[features]
+default = []
+postgres = ["dep:rust-ef-postgres", "dep:native-tls"]
+mysql = ["dep:rust-ef-mysql"]
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

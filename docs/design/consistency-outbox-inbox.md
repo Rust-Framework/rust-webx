@@ -262,3 +262,9 @@ UPDATE）随 rust-ef 2.13 发布。在此之前，本地配对兄弟检出 rust-
 - `crates/ef/outbox/src/ef_dlq.rs` — `EfDeadLetterStore`；
 - `crates/ef/outbox/src/register.rs` — `add_outbox_ef` 三端口注册；
 - `crates/ef/outbox/tests/` — outbox / inbox 契约 / DLQ 集成测试。
+
+## 12. 迁移（EF 适配器）
+
+`rust-webx-outbox-ef` 的版本化迁移集 `0001_outbox_init` 创建 `webx_outbox`、
+`webx_inbox`；DLQ 复用 `webx_outbox` 行（`dead_lettered_at` 标记），无独立表。
+迁移集装配方式、三方言支持矩阵与各方言实测差异见 [EF 适配器家族](ef-adapters.md)。

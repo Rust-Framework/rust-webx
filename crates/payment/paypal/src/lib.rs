@@ -48,6 +48,7 @@
 //! ```
 
 mod auth;
+mod health;
 mod mapping;
 mod model;
 mod options;

@@ -32,12 +32,12 @@ use webx_host::health::HealthCheckSpec;
 use webx_host::health::HealthStatus;
 use webx_host::server::HostBuilder;
 use webx_pay::{
-    AccountId, AccountSet, ClientAction, CreatePayment, CurrencyScope, IPaymentProvider,
-    IPaymentProviderBuilder, IPaymentProviderFactory, IPaymentWebhookVerifier, Money,
-    PaymentAccount, PaymentError, PaymentFlow, PaymentFlowKind, PaymentIntent, PaymentMethod,
-    PaymentOption, PaymentProviderConfig, PaymentScope, PaymentStatus,
-    PaymentsServiceCollectionExt, ProviderCapabilities, ProviderId, Refund, RefundCommand,
-    WebhookCapability,
+    AccountId, AccountSet, ClientAction, ConfigFieldSchema, ConfigSchema, CreatePayment,
+    CurrencyScope, IPaymentProvider, IPaymentProviderBuilder, IPaymentProviderFactory,
+    IPaymentProviderHealthProbe, IPaymentWebhookVerifier, Money, PaymentAccount, PaymentError,
+    PaymentFlow, PaymentFlowKind, PaymentIntent, PaymentMethod, PaymentOption,
+    PaymentProviderConfig, PaymentScope, PaymentStatus, PaymentsServiceCollectionExt,
+    ProviderCapabilities, ProviderId, Refund, RefundCommand, WebhookCapability,
 };
 
 use crate::auth::{PayPalClock, SystemClock};
@@ -103,11 +103,16 @@ impl PayPalProvider {
             .map_err(|error| PaymentError::config(PROVIDER, error.clone()))
     }
 
-    fn account_for(
+    pub(crate) fn account_for(
         &self,
         requested: Option<&AccountId>,
     ) -> Result<&Arc<PayPalAccount>, PaymentError> {
         self.account_set()?.resolve(requested)
+    }
+
+    /// Shared outbound transport (health probe).
+    pub(crate) fn transport(&self) -> &Arc<PayPalTransport> {
+        &self.transport
     }
 
     /// Synchronous health probe: configuration parses and the HTTP client builds.
@@ -220,6 +225,10 @@ impl IPaymentProvider for PayPalProvider {
             .as_ref()
             .map(|_| ())
             .map_err(|error| PaymentError::config(PROVIDER, error.clone()))
+    }
+
+    fn health_probe(&self) -> Option<&dyn IPaymentProviderHealthProbe> {
+        Some(self)
     }
 
     async fn create_payment(
@@ -657,17 +666,57 @@ impl IPaymentProviderBuilder for PayPalProviderBuilder {
         PROVIDER
     }
 
+    fn config_schema(&self) -> ConfigSchema {
+        ConfigSchema::new(vec![
+            ConfigFieldSchema::array("accounts")
+                .field(ConfigFieldSchema::string("id").default_value("default"))
+                .field(ConfigFieldSchema::string("client_id").required())
+                .field(
+                    ConfigFieldSchema::string("client_secret")
+                        .required()
+                        .secret(),
+                )
+                .field(ConfigFieldSchema::string("webhook_id"))
+                .field(ConfigFieldSchema::string("environment").default_value("sandbox"))
+                .field(ConfigFieldSchema::string("api_base"))
+                .field(ConfigFieldSchema::integer("timeout_seconds")),
+            ConfigFieldSchema::string("default_account"),
+            ConfigFieldSchema::integer("timeout_seconds").default_value(30),
+            ConfigFieldSchema::integer("connect_timeout_seconds").default_value(5),
+            ConfigFieldSchema::boolean("allow_private_networks").default_value(false),
+            ConfigFieldSchema::string("api_base"),
+        ])
+    }
+
+    fn validate_constraints(&self, settings: &Value) -> Result<(), PaymentError> {
+        let Some(accounts) = settings.get("accounts").and_then(Value::as_array) else {
+            return Ok(());
+        };
+        for (index, account) in accounts.iter().enumerate() {
+            let Some(environment) = account.get("environment").and_then(Value::as_str) else {
+                continue;
+            };
+            if !matches!(environment, "sandbox" | "live") {
+                return Err(PaymentError::config(
+                    PROVIDER,
+                    format!("accounts[{index}].environment: expected one of sandbox, live"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn build(
         &self,
         config: &PaymentProviderConfig,
     ) -> Result<Arc<dyn IPaymentProvider>, PaymentError> {
-        let options: PayPalOptions =
-            serde_json::from_value(config.settings.clone()).map_err(|error| {
-                PaymentError::config(
-                    PROVIDER,
-                    format!("invalid PayPal provider settings: {error}"),
-                )
-            })?;
+        let settings = self.assemble_settings(&config.settings)?;
+        let options: PayPalOptions = serde_json::from_value(settings).map_err(|error| {
+            PaymentError::config(
+                PROVIDER,
+                format!("invalid PayPal provider settings: {error}"),
+            )
+        })?;
         let provider = PayPalProvider::new(options);
         provider.validate()?;
         Ok(Arc::new(provider))
@@ -1530,5 +1579,130 @@ mod tests {
         assert!(!PayPalOptions::empty()
             .build_accounts(Arc::new(SystemClock))
             .is_ok());
+    }
+}
+
+#[cfg(test)]
+mod config_schema {
+    use super::*;
+    use serde_json::json;
+
+    fn fixture() -> Value {
+        json!({
+            "accounts": [{
+                "id": "acct",
+                "client_id": "test-client",
+                "client_secret": "test-secret",
+                "webhook_id": "test-webhook",
+                "environment": "sandbox"
+            }],
+            "default_account": "acct",
+            "timeout_seconds": 30,
+            "connect_timeout_seconds": 5,
+            "allow_private_networks": false
+        })
+    }
+
+    fn assert_covered(fixture: &Value, schema: &ConfigSchema, path: &str) {
+        let Some(object) = fixture.as_object() else {
+            return;
+        };
+        for (key, value) in object {
+            let field = schema
+                .field(key)
+                .unwrap_or_else(|| panic!("undeclared key {path}.{key}"));
+            let child_schema = ConfigSchema::new(field.fields.clone());
+            match value {
+                Value::Object(child) => assert_covered(
+                    &Value::Object(child.clone()),
+                    &child_schema,
+                    &format!("{path}.{key}"),
+                ),
+                Value::Array(items) => {
+                    for (index, item) in items.iter().enumerate() {
+                        assert_covered(item, &child_schema, &format!("{path}[{index}]"));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn schema_covers_every_fixture_key() {
+        assert_covered(&fixture(), &PayPalProviderBuilder.config_schema(), "");
+    }
+
+    #[test]
+    fn declared_defaults_match_serde_defaults() {
+        let schema = PayPalProviderBuilder.config_schema();
+        let default = PayPalOptions::default();
+        assert_eq!(
+            schema.field("timeout_seconds").unwrap().default,
+            Some(json!(default.timeout_seconds))
+        );
+        assert_eq!(
+            schema.field("connect_timeout_seconds").unwrap().default,
+            Some(json!(default.connect_timeout_seconds))
+        );
+        assert_eq!(
+            schema.field("allow_private_networks").unwrap().default,
+            Some(json!(default.allow_private_networks))
+        );
+        let account = schema.field("accounts").unwrap();
+        let account_id = account
+            .fields
+            .iter()
+            .find(|field| field.key == "id")
+            .unwrap();
+        assert_eq!(account_id.default, Some(json!("default")));
+        let environment = account
+            .fields
+            .iter()
+            .find(|field| field.key == "environment")
+            .unwrap();
+        assert_eq!(environment.default, Some(json!("sandbox")));
+    }
+
+    #[test]
+    fn assembled_fixture_deserializes_to_options() {
+        let assembled = PayPalProviderBuilder
+            .assemble_settings(&fixture())
+            .expect("assemble fixture settings");
+        let options: PayPalOptions = serde_json::from_value(assembled).expect("deserialize");
+        assert_eq!(options.timeout_seconds, 30);
+        assert_eq!(options.accounts.len(), 1);
+    }
+
+    #[test]
+    fn missing_required_field_reports_field_path() {
+        let error = PayPalProviderBuilder
+            .validate_settings(&json!({ "accounts": [{}] }))
+            .expect_err("missing client_id");
+        assert!(matches!(error, PaymentError::Config { .. }));
+        assert!(
+            error.to_string().contains("accounts[0].client_id"),
+            "{}",
+            error.to_string()
+        );
+    }
+
+    #[test]
+    fn invalid_environment_is_a_constraint_error() {
+        let error = PayPalProviderBuilder
+            .validate_settings(&json!({
+                "accounts": [{
+                    "client_id": "test-client",
+                    "client_secret": "test-secret",
+                    "environment": "production"
+                }]
+            }))
+            .expect_err("invalid environment");
+        assert!(matches!(error, PaymentError::Config { .. }));
+        assert!(
+            error.to_string().contains("accounts[0].environment"),
+            "{}",
+            error.to_string()
+        );
     }
 }

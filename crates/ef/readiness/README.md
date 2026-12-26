@@ -36,13 +36,15 @@ registry.register_readiness(Arc::new(contributor));
 - **Version**: the optional label attached to the contribution is reported in
   the health payload; it must never carry a secret.
 
-## Reference adapter note
+## Real-database verification
 
-This crate ships with `publish = false`: it is copied into a downstream service,
-where the package name and wiring are owned by that service. The framework never
-resolves it as an external crates.io dependency.
+The crate ships ignored PG/MySQL integration tests under `tests/realdb_test.rs`:
+they seed one probe migration through `ctx.migrate`, assert the contributor
+reports not-ready before the probe is recorded and ready afterward, then drop
+the probe table and delete its history row. TLS is enforced (a pinned root CA
+when the `RUST_EF_PG_SSLROOTCERT` / `RUST_EF_MYSQL_SSL_CA` variables are set);
+connection strings are read in-process only.
 
-> Pairing: the `MigrationGate` API is released with rust-ef 2.13. Until that
-> release, local builds pair this crate against a sibling rust-ef checkout via a
-> temporary `[patch.crates-io]` entry that is **not** committed; release builds
-> depend on rust-ef 2.13 directly.
+```text
+cargo test -p rust-webx-readiness-ef --features postgres,mysql -- --ignored --test-threads=1
+```

@@ -371,6 +371,36 @@ Stripe=`evt.id`；微信=通知 `id`；PayPal=`event.id`；Square=`event_id`；�
 用 `out_trade_no + trade_status + trade_no`；Adyen 用 `pspReference + eventCode + success`。
 两个回退键都**不含时间成分**，保证供应商重投时稳定。**去重键是契约的一部分**，写进文档与契约测试。
 
+### 6.3.1 事件引用（退款 / 争议实体）
+
+`PaymentEvent` 额外携带三个可选引用字段，用于把回调事件锚定到具体的退款或争议实体，下游不必再解析 `raw_payload` 或扫描 `PaymentTransaction`：
+
+| 事件字段 | 角色 | 与 `Refund` 模型的对应 |
+|---|---|---|
+| `provider_refund_id` | 渠道侧退款号（Stripe `re_*`、微信 `refund_id`、PayPal refund id、Adyen 退款修改 `pspReference`、Square refund id） | 同义于 `Refund.provider_refund_id` |
+| `merchant_refund_id` | 商户侧退款号（微信 `out_refund_no`、Alipay `out_request_no` 等） | 同义于 `Refund.refund_id` |
+| `provider_dispute_id` | 渠道侧争议 / 拒付号（Stripe `dp_*`/`du_*`、Adyen 争议 `pspReference`、PayPal dispute id 等） | `Refund` 无对应字段，仅争议事件携带 |
+
+**不变量**：
+
+- 三个字段只从官方回调载荷按语义读取；解析不到就留 `None`，**绝不**从 `raw` 反推或编造。
+- `RefundSucceeded` / `RefundFailed` 事件填充退款引用；`DisputeOpened` 事件填充争议引用；其余事件保持 `None`。
+- 既有 `order_id` / `provider_payment_id` 语义不变；引用字段是纯加法，旧事件 JSON（无三字段）反序列化为 `None`，`None` 字段在序列化时省略。
+- 适配器只补齐字段取值，不改变现有 `event.type → PaymentEventType` 的事件类型映射。
+
+**各渠道取值映射**：
+
+| 渠道 | `provider_refund_id` | `merchant_refund_id` | `provider_dispute_id` |
+|---|---|---|---|
+| Stripe | `refund.created` / `refund.updated` / `charge.refund.updated` 的对象是 Refund，取对象 `id`（`re_*`）；仅 `charge.refunded` 的对象是 Charge，取 `refunds.data[0].id`，取不到则 `None`（判定优先看载荷的 `object` 判别字段，缺失时回落事件类型） | — | `charge.dispute.*` 争议对象 `id`（`dp_*`/`du_*`） |
+| 微信支付 v3 | 解密资源 `refund_id` | 解密资源 `out_refund_no` | 现有映射无争议事件类型，不填充 |
+| PayPal | 退款事件 `resource.id`（Refund 对象） | 现有映射无商户退款号字段 | 现有映射无争议事件类型，不填充 |
+| Adyen | `REFUND` / `REFUND_FAILED` 的退款修改 `pspReference` | 通知 `merchantReference` | `CHARGEBACK` / `DISPUTE` / `NOTIFICATION_OF_CHARGEBACK` 的 `pspReference` |
+| Square | `refund.*` 退款对象 `id` | — | 现有映射无争议事件类型，不填充 |
+| 支付宝 | **不适用**：无异步退款通知 | **不适用** | **不适用** |
+
+支付宝退款为查询式：退款通过 `alipay.trade.refund` 发起，结果通过 `alipay.trade.fastpay.refund.query` 主动查询；不存在异步退款 / 争议回调，因此支付宝适配器的上述三个引用字段恒为 `None`，也不解析退款或争议 webhook。
+
 为什么不做 `IPaymentGateway`/`IPaymentRefundGateway`/`IPaymentQuery` 多个 trait：绝大多数场景
 是「拿到一个 provider 对象做完整生命周期」，多 trait 会让 DI 注入与能力探测变复杂；能力位 +
 默认 `Unsupported` 已能表达差异，且错误可读。
@@ -414,6 +444,64 @@ Host::builder()
 - 传输：默认由适配器创建 `HttpClient`（base_url、超时、`ssrf_protection` 保持开启）；
   测试/共享连接池通过各 provider 的 `with_client` 构造器完成。
 - 测试替身：`rust-webx-client::testing::MockUpstream` 录制/回放，适配器测试不触网。
+
+#### 6.4.2 配置字段 schema（2.17）
+
+`PaymentProviderConfig.settings` 是一份无类型契约的 `Value`。2.17 在 `rust-webx-pay`
+提供声明式字段 schema（`crates/payment/core/src/schema.rs`），配置控制台、DB/KMS 服务工厂
+与构建链路共享同一份真相；**schema 只承载数据契约，不含 label / help / 示例文案**（i18n
+归属业务语言包）。
+
+**字段模型**：
+
+- `ConfigFieldKind`：`String` / `Integer` / `Number` / `Boolean` / `Object` / `Array`。
+- `ConfigSecretClass`：`None`（默认）/ `Secret`，驱动脱敏展示与密钥引用解析。
+- `ConfigFieldSchema`：`key`、`kind`、`required`、`secret`、`default`、`fields`；
+  嵌套对象与对象数组经 `fields` 递归描述。构造器为 `string/integer/number/boolean/object/array`，
+  链式方法 `required` / `secret` / `default_value` / `field`。
+- `ConfigSchema`：`fields` 表；`new` / `is_empty` / `field` / `validate` / `assemble`。
+  序列化形状白名单为 `{key, kind, required, secret, default?, fields?}`，由单测锁定，
+  防止文案字段混入。
+
+**校验与组装语义**：
+
+- 未知键保留且不报错；JSON `null` 视为未提供（缺失键与 `null` 同等对待：可选字段可省略，
+  必填字段缺失或为 `null` 报错）。
+- 类型映射：`String` ↔ string；`Integer` ↔ 整数值；`Number` ↔ 任意 number；`Boolean` ↔ bool；
+  `Object` ↔ object（递归校验 `fields`）；`Array` ↔ array（`fields` 非空时每个元素必须是
+  object 并按 `fields` 递归校验）。
+- `Secret` 字段出现时必须是非空字符串；错误消息只含字段路径（如 `accounts[0].secret_key`）
+  与期望类型/必填原因，**不回显字段值**。
+- `assemble` 仅对顶层字段与已存在的对象/数组元素补齐缺失默认值，不为缺失的可选对象凭空创建；
+  不改写既有值、不删除未知键；输入不是 object 时返回 `PaymentError::config`。
+- 错误一律 `PaymentError::config(provider, detail)`，detail 含字段路径。
+
+**模板方法**（`IPaymentProviderBuilder`，默认实现保证自定义 builder 可编译）：
+
+- `config_schema()`：默认空 schema；`validate_settings()` = schema 校验 + `validate_constraints`
+  钩子；`assemble_settings()` = `assemble` 补齐默认值后再 `validate_settings`；
+  `validate_constraints()` 承载 schema 表达不了的跨字段约束（默认无），同一套规则对从旧配置
+  解析出的 settings 同样成立。
+- `PaymentProviderBuilders` 对外提供 `schema(provider)`、`validate_settings(provider, settings)`、
+  `assemble_settings(provider, settings)`。
+
+**6 家适配器的密钥分类与枚举约束**（字段 key 与各自 `XxxOptions` / `XxxAccountOptions`
+的 serde 形状逐一对应，默认值与 serde 默认一致）：
+
+| 适配器 | `Secret` 字段 | 枚举 / 标签约束（`validate_constraints`） |
+| --- | --- | --- |
+| Stripe | `secret_key`（必填）、`webhook_secret` | — |
+| Alipay | `private_key_pem`（必填） | `mode.mode` ∈ `public_key` / `certificate` |
+| WeChat Pay | `private_key_pem`（必填）、`api_v3_key`（必填） | `key_mode.type` ∈ `platform_certificates` / `public_key` |
+| PayPal | `client_secret`（必填） | `environment` ∈ `sandbox` / `live` |
+| Adyen | `api_key`（必填）、`hmac_key`（必填） | — |
+| Square | `access_token`（必填）、`signature_key` | `environment` ∈ `production` / `sandbox` |
+
+`AlipayKeyMode` / `WechatPayKeyMode` 为带标签对象，schema 以 `Object` 递归声明其内部字段；
+`PayPalEnvironment` / `SquareEnvironment` 为字符串枚举，schema 声明为 `String`（带默认值），
+合法值集合由约束钩子检查。各适配器以 drift 守卫测试锁定：fixture 覆盖的全部 key 均在 schema
+声明中、schema 默认值与 serde 默认一致、assemble 结果可反序列化回对应 Options、缺失必填与
+非法枚举返回带字段路径的 `PaymentError::config`。
 
 ### 6.5 回调入口（关键取舍）
 
@@ -525,8 +613,33 @@ payment_webhook!(AccountWebhook, "/webhooks/payments/{provider}/{account}");
   供应商 request id），与 `RequestContext::trace_id()` 同源；不记录 openid、手机号等买家标识。
 - 指标：`payments_operations_total{provider,operation,result}`、`payments_operation_seconds`
   尚未接入；需要时用 `IMeter`，不新建指标后端。
-- 健康：`provider {id}` 检查「配置已校验 + 证书缓存非空且未过期 + 上次成功调用时间」；
-  不做每次探测都打供应商 API。启动校验与 readiness 分离：配置错误启动失败，网络问题只降级。
+- 健康：**主机 readiness** 的 `provider {id}` 检查「配置已校验 + 证书缓存非空且未过期 + 上次成功
+  调用时间」，启动校验与 readiness 分离：配置错误启动失败，网络问题只降级。
+- **provider 级实时健康探测（2.17，UP-PAY-02）**：独立端口，与 `validate()` 的离线校验正交。
+
+  ```rust
+  // rust-webx-pay
+  pub struct ProviderHealth { pub healthy: bool, pub detail: Option<String> }
+  #[async_trait] pub trait IPaymentProviderHealthProbe: Send + Sync {
+      async fn probe(&self, scope: &PaymentScope) -> Result<ProviderHealth, PaymentError>;
+  }
+  // IPaymentProvider 加法默认方法：None = 该 provider 显式不支持探测
+  fn health_probe(&self) -> Option<&dyn IPaymentProviderHealthProbe> { None }
+  // Payments facade：None = 显式不支持；Some = 探测结果；Err = 传输/协议错误
+  pub async fn provider_health(&self, scope: impl Into<PaymentScope>)
+      -> Result<Option<ProviderHealth>, PaymentError>;
+  ```
+
+  | 渠道 | 2.17 状态 | 探测端点（只读） | 状态映射 |
+  |---|---|---|---|
+  | Stripe | 支持 | `GET {api_base}/v1/balance`（账号 `secret_key` Bearer） | 2xx → `healthy()`；401/403 → `unhealthy("stripe rejected the credentials")`；其余/传输 → `Err` |
+  | PayPal | 支持 | `POST {api_base}/v1/oauth2/token`（client_credentials，复用 token 缓存） | 200 → `healthy()`；401/403 → `unhealthy("paypal rejected the credentials")`；其余/传输 → `Err` |
+  | alipay / wechatpay / adyen / square | **显式不支持**（`health_probe()` 返回 `None`） | —（无经验证的账号级只读 ping 端点） | facade 返回 `Ok(None)` |
+
+  边界：`None` 是显式 Null Object 语义（"不支持"），不得与"尚未实现/配置错误"混用；探测会联网，
+  **只走只读/鉴权端点**，绝不触碰 `create_payment` 等写接口；`detail` 为固定文案，不含密钥、凭据、
+  上游 message 或原始响应体；`validate()` 仍绝不联网、签名与语义不变（`offline_validation_path_is_unchanged`
+  锁定）。探针实例只能经 `provider.health_probe()` 取得，适配器 crate 不向外部重导出探针类型。
 
 ### 6.9 版本与兼容
 
@@ -535,6 +648,52 @@ payment_webhook!(AccountWebhook, "/webhooks/payments/{provider}/{account}");
 - 新供应商只加 crate，不改 core 的既有类型；core 的新增字段用 `Option` + `#[non_exhaustive]`
   的策略与仓库既有 DTO 一致。
 - 供应商协议变更走「适配器 minor + CHANGELOG + 契约测试向量更新」，不静默改语义。
+
+#### 6.9.1 对账端口与三态结算模型（UP-PAY-03，M4）
+
+本切片只交付 `rust-webx-pay` 内的对账端口、归一化结算记录模型与纯匹配引擎；渠道结算适配器（Stripe Balance Transactions、Alipay/微信结算账单、PayPal/Adyen/Square 结算报表）留待后续里程碑，**先 port 后适配器**。核心不依赖任何渠道 DTO，不改 `IPaymentProvider`，不新增 HTTP 路由。
+
+**三态模型**：每笔结算记录处于且仅处于其一，与支付/退款生命周期枚举正交：
+
+| 状态 | 语义 |
+|---|---|
+| `Pending` | 记录已观测，结算尚未落定；仍参与存在性与金额比较，不视为缺失记录 |
+| `Settled` | 双方均已结算 |
+| `Failed` | 结算失败或冲正；属于失败结算，不按缺失记录处理 |
+
+**`SettlementRecord` 字段表**（私有字段 + `SettlementRecordBuilder`；必填项经 `build()` 返回 `PaymentError::Validation`，非编译期强约束）：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `provider` | `ProviderId` | 归属渠道 |
+| `scope` | `Option<PaymentScope>` | 可信运行时范围，投影时可缺省 |
+| `kind` | `SettlementKind` | `Charge / Refund / Dispute / Payout / Fee / Adjustment` |
+| `status` | `SettlementStatus` | `Pending / Settled / Failed` |
+| `provider_ref` | `String` | 渠道侧结算/交易引用，与 `PaymentEvent.provider_*_id` 同域；必填、不可为空、不可含控制字符 |
+| `charge_id` | `Option<String>` | 本地/商户支付单号 |
+| `provider_refund_id` | `Option<String>` | 渠道退款号 |
+| `provider_dispute_id` | `Option<String>` | 渠道争议号 |
+| `amount` | `Money` | 总额，整数最小货币单位；币种由 `Money` 自带，不重复存币种 |
+| `fee` | `Option<Money>` | 渠道手续费；币种必须与 `amount` 一致，否则构造报错 |
+| `net` | `Option<Money>` | 扣费后净额；币种必须与 `amount` 一致 |
+| `occurred_at` | `i64` | 观测时间，Unix 秒（与 `PaymentEvent.occurred_at` 同口径） |
+| `settled_at` | `Option<i64>` | 结算完成时间，Unix 秒 |
+
+**匹配键与容差**（纯函数 `reconcile(local, provider, opts) -> ReconciliationReport`，无 IO、确定性）：
+
+1. **主键** `(provider, kind, provider_ref)`；
+2. **回落键** `(kind, charge_id, provider_refund_id, provider_dispute_id)`，仅用于主键未配对的记录；三个引用全缺省的记录无法回落；
+3. 未配对记录记为 `local_only` / `provider_only`。
+
+比较规则：币种必须一致；总额按最小单位比较，仅 `amount_tolerance_minor`（默认 `0`，非负）作用于总额；`compare_status`（默认 `true`）控制三态比较；`compare_fee`（默认 `true`）控制手续费与净额比较；`compare_times`（默认 `false`）控制观测/结算时间比较。币种不一致时不再做总额容差比较。
+
+**重复键规则**：同键记录不去重；两侧按输入顺序逐对 zip 配对（第 1 条本地 ↔ 第 1 条渠道，第 2 条 ↔ 第 2 条，……），多余重复记录按单侧记录上报；结果不依赖哈希表遍历顺序。
+
+**`ReconciliationReport` 语义**：`matched`（两侧一致）、`mismatched`（双侧存在但字段有差异，差异明细见 `SettlementDiff{field, local, provider}`）、`local_only`、`provider_only`；`is_clean()` 当且仅当无 `mismatched`、无单侧记录。
+
+**端口边界**：`#[async_trait] ISettlementSource: Send + Sync`，`fetch_settlements(&self, &SettlementQuery) -> Result<SettlementBatch, PaymentError>`，对象安全、可作为 `Arc<dyn ISettlementSource>`；`SettlementQuery` 含 `provider / scope / from / to / cursor`，`cursor` 为不透明续页令牌，核心不解析；`SettlementBatch{records, next_cursor}`。错误语义复用 `PaymentError`，空页 + `next_cursor = None` 是正常成功结果。
+
+**2.17 支持范围**：本切片仅端口、模型与纯逻辑及契约测试；6 家支付适配器（stripe/alipay/wechatpay/paypal/adyen/square）均未实现对账数据源，也未提供本地账本投影端口；后续里程碑按渠道逐个补齐适配器实现与投影。
 
 ---
 

@@ -210,6 +210,8 @@ fn normalize_event(
             event.amount = Some(money_from_fen(total));
         }
         PaymentEventType::RefundSucceeded | PaymentEventType::RefundFailed => {
+            event.provider_refund_id = string_field(payload, "refund_id").map(str::to_string);
+            event.merchant_refund_id = string_field(payload, "out_refund_no").map(str::to_string);
             event.provider_status = string_field(payload, "refund_status").map(str::to_string);
             if let Some(refunded) = amount_field(payload, "refund") {
                 event.amount = Some(money_from_fen(refunded));
@@ -403,6 +405,11 @@ mod tests {
             .unwrap();
         assert_eq!(event.event_type, PaymentEventType::RefundSucceeded);
         assert_eq!(event.order_id.as_deref(), Some("ORDER-1"));
+        assert_eq!(
+            event.provider_refund_id.as_deref(),
+            Some("50000000382019052709732678859")
+        );
+        assert_eq!(event.merchant_refund_id.as_deref(), Some("REFUND-1"));
         assert_eq!(event.amount.unwrap().minor, 1900);
         assert_eq!(event.dedupe_key, "EV-2018022511223320873");
     }
@@ -424,6 +431,9 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(event.event_type, PaymentEventType::RefundFailed);
+            // The failure fixtures carry no refund references; they stay None.
+            assert_eq!(event.provider_refund_id, None);
+            assert_eq!(event.merchant_refund_id, None);
         }
     }
 

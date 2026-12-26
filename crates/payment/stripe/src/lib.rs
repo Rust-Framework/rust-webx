@@ -17,6 +17,7 @@
 //! ```
 
 mod form;
+mod health;
 mod mapping;
 mod options;
 mod provider;

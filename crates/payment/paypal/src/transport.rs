@@ -167,6 +167,18 @@ impl PayPalTransport {
             PaymentError::Serialization(format!("invalid paypal token response: {error}"))
         })
     }
+
+    /// Reuse the shared bearer-token path (token cache + expiry refresh) for the
+    /// readiness probe. The issued token is discarded immediately and never
+    /// returned or logged; only the success/error classification leaves the
+    /// transport.
+    pub(crate) async fn probe_oauth_token(
+        &self,
+        account: &PayPalAccount,
+    ) -> Result<(), PaymentError> {
+        self.bearer_token(account).await?;
+        Ok(())
+    }
 }
 
 fn log_failure(status: u16, code: Option<&str>, debug_id: Option<&str>) {

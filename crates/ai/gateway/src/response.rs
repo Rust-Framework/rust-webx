@@ -102,6 +102,23 @@ impl OpenAiErrorResult {
         result
     }
 
+    /// Convert a framework error into an OpenAI error response.
+    ///
+    /// Used for failures already expressed in the framework error model, such
+    /// as the `403` from
+    /// [`GatewayPrincipal::require_tenant`](webx_ai::GatewayPrincipal::require_tenant)
+    /// or a rejected principal projection. `5xx` details stay hidden.
+    pub fn from_error(error: &webx::Error) -> Self {
+        let status = error.status_code();
+        let body = serde_json::to_value(OpenAiError::from_error(status, error))
+            .unwrap_or_else(|_| json!({"error": {"message": "request failed"}}));
+        Self {
+            status,
+            body,
+            retry_after_secs: None,
+        }
+    }
+
     /// A 400 from request conversion.
     pub fn invalid(message: impl Into<String>) -> Self {
         Self::new(400, message, None)

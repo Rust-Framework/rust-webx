@@ -150,6 +150,42 @@ impl IPaymentWebhookVerifier for StripeWebhookVerifier {
     }
 }
 
+/// Resolve the Stripe refund id from a refund-shaped event payload.
+///
+/// The object shape is read from the payload's own `object` discriminator
+/// first:
+///
+/// * `"charge"` — a Charge (`charge.refunded`); the refund lives under
+///   `refunds.data[]`, and the first entry's id is used. When the list is
+///   absent or empty the adapter leaves the field `None` instead of guessing.
+/// * `"refund"` (or any other string) — the Refund object itself (`re_*`),
+///   so its `id` is the refund id.
+///
+/// When the `object` discriminator is absent the event kind falls back to a
+/// shape guess: only `charge.refunded` is treated as a Charge. Note that
+/// `charge.refund.updated` carries a Refund object despite its `charge.`
+/// prefix, so it must not be routed through the Charge `refunds.data` path.
+fn refund_reference_id(object: &Value, kind: &str) -> Option<String> {
+    let is_charge = match string_field(object, "object") {
+        Some("charge") => true,
+        // Any other discriminator (e.g. `"refund"`) is the Refund object.
+        Some(_) => false,
+        None => kind == "charge.refunded",
+    };
+    if is_charge {
+        object
+            .get("refunds")
+            .and_then(|refunds| refunds.get("data"))
+            .and_then(Value::as_array)
+            .and_then(|entries| entries.first())
+            .and_then(|entry| entry.get("id"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    } else {
+        string_field(object, "id").map(str::to_string)
+    }
+}
+
 /// Normalize a Stripe event body.
 pub fn parse_event(value: &Value, account: AccountId) -> Result<PaymentEvent, PaymentError> {
     let event: StripeEvent = serde_json::from_value(value.clone())
@@ -213,6 +249,16 @@ pub fn parse_event(value: &Value, account: AccountId) -> Result<PaymentEvent, Pa
     result.livemode = event.livemode;
     result.raw = value.clone();
     result.provider_status = (!provider_status.is_empty()).then_some(provider_status);
+
+    match result.event_type {
+        PaymentEventType::RefundSucceeded | PaymentEventType::RefundFailed => {
+            result.provider_refund_id = refund_reference_id(object, &event.kind);
+        }
+        PaymentEventType::DisputeOpened => {
+            result.provider_dispute_id = string_field(object, "id").map(str::to_string);
+        }
+        _ => {}
+    }
     Ok(result)
 }
 
@@ -312,5 +358,104 @@ mod tests {
         assert_eq!(event.event_type, PaymentEventType::Succeeded);
         assert_eq!(event.order_id.as_deref(), Some("ORDER-2"));
         assert_eq!(event.provider_payment_id.as_deref(), Some("pi_2"));
+    }
+
+    #[test]
+    fn refund_event_carries_the_re_xxx_refund_id() {
+        let value = serde_json::json!({
+            "id": "evt_r1",
+            "type": "refund.updated",
+            "created": 1700000000,
+            "data": { "object": {
+                "id": "re_1Nw2pF2eZx",
+                "status": "succeeded",
+                "amount": 1900,
+                "currency": "usd"
+            }}
+        });
+        let event = parse_event(&value, AccountId::default_account()).unwrap();
+        assert_eq!(event.event_type, PaymentEventType::RefundSucceeded);
+        assert_eq!(event.provider_refund_id.as_deref(), Some("re_1Nw2pF2eZx"));
+        assert_eq!(event.provider_dispute_id, None);
+    }
+
+    #[test]
+    fn charge_refunded_reads_the_refund_id_from_the_refunds_list() {
+        let value = serde_json::json!({
+            "id": "evt_c1",
+            "type": "charge.refunded",
+            "created": 1700000000,
+            "data": { "object": {
+                "object": "charge",
+                "id": "ch_1Nw2pF2eZx",
+                "status": "succeeded",
+                "amount": 9900,
+                "amount_received": 9900,
+                "currency": "usd",
+                "refunds": { "data": [
+                    { "id": "re_456", "status": "succeeded", "amount": 1900 }
+                ]}
+            }}
+        });
+        let event = parse_event(&value, AccountId::default_account()).unwrap();
+        assert_eq!(event.event_type, PaymentEventType::RefundSucceeded);
+        assert_eq!(event.provider_payment_id.as_deref(), Some("ch_1Nw2pF2eZx"));
+        assert_eq!(event.provider_refund_id.as_deref(), Some("re_456"));
+    }
+
+    #[test]
+    fn charge_refund_updated_delivers_a_refund_object() {
+        let value = serde_json::json!({
+            "id": "evt_r2",
+            "type": "charge.refund.updated",
+            "created": 1700000000,
+            "data": { "object": {
+                "object": "refund",
+                "id": "re_789abc",
+                "status": "succeeded",
+                "amount": 1900,
+                "currency": "usd"
+            }}
+        });
+        let event = parse_event(&value, AccountId::default_account()).unwrap();
+        assert_eq!(event.event_type, PaymentEventType::RefundSucceeded);
+        assert_eq!(event.provider_refund_id.as_deref(), Some("re_789abc"));
+    }
+
+    #[test]
+    fn charge_refunded_without_a_refunds_list_leaves_the_refund_id_none() {
+        let value = serde_json::json!({
+            "id": "evt_c2",
+            "type": "charge.refunded",
+            "data": { "object": {
+                "object": "charge",
+                "id": "ch_999",
+                "status": "succeeded",
+                "amount": 9900,
+                "currency": "usd"
+            }}
+        });
+        let event = parse_event(&value, AccountId::default_account()).unwrap();
+        assert_eq!(event.event_type, PaymentEventType::RefundSucceeded);
+        assert_eq!(event.provider_refund_id, None);
+    }
+
+    #[test]
+    fn dispute_event_carries_the_dispute_id() {
+        let value = serde_json::json!({
+            "id": "evt_d1",
+            "type": "charge.dispute.created",
+            "created": 1700000000,
+            "data": { "object": {
+                "id": "dp_789",
+                "status": "needs_response",
+                "amount": 9900,
+                "currency": "usd"
+            }}
+        });
+        let event = parse_event(&value, AccountId::default_account()).unwrap();
+        assert_eq!(event.event_type, PaymentEventType::DisputeOpened);
+        assert_eq!(event.provider_dispute_id.as_deref(), Some("dp_789"));
+        assert_eq!(event.provider_refund_id, None);
     }
 }

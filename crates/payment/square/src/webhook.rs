@@ -184,7 +184,7 @@ pub(crate) fn parse_event(
         .map_err(|error| PaymentError::Serialization(format!("invalid square event: {error}")))?;
     let object = &event.data.object;
 
-    let (event_type, order_id, provider_payment_id, amount, provider_status) =
+    let (event_type, order_id, provider_payment_id, provider_refund_id, amount, provider_status) =
         if let Some(entity) = entity_for(&event.kind, object, "payment") {
             let status = string_field(entity, "status")
                 .unwrap_or_default()
@@ -193,6 +193,7 @@ pub(crate) fn parse_event(
                 map_payment_event_type(&event.kind, &status),
                 string_field(entity, "reference_id").map(str::to_string),
                 string_field(entity, "id").map(str::to_string),
+                None,
                 money_from(entity.get("amount_money")),
                 non_empty(status),
             )
@@ -204,12 +205,14 @@ pub(crate) fn parse_event(
                 map_refund_event_type(&event.kind, &status),
                 string_field(entity, "reference_id").map(str::to_string),
                 string_field(entity, "payment_id").map(str::to_string),
+                string_field(entity, "id").map(str::to_string),
                 money_from(entity.get("amount_money")),
                 non_empty(status),
             )
         } else {
             (
                 PaymentEventType::Unknown(event.kind.clone()),
+                None,
                 None,
                 None,
                 None,
@@ -223,6 +226,7 @@ pub(crate) fn parse_event(
     result.provider_status = provider_status;
     result.order_id = order_id;
     result.provider_payment_id = provider_payment_id;
+    result.provider_refund_id = provider_refund_id;
     result.amount = amount;
     result.occurred_at = event
         .created_at
@@ -412,6 +416,28 @@ mod tests {
             assert_eq!(event.provider_payment_id.as_deref(), Some("payment-1"));
             assert_eq!(event.amount.unwrap().minor, 1000);
         }
+    }
+
+    #[test]
+    fn refund_event_carries_the_refund_id() {
+        let value = serde_json::json!({
+            "type": "refund.updated",
+            "event_id": "event-refund-1",
+            "created_at": "2020-02-06T22:14:16.421Z",
+            "data": { "object": { "refund": {
+                "id": "payment-1_REFUND-1",
+                "payment_id": "payment-1",
+                "status": "COMPLETED",
+                "amount_money": { "amount": 1000, "currency": "USD" }
+            }}}
+        });
+        let event = parse_event(&value, AccountId::default_account(), false).unwrap();
+        assert_eq!(event.event_type, PaymentEventType::RefundSucceeded);
+        assert_eq!(
+            event.provider_refund_id.as_deref(),
+            Some("payment-1_REFUND-1")
+        );
+        assert_eq!(event.provider_payment_id.as_deref(), Some("payment-1"));
     }
 
     #[test]

@@ -53,6 +53,12 @@
 //!
 //! Refund lookup (`get_refund`) takes `out_trade_no:out_request_no`, because
 //! `alipay.trade.fastpay.refund.query` identifies a refund by both values.
+//! Alipay exposes **no asynchronous refund notification**: refunds are issued
+//! through `alipay.trade.refund` and their outcome is polled through
+//! `alipay.trade.fastpay.refund.query`. Callback events therefore carry no
+//! refund or dispute reference; `PaymentEvent.provider_refund_id`,
+//! `PaymentEvent.merchant_refund_id` and `PaymentEvent.provider_dispute_id` are
+//! always `None` for this adapter, and no refund/dispute webhook is normalized.
 //!
 //! # Frontend payment catalog
 //!

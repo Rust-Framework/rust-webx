@@ -11,18 +11,20 @@
 use std::sync::Arc;
 
 use webx::HostBuilder;
-use webx_ai::{GatewayExecutor, OpenAiErrorWriter};
+use webx_ai::GatewayExecutor;
 
 pub mod auth;
 pub mod handler;
 pub mod health;
+pub mod options;
 pub mod request;
 pub mod response;
 pub mod sse;
 
-pub use auth::StoreApiKeyValidator;
+pub use auth::{DefaultApiKeyClaimsPolicy, IApiKeyClaimsPolicy, StoreApiKeyValidator};
 pub use handler::{OpenAiChatHandler, OpenAiModelsHandler, OpenAiModelsRequest};
 pub use health::GatewayHealth;
+pub use options::{AiGatewayOptions, OpenAiWireOptions};
 pub use request::{
     OpenAiChatRequest, OpenAiFunction, OpenAiMessage, OpenAiTool, OpenAiToolCall,
     OpenAiToolDefinition, StopValue,
@@ -43,6 +45,11 @@ pub use sse::OpenAiSseEncoder;
 /// taken as the concrete `Arc<GatewayExecutor>` because 2.x only permits
 /// additive API changes; promoting it to an `IGatewayExecutor` port (P9) is a
 /// 3.x change that needs a second implementation and a contract suite.
+///
+/// The options-aware variant is
+/// [`AiGatewayOptionsHostBuilderExt::add_ai_gateway_with`]; it is a separate
+/// additive trait because growing an existing non-sealed extension trait would
+/// break downstream implementors.
 pub trait AiGatewayHostBuilderExt: Sized {
     /// Register the data-plane executor and the OpenAI error writer.
     ///
@@ -51,6 +58,10 @@ pub trait AiGatewayHostBuilderExt: Sized {
     /// writer through `add_error_writer`; no third composition slot is created.
     /// Calling this method also anchors this crate's compile-time route
     /// inventory (`/v1/chat/completions`, `/v1/models`) in the final binary.
+    ///
+    /// Equivalent to [`AiGatewayOptionsHostBuilderExt::add_ai_gateway_with`]
+    /// with [`AiGatewayOptions::default`] (identity resolver, default wire
+    /// frames, plain error writer).
     ///
     /// ```ignore
     /// use std::sync::Arc;
@@ -66,11 +77,52 @@ pub trait AiGatewayHostBuilderExt: Sized {
 
 impl AiGatewayHostBuilderExt for HostBuilder {
     fn add_ai_gateway(self, executor: Arc<GatewayExecutor>) -> Self {
+        self.add_ai_gateway_with(executor, AiGatewayOptions::default())
+    }
+}
+
+/// `HostBuilder` registration with explicit [`AiGatewayOptions`].
+///
+/// Kept separate from [`AiGatewayHostBuilderExt`] so the original extension
+/// trait keeps its 2.15 surface (adding a required method to it would break
+/// downstream implementors). Import this trait when configuring a principal
+/// resolver, wire options or a custom error mapper:
+///
+/// ```ignore
+/// use std::sync::Arc;
+/// use webx::Host;
+/// use webx_ai_gateway::{AiGatewayOptionsHostBuilderExt, AiGatewayOptions};
+///
+/// Host::builder()
+///     .add_ai_gateway_with(Arc::new(executor), AiGatewayOptions::default())
+///     .build();
+/// ```
+pub trait AiGatewayOptionsHostBuilderExt: Sized {
+    /// Register the executor with explicit gateway composition options.
+    ///
+    /// Same slot as [`AiGatewayHostBuilderExt::add_ai_gateway`]; the options
+    /// carry the principal resolver, wire frame options and a custom error
+    /// mapper/prefixes. The [`AiGatewayOptions`] instance, the executor and the
+    /// derived error writer are registered in the same composition pass; no
+    /// second router or third builder state is introduced.
+    fn add_ai_gateway_with(self, executor: Arc<GatewayExecutor>, options: AiGatewayOptions)
+        -> Self;
+}
+
+impl AiGatewayOptionsHostBuilderExt for HostBuilder {
+    fn add_ai_gateway_with(
+        self,
+        executor: Arc<GatewayExecutor>,
+        options: AiGatewayOptions,
+    ) -> Self {
+        let options = Arc::new(options);
+        let writer = options.error_writer();
+
         // Keep the route inventory from being dead-stripped even when the
         // application only names this extension method.
         let _ = std::any::type_name::<OpenAiChatHandler>();
-        self.register(move |services| services.instance(executor))
-            .add_error_writer(Arc::new(OpenAiErrorWriter::new()))
+        self.register(move |services| services.instance(Arc::clone(&options)).instance(executor))
+            .add_error_writer(Arc::new(writer))
     }
 }
 

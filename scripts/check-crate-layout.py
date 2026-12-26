@@ -13,6 +13,7 @@ taxonomy:
     crates/ef/<leaf>        ORM boundary adapters (webx)
     crates/transport/<leaf> optional non-hyper listener backends (h3)
     crates/push/<leaf>      push provider adapters (apns/fcm)
+    crates/storage/<leaf>   object-storage adapters (s3)
     examples/<app>/<crate>  non-published reference apps (docbit/dmbit/imbit); each
                             app is its own cargo workspace with its own lockfile
     testing/<leaf>          non-published test/dev harnesses (alloc-probe,
@@ -55,7 +56,7 @@ FRAMEWORK = {
     # reference adapter (publish = false, copied into downstream services).
     "outbox",
 }
-GROUPS = {"ai", "auth", "cache", "queue", "payment", "ef", "transport", "push"}
+GROUPS = {"ai", "auth", "cache", "queue", "payment", "ef", "transport", "push", "storage"}
 # Non-published test/dev harnesses: allowed as workspace members, never in
 # `crates/` (the published surface).
 TESTING = {"testing"}
@@ -117,7 +118,7 @@ def main() -> int:
                 if leaf not in FRAMEWORK:
                     errors.append(
                         f"{member}: crates/<name> is reserved for the framework "
-                        "set; put the crate in crates/{ai,auth,cache,queue,payment}/<leaf>"
+                        "set; put the crate in crates/{ai,auth,cache,queue,payment,storage}/<leaf>"
                     )
             elif len(parts) == 3:
                 group, leaf = parts[1], parts[2]

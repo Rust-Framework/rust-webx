@@ -8,17 +8,48 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use webx::{async_trait, ApiKeyClaims, Error, IApiKeyValidator, IClaims, Result};
-use webx_ai::{now_unix_secs, parse_presented, verify_secret, IApiKeyStore, DEFAULT_PREFIX};
+use webx_ai::{
+    now_unix_secs, parse_presented, verify_secret, ApiKeyRecord, IApiKeyStore, DEFAULT_PREFIX,
+};
+
+/// Turns a stored API-key record into the claims attached to the authenticated
+/// principal.
+///
+/// The default [`DefaultApiKeyClaimsPolicy`] copies the record's subject, tenant,
+/// roles and permissions verbatim; an application can replace it to derive
+/// claims (scopes, role mappings, extra claim keys) from a different claims
+/// scheme without changing the validator's lookup/verification flow.
+pub trait IApiKeyClaimsPolicy: Send + Sync {
+    /// Project one stored record onto its claims.
+    fn claims_for(&self, record: &ApiKeyRecord) -> ApiKeyClaims;
+}
+
+/// Default claims policy: subject = `key_id`, plus `tenant_id`, roles,
+/// permissions and the `pepper_id` extra claim (the 2.16 behavior).
+pub struct DefaultApiKeyClaimsPolicy;
+
+impl IApiKeyClaimsPolicy for DefaultApiKeyClaimsPolicy {
+    fn claims_for(&self, record: &ApiKeyRecord) -> ApiKeyClaims {
+        let mut claims = ApiKeyClaims::new(record.key_id.as_str())
+            .with_tenant(record.tenant_id.as_str())
+            .with_roles(record.roles.clone())
+            .with_permissions(record.permissions.clone());
+        claims = claims.with_claim("pepper_id", record.pepper_id.as_str());
+        claims
+    }
+}
 
 /// Validates presented keys against a store and a set of peppers.
 pub struct StoreApiKeyValidator {
     store: Arc<dyn IApiKeyStore>,
     peppers: HashMap<String, Vec<u8>>,
     prefix: String,
+    claims_policy: Arc<dyn IApiKeyClaimsPolicy>,
 }
 
 impl StoreApiKeyValidator {
-    /// A validator with one pepper (`pepper_id` is stored on each record).
+    /// A validator with one pepper (`pepper_id` is stored on each record) and
+    /// the default claims policy.
     pub fn new(
         store: Arc<dyn IApiKeyStore>,
         pepper_id: impl Into<String>,
@@ -30,6 +61,7 @@ impl StoreApiKeyValidator {
             store,
             peppers,
             prefix: DEFAULT_PREFIX.to_string(),
+            claims_policy: Arc::new(DefaultApiKeyClaimsPolicy),
         }
     }
 
@@ -42,6 +74,12 @@ impl StoreApiKeyValidator {
     /// Override the key prefix (default `sk-`).
     pub fn with_prefix(mut self, prefix: impl Into<String>) -> Self {
         self.prefix = prefix.into();
+        self
+    }
+
+    /// Attach a custom claims policy, replacing the default projection.
+    pub fn with_claims_policy(mut self, policy: Arc<dyn IApiKeyClaimsPolicy>) -> Self {
+        self.claims_policy = policy;
         self
     }
 }
@@ -71,11 +109,7 @@ impl IApiKeyValidator for StoreApiKeyValidator {
             return Ok(None);
         }
 
-        let mut claims = ApiKeyClaims::new(record.key_id)
-            .with_tenant(record.tenant_id)
-            .with_roles(record.roles)
-            .with_permissions(record.permissions);
-        claims = claims.with_claim("pepper_id", record.pepper_id);
+        let claims = self.claims_policy.claims_for(&record);
         Ok(Some(Box::new(claims)))
     }
 }

@@ -1,0 +1,48 @@
+[package]
+name = "rust-webx-ai-quota-ef"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+documentation.workspace = true
+description = "Durable, cross-process AI quota lease and counter store for rust-webx-ai, backed by rust-ef"
+readme = "README.md"
+keywords = ["web", "ai", "quota", "rust-ef"]
+categories = ["web-programming", "database"]
+
+[lib]
+name = "rust_webx_ai_quota_ef"
+
+[dependencies]
+rust-webx-core.workspace = true
+rust-webx-ai.workspace = true
+rust-webx-outbox-ef.workspace = true
+rust-webx-ef-migrations.workspace = true
+rust-ef.workspace = true
+rust-dix.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+# Optional real-database providers, only needed by the env-driven `#[ignore]`
+# tests (`cargo test -p rust-webx-ai-quota-ef --features postgres,mysql -- --ignored`).
+rust-ef-postgres = { workspace = true, optional = true }
+rust-ef-mysql = { workspace = true, optional = true }
+
+[dev-dependencies]
+rust-ef-sqlite.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+native-tls.workspace = true
+
+[features]
+postgres = ["dep:rust-ef-postgres"]
+mysql = ["dep:rust-ef-mysql"]
+
+[lints]
+workspace = true

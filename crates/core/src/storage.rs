@@ -6,7 +6,9 @@
 //! **resumable**: `begin_upload` → `put_part` (retryable, idempotent per part)
 //! → `complete_upload`, with `list_parts` for resume and `abort_upload` for
 //! rollback. A cloud adapter can also expose pre-signed URLs via
-//! [`IObjectStore::presign_put`].
+//! [`IObjectStore::presign_put`] / [`IObjectStore::presign_get`] and prefix
+//! listing via [`IObjectStore::list_prefix`]; the default implementations are
+//! fail-closed (`None` / `501 not implemented`).
 //!
 //! Two implementations ship in core so the port is executable in CI without a
 //! broker: [`InMemoryObjectStore`] (fake) and [`FileSystemObjectStore`] (real
@@ -52,6 +54,11 @@ pub struct StoredObject {
 pub struct UploadId(String);
 
 impl UploadId {
+    /// Build an upload session id from an opaque string (storage adapters).
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+
     /// Session id as a string.
     pub fn as_str(&self) -> &str {
         &self.0
@@ -72,6 +79,17 @@ pub struct PartEtag {
     pub etag: String,
     /// Part size in bytes.
     pub size: u64,
+}
+
+/// One page of object keys returned by a prefix listing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListPage {
+    /// Object keys on this page (the store's configured key prefix, if any, is
+    /// already applied by the adapter).
+    pub keys: Vec<String>,
+    /// Opaque continuation token for the next page; `None` when the listing is
+    /// exhausted.
+    pub next_continuation: Option<String>,
 }
 
 /// Object storage port.
@@ -108,6 +126,26 @@ pub trait IObjectStore: Send + Sync {
     /// through the application".
     fn presign_put(&self, _key: &str, _expires: Duration) -> Option<String> {
         None
+    }
+
+    /// Optional pre-signed GET URL (cloud adapters); the default means "read
+    /// through the application".
+    fn presign_get(&self, _key: &str, _expires: Duration) -> Option<String> {
+        None
+    }
+
+    /// List object keys under `prefix` in pages.
+    ///
+    /// The default implementation reports "unsupported" (fail-closed): an
+    /// adapter that cannot list does not silently return an empty page. Cloud
+    /// adapters override this method.
+    async fn list_prefix(
+        &self,
+        _prefix: &str,
+        _limit: Option<usize>,
+        _continuation: Option<&str>,
+    ) -> Result<ListPage> {
+        Err(Error::status(501, "object store listing is not supported"))
     }
 }
 
@@ -775,6 +813,23 @@ mod tests {
 
         store.delete("cover.json").await.expect("delete");
         assert!(store.get("cover.json").await.expect("get").is_none());
+    }
+
+    #[tokio::test]
+    async fn in_memory_store_reports_optional_capabilities_as_unsupported() {
+        let store = InMemoryObjectStore::new();
+        assert!(store
+            .presign_put("cover.json", Duration::from_secs(60))
+            .is_none());
+        assert!(store
+            .presign_get("cover.json", Duration::from_secs(60))
+            .is_none());
+        let error = store
+            .list_prefix("cover", None, None)
+            .await
+            .expect_err("listing is unsupported");
+        assert_eq!(error.status_code(), 501);
+        assert_eq!(error.code(), "not_implemented");
     }
 
     #[tokio::test]

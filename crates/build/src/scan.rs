@@ -10,6 +10,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use crate::error::Error;
+use crate::pattern::Pattern;
 
 /// Brotli quality used to embed assets.
 ///
@@ -75,13 +76,21 @@ pub(crate) struct Scan {
 }
 
 impl Scan {
-    /// Read `resolved`, which is `declared` after path resolution.
+    /// Read `resolved`, skipping files matched by any `exclude` pattern.
     ///
     /// `declared` is carried along only so a failure can name the path the
     /// build script actually wrote. Symbolic links are not followed in either
     /// direction: a link out of the tree would pull in files the manifest does
     /// not describe, and a linked directory could not be traversed safely.
-    pub(crate) fn of(declared: &Path, resolved: &Path) -> Result<Self, Error> {
+    ///
+    /// Excluded files are still listed for `cargo:rerun-if-changed`, so an
+    /// added, edited or deleted excluded file still retriggers the build; only
+    /// the generated table and `OUT_DIR` payloads leave them out.
+    pub(crate) fn of(
+        declared: &Path,
+        resolved: &Path,
+        excludes: &[Pattern],
+    ) -> Result<Self, Error> {
         if !resolved.is_dir() {
             return Err(Error::NotADirectory {
                 declared: declared.to_path_buf(),
@@ -94,12 +103,12 @@ impl Scan {
             dirs: Vec::new(),
             files: Vec::new(),
         };
-        scan.visit(resolved, resolved)?;
+        scan.visit(resolved, resolved, excludes)?;
         scan.assets.sort_by(|left, right| left.key.cmp(&right.key));
         Ok(scan)
     }
 
-    fn visit(&mut self, dir: &Path, base: &Path) -> Result<(), Error> {
+    fn visit(&mut self, dir: &Path, base: &Path, excludes: &[Pattern]) -> Result<(), Error> {
         for entry in read_dir(dir)? {
             let entry = entry.map_err(|source| unreadable(dir, source))?;
             let file_type = entry
@@ -108,9 +117,13 @@ impl Scan {
             let path = entry.path();
             if file_type.is_dir() {
                 self.dirs.push(path.clone());
-                self.visit(&path, base)?;
+                self.visit(&path, base, excludes)?;
             } else if file_type.is_file() {
-                self.assets.push(asset(&path, base)?);
+                let key = relative_key(&path, base);
+                let excluded = excludes.iter().any(|pattern| pattern.matches(&key));
+                if !excluded {
+                    self.assets.push(asset(&path, base)?);
+                }
                 self.files.push(path);
             }
         }
@@ -269,6 +282,7 @@ fn relative_key(path: &Path, base: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::{is_already_compressed, relative_key, resolve, resolve_from, Scan};
+    use crate::pattern::Pattern;
     use std::path::Path;
 
     fn tree(files: &[(&str, &[u8])]) -> tempfile::TempDir {
@@ -281,10 +295,22 @@ mod tests {
         dir
     }
 
+    fn keys_of(scan: &Scan) -> Vec<&str> {
+        scan.assets.iter().map(|asset| asset.key.as_str()).collect()
+    }
+
+    fn scan_with(dir: &tempfile::TempDir, patterns: &[&str]) -> Scan {
+        let patterns: Vec<Pattern> = patterns
+            .iter()
+            .map(|pattern| Pattern::new(pattern))
+            .collect();
+        Scan::of(dir.path(), dir.path(), &patterns).unwrap()
+    }
+
     #[test]
     fn keys_are_relative_and_forward_slashed() {
         let dir = tree(&[("assets/js/app.js", b"a"), ("index.html", b"b")]);
-        let scan = Scan::of(dir.path(), dir.path()).unwrap();
+        let scan = Scan::of(dir.path(), dir.path(), &[]).unwrap();
         let keys: Vec<&str> = scan.assets.iter().map(|a| a.key.as_str()).collect();
         assert_eq!(keys, ["assets/js/app.js", "index.html"]);
     }
@@ -296,7 +322,7 @@ mod tests {
             ("app.js", b"1"),
             ("logo.png", b"\x89PNG"),
         ]);
-        let scan = Scan::of(dir.path(), dir.path()).unwrap();
+        let scan = Scan::of(dir.path(), dir.path(), &[]).unwrap();
 
         for asset in &scan.assets {
             assert!(
@@ -309,7 +335,7 @@ mod tests {
         let css = scan.assets.iter().find(|a| a.key == "app.css").unwrap();
         assert_eq!(css.content_type, "text/css");
         // Same bytes ⇒ same validator, however the file was named or rebuilt.
-        let again = Scan::of(dir.path(), dir.path()).unwrap();
+        let again = Scan::of(dir.path(), dir.path(), &[]).unwrap();
         assert_eq!(
             css.etag,
             again
@@ -321,7 +347,7 @@ mod tests {
         );
         // Different bytes ⇒ different validator.
         std::fs::write(dir.path().join("app.css"), b"body{color:red}").unwrap();
-        let changed = Scan::of(dir.path(), dir.path()).unwrap();
+        let changed = Scan::of(dir.path(), dir.path(), &[]).unwrap();
         assert_ne!(
             css.etag,
             changed
@@ -336,7 +362,7 @@ mod tests {
     #[test]
     fn every_subdirectory_and_file_is_listed_for_watching() {
         let dir = tree(&[("index.html", b"a"), ("assets/js/app.js", b"b")]);
-        let scan = Scan::of(dir.path(), dir.path()).unwrap();
+        let scan = Scan::of(dir.path(), dir.path(), &[]).unwrap();
 
         let watched: Vec<String> = scan
             .dirs
@@ -368,7 +394,7 @@ mod tests {
     fn a_missing_directory_is_an_error_that_names_both_paths() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("no-such-assets");
-        let Err(err) = Scan::of(Path::new("../no-such-assets"), &missing) else {
+        let Err(err) = Scan::of(Path::new("../no-such-assets"), &missing, &[]) else {
             panic!("a missing directory must be reported, not silently embedded as empty");
         };
         let message = err.to_string();
@@ -381,7 +407,7 @@ mod tests {
     fn a_file_is_not_a_directory() {
         let dir = tree(&[("app.css", b"a")]);
         let file = dir.path().join("app.css");
-        assert!(Scan::of(&file, &file).is_err());
+        assert!(Scan::of(&file, &file, &[]).is_err());
     }
 
     #[test]
@@ -433,7 +459,7 @@ mod tests {
                 b"{\"name\":\"docbit\"}\n".repeat(32).as_slice(),
             ),
         ]);
-        let scan = Scan::of(dir.path(), dir.path()).unwrap();
+        let scan = Scan::of(dir.path(), dir.path(), &[]).unwrap();
         let find = |key: &str| scan.assets.iter().find(|a| a.key == key).unwrap();
         let payload_len = |key: &str| find(key).compressed.as_ref().unwrap().len();
 
@@ -457,7 +483,7 @@ mod tests {
     #[test]
     fn tiny_and_incompressible_files_are_stored_verbatim() {
         let dir = tree(&[("small.txt", b"hi")]);
-        let scan = Scan::of(dir.path(), dir.path()).unwrap();
+        let scan = Scan::of(dir.path(), dir.path(), &[]).unwrap();
         let small = &scan.assets[0];
         assert!(
             small.compressed.is_none(),
@@ -472,5 +498,80 @@ mod tests {
         assert!(is_already_compressed(Path::new("a/b.woff2")));
         assert!(!is_already_compressed(Path::new("a/b.js")));
         assert!(!is_already_compressed(Path::new("no-extension")));
+    }
+
+    #[test]
+    fn directory_prefix_excludes_everything_beneath_it() {
+        let dir = tree(&[
+            ("index.html", b"a"),
+            ("admin/panel.html", b"b"),
+            ("admin/js/app.js", b"c"),
+            ("assets/app.js", b"d"),
+        ]);
+        let scan = scan_with(&dir, &["admin/**"]);
+        assert_eq!(keys_of(&scan), ["assets/app.js", "index.html"]);
+    }
+
+    #[test]
+    fn single_segment_star_excludes_only_top_level_maps() {
+        let dir = tree(&[
+            ("app.map", b"a"),
+            ("assets/app.map", b"b"),
+            ("app.js", b"c"),
+        ]);
+        let scan = scan_with(&dir, &["*.map"]);
+        assert_eq!(keys_of(&scan), ["app.js", "assets/app.map"]);
+    }
+
+    #[test]
+    fn exact_path_is_excluded_but_siblings_keep() {
+        let dir = tree(&[("private/report.pdf", b"a"), ("public/report.pdf", b"b")]);
+        let scan = scan_with(&dir, &["private/report.pdf"]);
+        assert_eq!(keys_of(&scan), ["public/report.pdf"]);
+    }
+
+    #[test]
+    fn deep_star_excludes_maps_at_any_depth() {
+        let dir = tree(&[
+            ("app.map", b"a"),
+            ("assets/app.map", b"b"),
+            ("assets/js/app.map", b"c"),
+            ("app.js", b"d"),
+        ]);
+        let scan = scan_with(&dir, &["**/*.map"]);
+        assert_eq!(keys_of(&scan), ["app.js"]);
+    }
+
+    #[test]
+    fn excluding_everything_yields_an_empty_table() {
+        let dir = tree(&[("a.js", b"a"), ("css/b.css", b"b")]);
+        let scan = scan_with(&dir, &["**/*"]);
+        assert!(scan.assets.is_empty());
+    }
+
+    #[test]
+    fn a_pattern_that_matches_nothing_is_harmless() {
+        let dir = tree(&[("index.html", b"a"), ("assets/app.js", b"b")]);
+        let scan = scan_with(&dir, &["no/such/**", "*.pdf"]);
+        assert_eq!(keys_of(&scan), ["assets/app.js", "index.html"]);
+    }
+
+    #[test]
+    fn windows_backslash_and_leading_slash_patterns_are_normalized() {
+        let dir = tree(&[
+            ("admin/a.js", b"a"),
+            ("assets/b.js", b"b"),
+            ("index.html", b"c"),
+        ]);
+        let scan = scan_with(&dir, &[r"admin\**", "/assets/**"]);
+        assert_eq!(keys_of(&scan), ["index.html"]);
+    }
+
+    #[test]
+    fn without_excludes_the_scan_is_unchanged() {
+        let dir = tree(&[("index.html", b"a"), ("assets/js/app.js", b"b")]);
+        let baseline = Scan::of(dir.path(), dir.path(), &[]).unwrap();
+        let scan = scan_with(&dir, &[]);
+        assert_eq!(keys_of(&scan), keys_of(&baseline));
     }
 }

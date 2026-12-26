@@ -55,6 +55,31 @@
 安全决策**，不作为密钥校验摘要。同一材料稳定、轮换后变化，足以在启动摘要 / 日志里区分“哪一代
 在役”，且不泄露密钥。测试断言：指纹长度 16、全 hex、同材料稳定、异材料不同、redacted 不含材料。
 
+### 2.4 S3 增补：密钥写面与自举原语（2026-12-25）
+
+- **写端口 `ISecretWriter`**（`crates/core/src/secrets.rs`）：与只读的 `ISecretStore` 分离（ISP），KMS/Vault 适配器不必被迫实现写。三个方法：
+  - `put_if_absent(name, value) -> Result<bool, SecretError>`：原子"不存在才写"；`Ok(true)`=本次创建，`Ok(false)`=已存在且未改动。并发下只有一方返回 `true`，败者不动现有值。
+  - `replace(name, value)`：临时文件 + fsync + 原子 rename；不跟随符号链接。
+  - `delete(name)`：幂等删除，缺失返回 `Ok(())`。
+- **`FileSecretStore` 写规则**：
+  - secret 名校验复用 `path_for`（`[A-Za-z0-9._-]`，拒绝 `..` 与分隔符）；
+  - Unix 临时文件 `O_CREAT|O_EXCL` + 模式 `0600`，写入后 `sync_all`，`rename` 到目标，目录 fsync；
+  - 目标已存在且为符号链接 / 权限宽于 `0600` 时拒绝覆盖，返回 `Unavailable`，绝不改写现有文件；
+  - `put_if_absent` 以 `create_new`（`O_EXCL`）保证并发下仅一方成功；
+  - `read_only(root)` 构造的实例所有写方法返回 `Unavailable("store is read-only")`；`new(root)` 仍可写；
+  - Windows 退化为 `create_new` / 原子 rename，保留 `symlink_metadata` 符号链接检查；
+  - 失败 detail 只含路径与系统错误，永不含密钥值。
+- **自举原语 `SecretMaterial` / `SecretFile`**（同模块，共用路径安全规则）：
+  - `SecretMaterial(Zeroizing<Vec<u8>>)`：`Debug` 打码、Drop 清零、不可 `Clone`；`expose() -> &[u8]`、`into_zeroizing() -> Zeroizing<Vec<u8>>`。
+  - `SecretFile::load_or_create(path, expected_len)`：文件必须存在、非符号链接、Unix 权限 `0600`、长度等于 `expected_len`；不存在则 CSPRNG（`getrandom::fill`）生成 `expected_len` 字节、`0600` 原子创建；并发创建失败则回读校验，绝不覆盖。已存在但权限过宽 / 长度不符 / 是符号链接 → `Err(Unavailable)`，绝不覆盖。`expected_len < 16` 拒绝（防误配弱密钥）；父目录不存在以 `0700` 创建；文件创建不继承 group/world 权限。
+  - `SecretFile::load_existing(path, expected_len)`：只读加载，缺失返回 `NotFound` 语义，供 host 跨 crate 使用；present-but-invalid 仍为 `Unavailable`。
+- **目录入口 `AesGcmSecretProtector::from_key_dir(dir, key_ids, active_key_id)`**（`crates/host/src/secret_protector.rs`）：
+  - 每个 `key_id` 对应 `<dir>/<key_id>.key`（32 字节原始材料）；目录不存在以 `0700` 创建；
+  - `active_key_id` 文件缺失时自动生成并持久化；其余 key id 必须已存在，缺失报 `Unavailable`；
+  - `key_id` 进入文件名，沿用 `[A-Za-z0-9._-]{1,64}` 校验，防止 `../` 路径穿越；
+  - 加载后交给 `from_keys` 统一校验（长度、重复、active 存在）。
+- **多实例部署约束**：自动生成仅适用于**单实例首次引导**。多实例部署必须在每个节点预置同一密钥环（同一密钥目录 / 同一 KMS）；否则各节点生成不同密钥，节点 A 写出的密文节点 B 无法解密。轮换时部署新 active key、保留旧 key 供读，行在下一次写入时重加密。
+
 ## 3. mTLS 客户端证书热加载（client）
 
 ### 3.1 公开面（加性，不破坏 `HttpClientOptions`）
@@ -200,6 +225,11 @@
 - host JWT：轮换 HS256 旧令牌在窗口内仍可验签、新令牌用新钥、窗口结束后旧钥被拒；轮换失败
   保留旧秘密；`RotatingJwtKeySet` 轮换后 JWKS 同时含旧新公钥、旧令牌可验、下一代轮换后旧钥
   从验签窗口移除。
+- core 写面 / 自举：`put_if_absent` 创建后二次返回 `false`；16 路并发仅一方 `true`；`replace`
+  后权限仍 `0600`；已存在 `0644` 文件拒绝且不覆盖；符号链接在写路径全平台拒绝；`read_only`
+  三种写方法 fail-closed；`delete` 幂等；`SecretFile` 空 / 截断文件拒绝且不覆盖；长度 `<16`
+  拒绝；loose-perms 自举文件不被覆盖；`SecretMaterial` Debug 打码；`from_key_dir` 首次生成
+  active、二次加载一致可解密、非 active 缺失报错、穿越 key id 拒绝。
 - oauth2：轮换 assertion 后新断言用新钥验签、旧断言旧钥仍可验、旧钥验新断言失败；轮换 secret
   后下次取令牌用在役新钥、上一代留在窗口内；解析失败保留旧凭据。
 

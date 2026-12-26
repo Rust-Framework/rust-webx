@@ -98,6 +98,31 @@ pub struct PaymentEvent {
     pub order_id: Option<String>,
     /// Provider payment id, when the callback carries it.
     pub provider_payment_id: Option<String>,
+    /// Provider-side refund id: the channel's own refund number (Stripe `re_*`,
+    /// WeChat Pay `refund_id`, PayPal refund id, Adyen refund `pspReference`,
+    /// Square refund id). Same role as `Refund.provider_refund_id`.
+    ///
+    /// Filled only when the callback payload carries it; it is never derived
+    /// from `raw`. Refund events that do not expose a channel refund number
+    /// leave this `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_refund_id: Option<String>,
+    /// Merchant-side refund id: the refund number issued by the merchant
+    /// (WeChat Pay `out_refund_no`, Alipay `out_request_no`, …). Same role as
+    /// `Refund.refund_id`.
+    ///
+    /// Filled only when the callback payload carries it; it is never derived
+    /// from `raw`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merchant_refund_id: Option<String>,
+    /// Provider-side dispute/chargeback id (Stripe `dp_*`/`du_*`, Adyen dispute
+    /// `pspReference`, PayPal dispute id, …). Filled only on dispute events
+    /// whose adapter mapping already produces [`DisputeOpened`]; it is never
+    /// derived from `raw`.
+    ///
+    /// [`DisputeOpened`]: PaymentEventType::DisputeOpened
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_dispute_id: Option<String>,
     /// Amount, when the callback carries it.
     pub amount: Option<Money>,
     /// Event time (Unix seconds).
@@ -124,11 +149,44 @@ impl PaymentEvent {
             event_type,
             order_id: None,
             provider_payment_id: None,
+            provider_refund_id: None,
+            merchant_refund_id: None,
+            provider_dispute_id: None,
             amount: None,
             occurred_at: 0,
             livemode: None,
             raw: serde_json::Value::Null,
         }
+    }
+
+    /// Attach the provider-side refund id (channel refund number).
+    ///
+    /// See [`provider_refund_id`](Self::provider_refund_id) for the filled-in
+    /// contract: the adapter must read it from the callback payload, not derive
+    /// it from `raw`.
+    pub fn with_provider_refund_id(mut self, id: impl Into<String>) -> Self {
+        self.provider_refund_id = Some(id.into());
+        self
+    }
+
+    /// Attach the merchant-side refund id.
+    ///
+    /// See [`merchant_refund_id`](Self::merchant_refund_id) for the filled-in
+    /// contract: the adapter must read it from the callback payload, not derive
+    /// it from `raw`.
+    pub fn with_merchant_refund_id(mut self, id: impl Into<String>) -> Self {
+        self.merchant_refund_id = Some(id.into());
+        self
+    }
+
+    /// Attach the provider-side dispute/chargeback id.
+    ///
+    /// See [`provider_dispute_id`](Self::provider_dispute_id) for the filled-in
+    /// contract: the adapter must read it from the callback payload, not derive
+    /// it from `raw`.
+    pub fn with_provider_dispute_id(mut self, id: impl Into<String>) -> Self {
+        self.provider_dispute_id = Some(id.into());
+        self
     }
 
     /// Event-bus name for this event (`payments.succeeded`).
@@ -193,5 +251,79 @@ mod tests {
         assert_eq!(message.event_name, "payments.succeeded");
         let decoded: PaymentEvent = serde_json::from_slice(&message.payload).unwrap();
         assert_eq!(decoded.event_type, PaymentEventType::Succeeded);
+    }
+
+    #[test]
+    fn builders_attach_the_reference_ids() {
+        let event = PaymentEvent::new(
+            ProviderId::WechatPay,
+            PaymentEventType::RefundSucceeded,
+            "notif-1",
+        )
+        .with_provider_refund_id("50000000382019052709732678859")
+        .with_merchant_refund_id("REFUND-1")
+        .with_provider_dispute_id("dp_1");
+
+        assert_eq!(
+            event.provider_refund_id.as_deref(),
+            Some("50000000382019052709732678859")
+        );
+        assert_eq!(event.merchant_refund_id.as_deref(), Some("REFUND-1"));
+        assert_eq!(event.provider_dispute_id.as_deref(), Some("dp_1"));
+    }
+
+    #[test]
+    fn reference_ids_survive_a_serde_roundtrip() {
+        let event = PaymentEvent::new(ProviderId::Stripe, PaymentEventType::DisputeOpened, "evt_d")
+            .with_provider_dispute_id("dp_1");
+        let encoded = serde_json::to_string(&event).unwrap();
+        let decoded: PaymentEvent = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, event);
+        assert_eq!(decoded.provider_dispute_id.as_deref(), Some("dp_1"));
+        assert_eq!(decoded.provider_refund_id, None);
+        assert_eq!(decoded.merchant_refund_id, None);
+    }
+
+    #[test]
+    fn legacy_json_without_reference_fields_deserializes_to_none() {
+        // Pre-M1 event shape: the three reference fields are absent.
+        let legacy = r#"{
+            "provider": "stripe",
+            "account": null,
+            "provider_event_id": "evt_old",
+            "provider_status": "succeeded",
+            "dedupe_key": "evt_old",
+            "event_type": "succeeded",
+            "order_id": "ORDER-1",
+            "provider_payment_id": "pi_1",
+            "amount": null,
+            "occurred_at": 1700000000,
+            "livemode": null,
+            "raw": null
+        }"#;
+        let event: PaymentEvent = serde_json::from_str(legacy).unwrap();
+        assert_eq!(event.provider_refund_id, None);
+        assert_eq!(event.merchant_refund_id, None);
+        assert_eq!(event.provider_dispute_id, None);
+        assert_eq!(event.order_id.as_deref(), Some("ORDER-1"));
+        assert_eq!(event.provider_payment_id.as_deref(), Some("pi_1"));
+    }
+
+    #[test]
+    fn none_reference_fields_are_omitted_from_serialization() {
+        let bare = PaymentEvent::new(ProviderId::Stripe, PaymentEventType::Succeeded, "evt_1");
+        let bare_json = serde_json::to_value(&bare).unwrap();
+        assert!(bare_json.get("provider_refund_id").is_none());
+        assert!(bare_json.get("merchant_refund_id").is_none());
+        assert!(bare_json.get("provider_dispute_id").is_none());
+
+        let with_refund = bare
+            .clone()
+            .with_provider_refund_id("re_1")
+            .with_merchant_refund_id("RF-1");
+        let refund_json = serde_json::to_value(&with_refund).unwrap();
+        assert_eq!(refund_json["provider_refund_id"], "re_1");
+        assert_eq!(refund_json["merchant_refund_id"], "RF-1");
+        assert!(refund_json.get("provider_dispute_id").is_none());
     }
 }

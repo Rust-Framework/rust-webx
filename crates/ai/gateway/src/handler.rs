@@ -10,6 +10,7 @@ use webx::{
 };
 use webx_ai::{CanonicalRequest, GatewayContext, GatewayError, GatewayExecutor};
 
+use crate::options::AiGatewayOptions;
 use crate::request::OpenAiChatRequest;
 use crate::response::{openai_response, OpenAiErrorResult};
 use crate::sse::OpenAiSseEncoder;
@@ -20,6 +21,9 @@ pub struct OpenAiChatHandler {
     /// Data-plane executor built by the application.
     #[inject]
     pub executor: Arc<GatewayExecutor>,
+    /// Gateway composition options (principal resolver, wire frames, error writer).
+    #[inject]
+    pub options: Arc<AiGatewayOptions>,
 }
 
 #[post("/v1/chat/completions")]
@@ -42,12 +46,18 @@ pub struct OpenAiModelsHandler {
     /// Data-plane executor.
     #[inject]
     pub executor: Arc<GatewayExecutor>,
+    /// Gateway composition options (principal resolver, wire frames, error writer).
+    #[inject]
+    pub options: Arc<AiGatewayOptions>,
 }
 
 #[handler(inject)]
 #[async_trait]
 impl IRequestHandler<OpenAiModelsRequest, serde_json::Value> for OpenAiModelsHandler {
-    async fn handle(&mut self, _request: OpenAiModelsRequest) -> ActionResult<serde_json::Value> {
+    async fn handle(&mut self, request: OpenAiModelsRequest) -> ActionResult<serde_json::Value> {
+        // Project the principal but do not require a tenant: an untenantable token
+        // still lists public models (the 2.16 `/v1/models` semantics).
+        let _principal = self.options.principal_resolver().resolve(&request.user)?;
         let catalog = self.executor.catalog_snapshot();
         let mut ids = catalog.aliases.keys().cloned().collect::<Vec<_>>();
         ids.sort();
@@ -83,8 +93,15 @@ impl IRequestHandler<OpenAiChatRequest, Response> for OpenAiChatHandler {
                 "client request id is correlation metadata only"
             );
         }
-        let tenant = request.user.require_tenant()?.to_string();
-        let key_id = request.user.id.clone();
+        let principal = match self.options.principal_resolver().resolve(&request.user) {
+            Ok(principal) => principal,
+            Err(error) => return Ok(framework_error_response(&error)),
+        };
+        let tenant = match principal.require_tenant() {
+            Ok(tenant) => tenant.to_string(),
+            Err(error) => return Ok(framework_error_response(&error)),
+        };
+        let key_id = principal.key_id.clone();
         let alias = request.model.clone();
         let stream = request.stream.unwrap_or(false);
         let dry_run = request.dry_run.unwrap_or(false);
@@ -109,7 +126,8 @@ impl IRequestHandler<OpenAiChatRequest, Response> for OpenAiChatHandler {
         if stream {
             match self.executor.stream(&context, canonical).await {
                 Ok(stream) => {
-                    let encoder = OpenAiSseEncoder::new(stream, alias);
+                    let encoder = OpenAiSseEncoder::new(stream, alias)
+                        .with_options(self.options.wire().clone());
                     Ok(Box::new(
                         SseResult::new(encoder).keep_alive(Duration::from_secs(15)),
                     ))
@@ -129,6 +147,10 @@ impl IRequestHandler<OpenAiChatRequest, Response> for OpenAiChatHandler {
 
 fn error_response(error: GatewayError) -> Response {
     Box::new(OpenAiErrorResult::from_gateway(&error))
+}
+
+fn framework_error_response(error: &webx::Error) -> Response {
+    Box::new(OpenAiErrorResult::from_error(error))
 }
 
 fn invalid_response(message: String) -> Response {

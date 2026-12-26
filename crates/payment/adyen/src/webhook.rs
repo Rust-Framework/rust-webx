@@ -174,6 +174,11 @@ impl NotificationItem {
     }
 }
 
+/// Render a non-empty string as `Some`, an empty string as `None`.
+fn non_empty(value: &str) -> Option<String> {
+    (!value.is_empty()).then(|| value.to_string())
+}
+
 /// One parsed notification item together with its raw JSON (for audit).
 #[derive(Debug, Clone)]
 pub struct ParsedNotificationItem {
@@ -251,6 +256,19 @@ pub fn normalize_event(
     event.provider_status = Some(item.event_code.clone());
     event.order_id = item.order_id().map(str::to_string);
     event.provider_payment_id = item.payment_reference().map(str::to_string);
+    match event.event_type {
+        PaymentEventType::RefundSucceeded | PaymentEventType::RefundFailed => {
+            // The refund modification's own `pspReference` is the provider
+            // refund id; `merchantReference` is the merchant-side refund number
+            // carried on the notification.
+            event.provider_refund_id = non_empty(&item.psp_reference);
+            event.merchant_refund_id = item.merchant_reference.clone();
+        }
+        PaymentEventType::DisputeOpened => {
+            event.provider_dispute_id = non_empty(&item.psp_reference);
+        }
+        _ => {}
+    }
     event.amount = item.amount.as_ref().and_then(|amount| {
         let currency = Currency::new(amount.currency.as_deref()?).ok()?;
         Some(Money::new(currency, amount.value?))
@@ -758,6 +776,69 @@ mod tests {
             unknown.event_type,
             PaymentEventType::Unknown("SOMETHING_NEW".to_string())
         );
+    }
+
+    #[test]
+    fn refund_notification_carries_refund_references() {
+        let value = json!({
+            "pspReference": "REF-PSP-1",
+            "originalReference": "7914073381342284",
+            "merchantAccountCode": "FixtureMerchant",
+            "merchantReference": "ORDER-1",
+            "amount": { "value": 1900, "currency": "EUR" },
+            "eventCode": "REFUND",
+            "success": "true",
+            "eventDate": "2020-01-01T00:00:00Z"
+        });
+        let parsed: NotificationItem = serde_json::from_value(value).unwrap();
+        let event = normalize_event(
+            &parsed,
+            AccountId::default_account(),
+            Some(false),
+            Value::Null,
+        );
+        assert_eq!(event.event_type, PaymentEventType::RefundSucceeded);
+        assert_eq!(event.provider_refund_id.as_deref(), Some("REF-PSP-1"));
+        assert_eq!(event.merchant_refund_id.as_deref(), Some("ORDER-1"));
+        assert_eq!(
+            event.provider_payment_id.as_deref(),
+            Some("7914073381342284")
+        );
+
+        // A failed refund still carries the modification references.
+        let failed: NotificationItem = serde_json::from_value(json!({
+            "pspReference": "REF-PSP-2",
+            "originalReference": "7914073381342284",
+            "merchantReference": "ORDER-2",
+            "eventCode": "REFUND_FAILED",
+            "success": "false"
+        }))
+        .unwrap();
+        let failed_event =
+            normalize_event(&failed, AccountId::default_account(), None, Value::Null);
+        assert_eq!(failed_event.event_type, PaymentEventType::RefundFailed);
+        assert_eq!(
+            failed_event.provider_refund_id.as_deref(),
+            Some("REF-PSP-2")
+        );
+        assert_eq!(failed_event.merchant_refund_id.as_deref(), Some("ORDER-2"));
+    }
+
+    #[test]
+    fn dispute_notification_carries_the_dispute_id() {
+        let value = json!({
+            "pspReference": "CB-1",
+            "merchantAccountCode": "FixtureMerchant",
+            "merchantReference": "ORDER-1",
+            "amount": { "value": 9900, "currency": "EUR" },
+            "eventCode": "CHARGEBACK",
+            "success": "true"
+        });
+        let parsed: NotificationItem = serde_json::from_value(value).unwrap();
+        let event = normalize_event(&parsed, AccountId::default_account(), None, Value::Null);
+        assert_eq!(event.event_type, PaymentEventType::DisputeOpened);
+        assert_eq!(event.provider_dispute_id.as_deref(), Some("CB-1"));
+        assert_eq!(event.provider_refund_id, None);
     }
 
     #[test]

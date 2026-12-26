@@ -42,6 +42,13 @@ members = [
     # Transport group: optional non-hyper listener backends (2.9 transport port).
     "crates/ef/outbox",
     "crates/ef/readiness",
+    "crates/ef/migrations",
+    "crates/ef/idempotency",
+    "crates/ef/auth",
+    "crates/ef/payment",
+    "crates/ef/ai-quota",
+    "crates/ef/migrate",
+    "crates/storage/s3",
     "crates/push/apns",
     "crates/push/fcm",
     "crates/transport/h3",
@@ -94,7 +101,7 @@ struct_marked_non_exhaustive = "allow"
 enum_marked_non_exhaustive = "allow"
 
 [workspace.package]
-version = "2.15.0"
+version = "2.16.0"
 edition = "2021"
 rust-version = "1.95"
 license = "MIT"
@@ -106,45 +113,52 @@ description = "rust-webx - A Rust WebApi framework inspired by ASP.NET Core, bui
 
 [workspace.dependencies]
 # Internal crates
-rust-webx-core = { version = "=2.15.0", path = "crates/core" }
-rust-webx-host = { version = "=2.15.0", path = "crates/host" }
-rust-webx-engine = { version = "=2.15.0", path = "crates/engine" }
-rust-webx-macros = { version = "=2.15.0", path = "crates/macros" }
-rust-webx = { version = "=2.15.0", path = "crates/webx" }
-rust-webx-spa = { version = "=2.15.0", path = "crates/spa" }
-rust-webx-build = { version = "=2.15.0", path = "crates/build" }
-rust-webx-openapi = { version = "=2.15.0", path = "crates/openapi" }
-rust-webx-outbox = { version = "=2.15.0", path = "crates/outbox" }
-rust-webx-outbox-ef = { version = "=2.15.0", path = "crates/ef/outbox" }
-rust-webx-readiness-ef = { version = "=2.15.0", path = "crates/ef/readiness" }
-rust-webx-ai = { version = "=2.15.0", path = "crates/ai/core" }
-rust-webx-oidc = { version = "=2.15.0", path = "crates/auth/oidc" }
-rust-webx-oauth2 = { version = "=2.15.0", path = "crates/auth/oauth2" }
-rust-webx-mfa = { version = "=2.15.0", path = "crates/auth/mfa" }
-rust-webx-webauthn = { version = "=2.15.0", path = "crates/auth/webauthn" }
-rust-webx-client = { version = "=2.15.0", path = "crates/client" }
-rust-webx-redis = { version = "=2.15.0", path = "crates/cache/redis" }
-rust-webx-nats = { version = "=2.15.0", path = "crates/queue/nats" }
-rust-webx-rabbitmq = { version = "=2.15.0", path = "crates/queue/rabbitmq" }
-rust-webx-kafka = { version = "=2.15.0", path = "crates/queue/kafka" }
-rust-webx-ai-gateway = { version = "=2.15.0", path = "crates/ai/gateway" }
-rust-webx-ai-redis = { version = "=2.15.0", path = "crates/ai/redis" }
+rust-webx-core = { version = "=2.16.0", path = "crates/core" }
+rust-webx-host = { version = "=2.16.0", path = "crates/host" }
+rust-webx-engine = { version = "=2.16.0", path = "crates/engine" }
+rust-webx-macros = { version = "=2.16.0", path = "crates/macros" }
+rust-webx = { version = "=2.16.0", path = "crates/webx" }
+rust-webx-spa = { version = "=2.16.0", path = "crates/spa" }
+rust-webx-build = { version = "=2.16.0", path = "crates/build" }
+rust-webx-openapi = { version = "=2.16.0", path = "crates/openapi" }
+rust-webx-outbox = { version = "=2.16.0", path = "crates/outbox" }
+rust-webx-outbox-ef = { version = "=2.16.0", path = "crates/ef/outbox" }
+rust-webx-readiness-ef = { version = "=2.16.0", path = "crates/ef/readiness" }
+rust-webx-ef-migrations = { version = "=2.16.0", path = "crates/ef/migrations" }
+rust-webx-idempotency-ef = { version = "=2.16.0", path = "crates/ef/idempotency" }
+rust-webx-auth-ef = { version = "=2.16.0", path = "crates/ef/auth" }
+rust-webx-pay-ef = { version = "=2.16.0", path = "crates/ef/payment" }
+rust-webx-ai-quota-ef = { version = "=2.16.0", path = "crates/ef/ai-quota" }
+rust-webx-ef-migrate = { version = "=2.16.0", path = "crates/ef/migrate" }
+rust-webx-storage-s3 = { version = "=2.16.0", path = "crates/storage/s3" }
+rust-webx-ai = { version = "=2.16.0", path = "crates/ai/core" }
+rust-webx-oidc = { version = "=2.16.0", path = "crates/auth/oidc" }
+rust-webx-oauth2 = { version = "=2.16.0", path = "crates/auth/oauth2" }
+rust-webx-mfa = { version = "=2.16.0", path = "crates/auth/mfa" }
+rust-webx-webauthn = { version = "=2.16.0", path = "crates/auth/webauthn" }
+rust-webx-client = { version = "=2.16.0", path = "crates/client" }
+rust-webx-redis = { version = "=2.16.0", path = "crates/cache/redis" }
+rust-webx-nats = { version = "=2.16.0", path = "crates/queue/nats" }
+rust-webx-rabbitmq = { version = "=2.16.0", path = "crates/queue/rabbitmq" }
+rust-webx-kafka = { version = "=2.16.0", path = "crates/queue/kafka" }
+rust-webx-ai-gateway = { version = "=2.16.0", path = "crates/ai/gateway" }
+rust-webx-ai-redis = { version = "=2.16.0", path = "crates/ai/redis" }
 # Payment domain group (opt-in; the umbrella never links these).
-rust-webx-pay = { version = "=2.15.0", path = "crates/payment/core" }
-rust-webx-pay-stripe = { version = "=2.15.0", path = "crates/payment/stripe" }
-rust-webx-pay-alipay = { version = "=2.15.0", path = "crates/payment/alipay" }
-rust-webx-pay-wechatpay = { version = "=2.15.0", path = "crates/payment/wechatpay" }
-rust-webx-pay-paypal = { version = "=2.15.0", path = "crates/payment/paypal" }
-rust-webx-pay-adyen = { version = "=2.15.0", path = "crates/payment/adyen" }
-rust-webx-pay-square = { version = "=2.15.0", path = "crates/payment/square" }
+rust-webx-pay = { version = "=2.16.0", path = "crates/payment/core" }
+rust-webx-pay-stripe = { version = "=2.16.0", path = "crates/payment/stripe" }
+rust-webx-pay-alipay = { version = "=2.16.0", path = "crates/payment/alipay" }
+rust-webx-pay-wechatpay = { version = "=2.16.0", path = "crates/payment/wechatpay" }
+rust-webx-pay-paypal = { version = "=2.16.0", path = "crates/payment/paypal" }
+rust-webx-pay-adyen = { version = "=2.16.0", path = "crates/payment/adyen" }
+rust-webx-pay-square = { version = "=2.16.0", path = "crates/payment/square" }
 
 # ORM boundary (opt-in; core/umbrella never link rust-ef).
 # Transactional outbox starter (opt-in; own crate group).
 # Optional non-hyper listener backends (opt-in; core/umbrella never link quinn/h3).
-rust-webx-h3 = { version = "=2.15.0", path = "crates/transport/h3" }
+rust-webx-h3 = { version = "=2.16.0", path = "crates/transport/h3" }
 # Push provider adapters (opt-in; core/host/umbrella never link a provider SDK).
-rust-webx-apns = { version = "=2.15.0", path = "crates/push/apns" }
-rust-webx-fcm = { version = "=2.15.0", path = "crates/push/fcm" }
+rust-webx-apns = { version = "=2.16.0", path = "crates/push/apns" }
+rust-webx-fcm = { version = "=2.16.0", path = "crates/push/fcm" }
 
 
 
@@ -196,6 +210,10 @@ sha1 = "0.10"
 # compile-time check of the attribute (macros).
 regex = "1"
 hmac = "0.12"
+# Object storage adapter (2.17, opt-in): SigV4 signing via the AWS signer crate, S3 XML
+# parsing via quick-xml. Neither is linked by core / the umbrella.
+aws-sigv4 = "1"
+quick-xml = "0.41"
 data-encoding = "2"
 # Embedded static assets: brotli at build time, decoded on demand at runtime.
 brotli = "9"
@@ -230,7 +248,12 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "logg
 tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "tls12", "ring"] }
 rustls-pki-types = { version = "1", features = ["std"] }
 webpki-roots = "1"
+# Platform TLS for rust-ef's postgres/mysql providers (rust-ef-postgres carries
+# a native-tls connector; sqlx-mysql uses native-tls on the same build).
+native-tls = "0.2"
 zeroize = { version = "1", features = ["alloc"] }
+# CSPRNG for secret-key bootstrap (`SecretFile::load_or_create`); fill-only, no RNG traits.
+getrandom = "0.3"
 criterion = "0.5"
 ctrlc = "3.4"
 # Adapter drivers (2.5-7 starter family). Each adapter crate owns the driver

@@ -31,6 +31,8 @@ inventory.workspace = true
 tracing.workspace = true
 tempfile.workspace = true
 zeroize.workspace = true
+# CSPRNG for secret-key bootstrap (`SecretFile::load_or_create`).
+getrandom.workspace = true
 bytes.workspace = true
 # TURN REST credentials (HMAC-SHA1) for the signaling control plane (2.4-1).
 hmac.workspace = true

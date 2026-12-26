@@ -30,11 +30,12 @@ use webx_host::health::HealthCheckSpec;
 use webx_host::health::HealthStatus;
 use webx_host::server::HostBuilder;
 use webx_pay::{
-    AccountId, AccountSet, CaptureMode, ClientAction, CreatePayment, Currency, CurrencyScope,
-    IPaymentProvider, IPaymentProviderBuilder, IPaymentProviderFactory, IPaymentWebhookVerifier,
-    PaymentAccount, PaymentError, PaymentFlowKind, PaymentIntent, PaymentMethod, PaymentOption,
-    PaymentProviderConfig, PaymentScope, PaymentStatus, PaymentsServiceCollectionExt,
-    ProviderCapabilities, ProviderId, Refund, RefundCommand, WebhookCapability,
+    AccountId, AccountSet, CaptureMode, ClientAction, ConfigFieldSchema, ConfigSchema,
+    CreatePayment, Currency, CurrencyScope, IPaymentProvider, IPaymentProviderBuilder,
+    IPaymentProviderFactory, IPaymentWebhookVerifier, PaymentAccount, PaymentError,
+    PaymentFlowKind, PaymentIntent, PaymentMethod, PaymentOption, PaymentProviderConfig,
+    PaymentScope, PaymentStatus, PaymentsServiceCollectionExt, ProviderCapabilities, ProviderId,
+    Refund, RefundCommand, WebhookCapability,
 };
 
 use crate::cert::{normalize_serial, CertificateCache};
@@ -939,17 +940,67 @@ impl IPaymentProviderBuilder for WechatPayProviderBuilder {
         PROVIDER
     }
 
+    fn config_schema(&self) -> ConfigSchema {
+        ConfigSchema::new(vec![
+            ConfigFieldSchema::array("accounts")
+                .field(ConfigFieldSchema::string("id").default_value("default"))
+                .field(ConfigFieldSchema::string("mch_id").required())
+                .field(ConfigFieldSchema::string("app_id").required())
+                .field(ConfigFieldSchema::string("serial_no").required())
+                .field(
+                    ConfigFieldSchema::string("private_key_pem")
+                        .required()
+                        .secret(),
+                )
+                .field(ConfigFieldSchema::string("api_v3_key").required().secret())
+                .field(ConfigFieldSchema::string("notify_url").default_value(""))
+                .field(
+                    ConfigFieldSchema::object("key_mode")
+                        .field(ConfigFieldSchema::string("type"))
+                        .field(ConfigFieldSchema::string("public_key_id"))
+                        .field(ConfigFieldSchema::string("public_key_pem").secret()),
+                )
+                .field(ConfigFieldSchema::boolean("live")),
+            ConfigFieldSchema::string("default_account"),
+            ConfigFieldSchema::string("api_base").default_value(crate::DEFAULT_API_BASE),
+            ConfigFieldSchema::integer("timeout_seconds").default_value(30),
+            ConfigFieldSchema::integer("connect_timeout_seconds").default_value(5),
+            ConfigFieldSchema::boolean("allow_private_networks").default_value(false),
+        ])
+    }
+
+    fn validate_constraints(&self, settings: &Value) -> Result<(), PaymentError> {
+        let Some(accounts) = settings.get("accounts").and_then(Value::as_array) else {
+            return Ok(());
+        };
+        for (index, account) in accounts.iter().enumerate() {
+            let Some(mode) = account.get("key_mode") else {
+                continue;
+            };
+            let Some(tag) = mode.get("type").and_then(Value::as_str) else {
+                continue;
+            };
+            if !matches!(tag, "platform_certificates" | "public_key") {
+                return Err(PaymentError::config(
+                    PROVIDER,
+                    format!("accounts[{index}].key_mode.type: expected one of platform_certificates, public_key"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn build(
         &self,
         config: &PaymentProviderConfig,
     ) -> Result<Arc<dyn IPaymentProvider>, PaymentError> {
-        let options: WechatPayOptions =
-            serde_json::from_value(config.settings.clone()).map_err(|error| {
-                PaymentError::config(
-                    PROVIDER,
-                    format!("invalid WeChat Pay provider settings: {error}"),
-                )
-            })?;
+        let settings = self.assemble_settings(&config.settings)?;
+        let options: WechatPayOptions = serde_json::from_value(settings).map_err(|error| {
+            PaymentError::config(
+                PROVIDER,
+                format!("invalid WeChat Pay provider settings: {error}"),
+            )
+        })?;
         let provider = WechatPayProvider::new(options);
         provider.validate()?;
         Ok(Arc::new(provider))
@@ -1540,5 +1591,136 @@ mod tests {
         options.accounts.clear();
         let broken = WechatPayProvider::new(options);
         assert!(broken.payment_options().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod config_schema {
+    use super::*;
+
+    fn fixture() -> Value {
+        json!({
+            "accounts": [{
+                "id": "acct",
+                "mch_id": "1900000000",
+                "app_id": "wx_app_id",
+                "serial_no": "deadbeef",
+                "private_key_pem": "PRIVATE_KEY_FIXTURE",
+                "api_v3_key": "0123456789abcdef0123456789abcdef",
+                "notify_url": "https://example.com/notify",
+                "key_mode": { "type": "platform_certificates" },
+                "live": true
+            }],
+            "default_account": "acct",
+            "api_base": crate::DEFAULT_API_BASE,
+            "timeout_seconds": 30,
+            "connect_timeout_seconds": 5,
+            "allow_private_networks": false
+        })
+    }
+
+    fn assert_covered(fixture: &Value, schema: &ConfigSchema, path: &str) {
+        let Some(object) = fixture.as_object() else {
+            return;
+        };
+        for (key, value) in object {
+            let field = schema
+                .field(key)
+                .unwrap_or_else(|| panic!("undeclared key {path}.{key}"));
+            let child_schema = ConfigSchema::new(field.fields.clone());
+            match value {
+                Value::Object(child) => assert_covered(
+                    &Value::Object(child.clone()),
+                    &child_schema,
+                    &format!("{path}.{key}"),
+                ),
+                Value::Array(items) => {
+                    for (index, item) in items.iter().enumerate() {
+                        assert_covered(item, &child_schema, &format!("{path}[{index}]"));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn schema_covers_every_fixture_key() {
+        assert_covered(&fixture(), &WechatPayProviderBuilder.config_schema(), "");
+    }
+
+    #[test]
+    fn declared_defaults_match_serde_defaults() {
+        let schema = WechatPayProviderBuilder.config_schema();
+        let default = WechatPayOptions::default();
+        assert_eq!(
+            schema.field("api_base").unwrap().default,
+            Some(json!(default.api_base))
+        );
+        assert_eq!(
+            schema.field("timeout_seconds").unwrap().default,
+            Some(json!(default.timeout_seconds))
+        );
+        assert_eq!(
+            schema.field("connect_timeout_seconds").unwrap().default,
+            Some(json!(default.connect_timeout_seconds))
+        );
+        assert_eq!(
+            schema.field("allow_private_networks").unwrap().default,
+            Some(json!(default.allow_private_networks))
+        );
+        let account_id = schema
+            .field("accounts")
+            .unwrap()
+            .fields
+            .iter()
+            .find(|field| field.key == "id")
+            .unwrap();
+        assert_eq!(account_id.default, Some(json!("default")));
+    }
+
+    #[test]
+    fn assembled_fixture_deserializes_to_options() {
+        let assembled = WechatPayProviderBuilder
+            .assemble_settings(&fixture())
+            .expect("assemble fixture settings");
+        let options: WechatPayOptions = serde_json::from_value(assembled).expect("deserialize");
+        assert_eq!(options.timeout_seconds, 30);
+        assert_eq!(options.accounts.len(), 1);
+    }
+
+    #[test]
+    fn missing_required_field_reports_field_path() {
+        let error = WechatPayProviderBuilder
+            .validate_settings(&json!({ "accounts": [{}] }))
+            .expect_err("missing mch_id");
+        assert!(matches!(error, PaymentError::Config { .. }));
+        assert!(
+            error.to_string().contains("accounts[0].mch_id"),
+            "{}",
+            error.to_string()
+        );
+    }
+
+    #[test]
+    fn invalid_key_mode_tag_is_a_constraint_error() {
+        let error = WechatPayProviderBuilder
+            .validate_settings(&json!({
+                "accounts": [{
+                    "mch_id": "1900000000",
+                    "app_id": "wx_app_id",
+                    "serial_no": "deadbeef",
+                    "private_key_pem": "PRIVATE_KEY_FIXTURE",
+                    "api_v3_key": "0123456789abcdef0123456789abcdef",
+                    "key_mode": { "type": "secret_key" }
+                }]
+            }))
+            .expect_err("invalid key_mode type");
+        assert!(matches!(error, PaymentError::Config { .. }));
+        assert!(
+            error.to_string().contains("accounts[0].key_mode.type"),
+            "{}",
+            error.to_string()
+        );
     }
 }

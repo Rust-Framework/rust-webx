@@ -132,3 +132,42 @@ RXStudio 基于 2.9.0 上报的 38 条（下游仓 `docs/upstream-feedback.md`�
 （见 `CHANGELOG.md`），P1（`rust-core` 契约层）与 P2（分页/排序/API 收敛）的设计见本仓
 [`app-error-migration.md`](app-error-migration.md) 与跨仓 `docs/design/pagination-3.0-migration.md`。
 本页只保留第一轮（2.6→2.9）的处置结论，不重复第二轮内容。
+
+## 2026-12 第三轮下游反馈（RF，M1 契约层）
+
+来源：跨仓需求单 `docs/upstream-rust-webx-framework-requirements-2026-12-25.md`（16 条，不在本仓
+维护）。核验基线：rust-webx 2.15.0（`30fc138`）。判定口径同上：**已覆盖** = 公开能力直接满足
+（2.16.0 M1 落地）；**需收窄** = 成立但按框架边界裁剪后另排里程碑。
+
+| # | 2.15.0 核验结论 | 判定 | M1 落点（2.16.0） | 边界 / 证据 |
+|---|---|---|---|---|
+| UP-PAY-01 支付事件引用 | 成立且范围扩大：适配器已是 6 家（stripe / alipay / wechatpay / paypal / adyen / square）；`alipay` 无异步退款通知；`dedupe_key` 早已存在 | **已覆盖（M1）** | `PaymentEvent` 增 `provider_refund_id` / `merchant_refund_id` / `provider_dispute_id` + 三个 `with_*` builder；stripe、wechatpay、paypal、adyen、square 归一器补引用；alipay 仅文档声明不适用 | 载荷携带什么填什么，解析不到留 `None`，绝不从 `raw` 反推；旧事件 JSON 兼容；详见 [payments.md](payments.md) §6.3.1 |
+| UP-AI-01 错误信封 | 成立：`kind`/`code` 为 `&'static str`，`param` 恒 `null`，无自定义构造与分类钩子 | **已覆盖（M1）** | `OpenAiError::custom`、`OpenAiErrorBody.kind`/`code` 放宽为 `Cow<'static, str>`、`param: None` 省略；`IOpenAiErrorMapper`；`OpenAiErrorWriter::with_path_prefixes` / `with_mapper`（mapper 优先）；`IOpenAiErrorMapper` 以 `UnwindSafe + RefUnwindSafe` 为 supertrait（`OpenAiErrorWriter` 保持 unwind-safe） | 内置分类表与既有方法签名不变；详见 [ai-contracts.md](ai-contracts.md) |
+| UP-AI-03 用量计量 | 成立：`UsageEvent` 只有 token 桶与 `key_id`（不是 `api_key_id`） | **已覆盖（M1）** | `UsageEvent` 增 `capability` / `reservation_id` / `charge_id` / `meters` + `with_*` builder；`AiCapability` / `MeterUnit` / `MeterQuantity` | token 计量真相仍是 `Usage`；meter key 约定 snake_case；详见 [ai-contracts.md](ai-contracts.md) |
+| UP-AI-04 计费口径 | 成立：只有每百万微单位四字段与逐桶 `ceil` | **已覆盖（M1）** | `ModelPrice::from_per_thousand`、`ModelPrice::cost_micros_with`、`Rounding`（`Ceil`/`HalfUp`/`Floor`）、`StaticCostTable::with_rounding` | 未显式 opt-in 时保持历史逐桶 `ceil` 字节级一致；详见 [ai-contracts.md](ai-contracts.md) |
+| UP-WEBX-02 密钥写面 | 成立（需收窄）：`ISecretStore` 只有 `get`，`FileSecretStore` 只读，`AesGcmSecretProtector` 无 key 目录入口 | **已覆盖（M1）** | 新增 `ISecretWriter`（`put_if_absent` / `replace` / `delete`）+ `FileSecretStore::{read_only, ISecretWriter}`；`SecretMaterial` + `SecretFile::{load_or_create, load_existing}`；`AesGcmSecretProtector::from_key_dir` | `ISecretStore` 保持只读、签名不动（ISP）；自动生成仅单实例首次引导，多实例须预置同一密钥环；详见 [secrets-rotation.md](secrets-rotation.md) §2.4 |
+| UP-WEBX-03 静态资产构建 | **不成立（已覆盖）**：`rust-webx-build` 2.15.0 已发布（SHA-256 ETag、Brotli 预压缩、`rerun-if-changed`） | 撤回 | 无（仅剩"按扩展名排除 `.map`"可选增强，排在后续里程碑） | Arc 侧 7 份手写 `build.rs` 属未迁移旧债 |
+| UP-AI-02 配额持久化 | 成立（需收窄：只做持久化租约，账本/账单查询留业务域） | 需收窄 → M3 | — | — |
+| UP-PAY-04 Provider 配置 schema | 成立（需收窄：只做字段 schema 与校验/组装，删除 label/help 文案） | 需收窄 → M2 | — | — |
+| UP-PAY-02 / 03 / 05、UP-AI-05 / 06、UP-WEBX-01、UP-STORAGE-01、UP-EF-01 | 成立 | M2–M4 | — | 见跨仓迭代计划 `docs/framework-iteration-plan-2026-12-25.md` |
+
+### M2 落点（2.16.0）
+
+| # | 判定 | M2 落点（2.16.0） | 边界 / 证据 |
+|---|---|---|---|
+| UP-PAY-04 配置字段契约 | **已覆盖（M2）** | `ConfigSchema` / `ConfigFieldSchema` / `ConfigFieldKind` / `ConfigSecretClass`；`IPaymentProviderBuilder` 模板方法 `config_schema` / `validate_settings` / `assemble_settings` / `validate_constraints`；`PaymentProviderBuilders::{schema, validate_settings, assemble_settings}`；6 家适配器声明 schema 与枚举约束 | 只做字段契约（key/类型/必填/密钥分类/默认值），严格不含 label/help/文案；未知键保留、`null` 等同缺失、错误只含字段路径；drift 守卫测试锁定 schema 与 Options 形状、默认值一致。详见 [payments.md](payments.md) §6.4.2 |
+| UP-AI-06 网关组合点 | **已覆盖（M2）** | `GatewayPrincipal` / `IGatewayPrincipalResolver` / `IdentityPrincipalResolver`；`IApiKeyClaimsPolicy` / `DefaultApiKeyClaimsPolicy` / `StoreApiKeyValidator::with_claims_policy`；`OpenAiWireOptions` / `AiGatewayOptions`；`AiGatewayOptionsHostBuilderExt::add_ai_gateway_with`（独立加性 trait，`AiGatewayHostBuilderExt` 保持 2.15 表面）；`OpenAiSseEncoder::with_options` | 不建第二路由器、不加新路由；`#[fromclaim]` 仍只绑 `IdentityUser`（fail-closed 边界），通用 claims 经 principal 投影与 claims 策略实现；主体缺租户/resolver 失败用既有 `webx::Error`（403 等），不新增 `GatewayError` 变体；默认逐帧等价 2.16。详见 [ai-contracts.md](ai-contracts.md) §5 |
+| UP-PAY-02 健康探测 | **已覆盖（M2）** | 独立端口 `IPaymentProviderHealthProbe` + `ProviderHealth` + `Payments::provider_health`；`IPaymentProvider::health_probe()` 默认 `None`；Stripe（`GET /v1/balance`）/ PayPal（`oauth2/token`）真实实现；alipay / wechatpay / adyen / square 显式 `None` | `None` = 显式不支持（Null Object），不与"未实现"混淆；`validate()` 仍绝不联网；detail 不含密钥与原始响应体。详见 [payments.md](payments.md) §6.8 |
+| UP-PAY-05 失效契约（部分） | **已覆盖（M2，契约部分）** | `PaymentConfigChange` / `IPaymentInvalidationObserver` / `InvalidationReport` / `Payments::apply_config_change` / `with_invalidation_observer`；`invalidate` / `invalidate_provider` / `clear` 收敛为薄封装 | 单一受控入口 + 可观察（返回值/观察者/tracing）；EF 支付收件箱适配器发布归 M3。详见 [payment-runtime-factory.md](payment-runtime-factory.md) §10 |
+
+### M3 / M4 落点（2.16.0）
+
+| # | 判定 | M3 / M4 落点（2.16.0） | 边界 / 证据 |
+|---|---|---|---|
+| UP-WEBX-01 与 UP-PAY-05 剩余（EF 适配器产品化） | **已覆盖（M3）** | `rust-webx-ef-migrations`（`SqlMigration` / `SqlScript` 三方言 / `MigrationSet`）；`crates/ef/{outbox,readiness,idempotency,auth,payment}` 去掉 `publish = false` 并入发布线；每家 `MIGRATIONS` + `ctx.migrate` 迁移路径契约测试（落盘 → `DbContext::migrate` → 列集守卫 → 端口往返）；新增 `crates/ef/ai-quota` | 表名不变；SQLite 全绿；PostgreSQL / MySQL 经 `ctx.migrate` 迁移路径真实库实测通过（TLS：PG verify-full / MySQL verify_ca，驱动侧注入）；MySQL 索引键字节与 BLOB 上限均已实测（见 [ef-adapters.md](ef-adapters.md) §4）。详见 [ef-adapters.md](ef-adapters.md) |
+| UP-AI-02 持久化配额租约 | **已覆盖（M3，租约范围）** | `rust-webx-ai-quota-ef`：`EfQuotaStore`（`IQuotaStore`：reserve / settle / release，跨进程原子、`idempotency_key` 重放、`expire_stale` 回收、settle 同事务写 outbox `ai.quota.settled`）；ai/core 增 `IAsyncQuotaPolicy` / `CachedQuotaPolicy`、`IQuotaStore::reserve_idempotent`（带默认实现，未覆写 fail-closed 503；`MemoryQuotaStore` / `EfQuotaStore` 覆写）；`ReserveRequest` 保持 2.15 形态 | 不做账本/对账/账单查询；`IQuotaPolicy` 同步签名不变；SQLite 契约全绿，PostgreSQL / MySQL 经 `ctx.migrate` 迁移路径真实库实测通过。详见 [ai-contracts.md](ai-contracts.md) §6 |
+| UP-STORAGE-01 对象存储 S3 | **已覆盖（M3）** | 新 crate `rust-webx-storage-s3`（`S3ObjectStore` 完整 `IObjectStore` + `presign_put` / `presign_get` / `list_prefix`，`aws-sigv4` 签名、`quick-xml` 解析）；core 加 `ListPage`、`IObjectStore::{presign_get, list_prefix}` 默认 fail-closed | 真实 S3/MinIO 往返仅 `#[ignore]` 环境驱动测试（本轮未执行）；不含 SSE-C/KMS、版本锁等高级能力；内网端点需注入 `S3Transport`（框架 SSRF 防护默认拦截）。详见 [storage-s3.md](storage-s3.md) |
+| UP-EF-01 rust-ef 迁移 CLI | **已覆盖（M3，已解阻）** | `rust-webx-ef-migrate`（bin `webx-ef-migrate`）：`--check` 优先、`--apply` 受 check 门控、`--format json`、退出码 0/1/2；漂移=历史有目录无 + 侧车清单哈希不符；SQLite 单元/CLI 通过；PostgreSQL（固定根 CA `verify-full`）与 MySQL（`verify_ca`）真实库 check→apply→re-check 通过 | 依赖 rust-ef 2.14.0 迁移 API（本地仓已 ff 至 `141336b` = v2.14.0）；驱动侧 TLS：PG `sslmode`/`sslrootcert`（native-tls），MySQL `ssl-mode`/`ssl-ca`，`disable`/`allow` 明文并剥离参数后交 rust-ef（其 PG 解析不认 `sslrootcert`）；默认 `verify-full` / `verify_ca`。详见 [ef-migrate.md](ef-migrate.md) |
+| UP-AI-05 非 chat 能力端口 | **已覆盖（M4，端口范围）** | `IEmbeddingService` / `IFimService` / `IMediaService` / `IBalanceProbe` + 请求/响应类型；`CapabilitySet` / `ICapabilityProfile` / `CAPABILITY_PORTS` / `AiServiceRegistry` | 只做端口 + 纯逻辑 + 契约测试，渠道适配器留待后续；`GatewayError` 不新增变体；`Video` / `VideoStatus` / `Other` 无端口，按显式不支持处理。详见 [ai-contracts.md](ai-contracts.md) §7 |
+| UP-PAY-03 对账端口 | **已覆盖（M4，端口范围）** | `SettlementKind` / `SettlementStatus`（三态）/ `SettlementRecord` + builder / `ISettlementSource` / `reconcile` / `ReconcileOptions` / `ReconciliationReport` | "先 port 后适配器"：6 家渠道未实现 `ISettlementSource`；纯引擎比较两侧记录，重复键按输入顺序 zip、另用回落键；详见 [payments.md](payments.md) §6.9 |
+| `rust-webx-build` exclude 过滤（可选） | **已覆盖（M4）** | `Builder::exclude(pattern)`（`*` 不跨 `/`、`**` 任意深度、`?` 单字符、反斜杠与前导 `/` 归一）；默认零排除行为字节级不变 | 手写最小 glob，不含 `[abc]` / `{a,b}`；裸目录名只精确匹配，目录排除写 `admin/**` 或 `admin/` |

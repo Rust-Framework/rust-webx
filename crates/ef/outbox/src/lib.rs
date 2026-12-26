@@ -1,7 +1,7 @@
 //! Transactional outbox + inbox for `rust-webx` events, over `rust-ef`.
 //!
 //! The contract, the dispatcher and the in-memory stores live in the framework
-//! crate [`webx_outbox`]; this reference adapter adds the pieces that must be
+//! crate [`webx_outbox`]; this adapter adds the pieces that must be
 //! bound to the application's database:
 //!
 //! * the **producer** helper [`OutboxDbContextExt`], which writes the outbox row
@@ -16,7 +16,7 @@
 //!   [`IDeadLetterStore`]; replay stays protected by the framework's
 //!   [`DeadLetterReplayService`] and [`IReplayAuthorizer`] gate.
 //!
-//! ```ignore
+//! ```text
 //! use webx_outbox_ef::{register_consistency_model, OutboxDbContextExt, OutboxEfHostBuilderExt};
 //!
 //! // once, where the DbContext model is registered
@@ -51,20 +51,22 @@
 //!   `DbContext`; the worker resolves an owned context per storage operation.
 //! * **Bounded work**: `BatchSize` rows per tick, `LeaseSeconds` reclaim for a
 //!   crashed worker, `MaxAttempts` before dead-letter, `RetentionDays` cleanup.
-//! * **No schema at runtime**: the tables are declared as entities and
-//!   materialized by the official rust-ef migration tooling; `ensure_created`
-//!   is for tests.
+//! * **Schema**: the [`MIGRATIONS`] set (`0001_outbox_init`) creates
+//!   `webx_outbox` and `webx_inbox`; assemble it with the other adapter
+//!   migrations in a `MigrationSet`, write the scripts and run
+//!   `ctx.migrate(dir)`. `ensure_created`/`bootstrap` are test-only shortcuts.
 //!
-//! # Reference adapter note
+//! # Migrations
 //!
-//! This crate ships with `publish = false`: it is copied into a downstream
-//! service, where the package name, entities and migrations are owned by that
-//! service. The framework never resolves it as an external crates.io dependency.
+//! [`MIGRATIONS`] covers the two consistency tables. The dead-letter queue
+//! reuses `webx_outbox` (rows flagged by `dead_lettered_at`); it has no
+//! separate table. See `rust_webx_ef_migrations::MigrationSet` for assembly.
 
 mod ef_dlq;
 mod ef_inbox;
 mod ef_outbox;
 mod entity;
+mod migrations;
 mod register;
 
 pub use ef_dlq::EfDeadLetterStore;
@@ -74,6 +76,7 @@ pub use entity::{
     inbox_key, register_consistency_model, register_inbox_model, register_outbox_model,
     InboxMessage, OutboxMessage,
 };
+pub use migrations::{INBOX_COLUMNS, MIGRATIONS, MIGRATION_ID, OUTBOX_COLUMNS};
 pub use register::{OutboxEfHostBuilderExt, OutboxEfServiceCollectionExt};
 pub use webx_outbox::{
     DeadLetterEntry, DeadLetterReplayService, DenyAllReplayAuthorizer, IDeadLetterStore,

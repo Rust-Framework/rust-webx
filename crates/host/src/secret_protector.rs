@@ -33,6 +33,7 @@
 //! * **Performance**: one AEAD operation per field (microseconds); do not
 //!   protect blobs.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use aes_gcm::aead::{Aead, AeadCore, KeyInit, OsRng};
@@ -42,7 +43,7 @@ use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_S
 use base64::Engine as _;
 
 use webx_core::secrets::{
-    ISecretProtector, ISecretStore, SecretError, SecretValue, PROTECTED_SECRET_PREFIX,
+    ISecretProtector, ISecretStore, SecretError, SecretFile, SecretValue, PROTECTED_SECRET_PREFIX,
 };
 
 /// Diagnostic name used in errors (never the key or the plaintext).
@@ -168,6 +169,58 @@ impl AesGcmSecretProtector {
         Self::from_keys(keys, active_key_id)
     }
 
+    /// Load the ring from a key directory: each entry in `key_ids` maps to
+    /// `<dir>/<key_id>.key`, holding a 32-byte raw AES-256 key.
+    ///
+    /// The `active_key_id` file is generated and persisted atomically when
+    /// absent (first-boot bootstrap); every other key file must already exist
+    /// and is loaded read-only. The directory is created `0700` if missing.
+    /// The loaded material then passes the same [`from_keys`](Self::from_keys)
+    /// validation (key length, duplicate ids, active present).
+    ///
+    /// `key_id` enters the file name, so it must match the same
+    /// `[A-Za-z0-9._-]{1,64}` rule as ciphertext ids; traversal names such as
+    /// `../evil` are rejected before any path is joined.
+    ///
+    /// # Multi-instance deployment
+    ///
+    /// Automatic generation only applies to a **single-instance first boot**. In
+    /// a multi-instance deployment the same key ring must be pre-provisioned on
+    /// every node; otherwise nodes generate different keys and ciphertexts
+    /// written by one node cannot be read by another.
+    pub fn from_key_dir(
+        dir: impl AsRef<Path>,
+        key_ids: &[&str],
+        active_key_id: &str,
+    ) -> Result<Self, SecretError> {
+        let dir = dir.as_ref();
+        if key_ids.is_empty() {
+            return Err(unavailable("at least one protection key id is required"));
+        }
+        ensure_key_dir(dir)?;
+
+        let mut keys = Vec::with_capacity(key_ids.len());
+        for id in key_ids {
+            validate_key_id(id)?;
+            let path = dir.join(format!("{id}.key"));
+            let material = if *id == active_key_id {
+                SecretFile::load_or_create(&path, KEY_BYTES)?
+            } else {
+                match SecretFile::load_existing(&path, KEY_BYTES) {
+                    Ok(material) => material,
+                    Err(SecretError::NotFound(_)) => {
+                        return Err(unavailable(format!(
+                            "protection key `{id}` is not present in the key directory"
+                        )));
+                    }
+                    Err(error) => return Err(error),
+                }
+            };
+            keys.push(((*id).to_string(), material.expose().to_vec()));
+        }
+        Self::from_keys(keys, active_key_id)
+    }
+
     /// Number of keys in the ring (rotation diagnostics).
     pub fn key_count(&self) -> usize {
         self.keys.len()
@@ -233,6 +286,30 @@ fn unavailable(detail: impl Into<String>) -> SecretError {
     SecretError::Unavailable {
         name: PROTECTOR_NAME.to_string(),
         detail: detail.into(),
+    }
+}
+
+/// Create the key directory `0700` if missing; fail closed on a non-directory.
+fn ensure_key_dir(dir: &Path) -> Result<(), SecretError> {
+    match std::fs::metadata(dir) {
+        Ok(meta) if meta.is_dir() => Ok(()),
+        Ok(_) => Err(unavailable("key directory is not a directory")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // Mode 0700 is set at creation (Unix), avoiding an umask window
+            // between mkdir and chmod.
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder
+                .create(dir)
+                .map_err(|error| unavailable(format!("cannot create key directory: {error}")))?;
+            Ok(())
+        }
+        Err(error) => Err(unavailable(format!("cannot stat key directory: {error}"))),
     }
 }
 

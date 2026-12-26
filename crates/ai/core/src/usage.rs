@@ -113,6 +113,117 @@ pub enum UsageStatus {
     UpstreamError,
 }
 
+/// AI capability served by a request.
+///
+/// `#[non_exhaustive]`: new capabilities may be added without breaking
+/// downstream matches; the wire representation is `snake_case`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum AiCapability {
+    /// Chat completion (the default streamed request).
+    Chat,
+    /// Embedding vector generation.
+    Embedding,
+    /// Fill-in-the-middle completion.
+    Fim,
+    /// Image generation.
+    Image,
+    /// Audio generation.
+    Audio,
+    /// Speech-to-text transcription.
+    Transcription,
+    /// Video generation.
+    Video,
+    /// Video generation status polling.
+    VideoStatus,
+    /// Provider balance/account read.
+    Balance,
+    /// Any capability not listed here; extend the enum instead of forcing a
+    /// business code onto `Other`.
+    Other,
+}
+
+impl AiCapability {
+    /// Capabilities that map onto a gateway port in this milestone.
+    ///
+    /// `Other` is the non-exhaustive sentinel and is intentionally absent;
+    /// variants added later arrive here together with their port mapping.
+    pub const ALL: &'static [AiCapability] = &[
+        Self::Chat,
+        Self::Embedding,
+        Self::Fim,
+        Self::Image,
+        Self::Audio,
+        Self::Transcription,
+        Self::Balance,
+    ];
+
+    /// Stable bit position for the capability-set bit mask.
+    pub(crate) const fn bit(&self) -> u16 {
+        match self {
+            Self::Chat => 0,
+            Self::Embedding => 1,
+            Self::Fim => 2,
+            Self::Image => 3,
+            Self::Audio => 4,
+            Self::Transcription => 5,
+            Self::Video => 6,
+            Self::VideoStatus => 7,
+            Self::Balance => 8,
+            Self::Other => 9,
+        }
+    }
+
+    /// Inverse of [`bit`](Self::bit), used to iterate a set.
+    pub(crate) const fn from_bit(index: u16) -> Option<Self> {
+        Some(match index {
+            0 => Self::Chat,
+            1 => Self::Embedding,
+            2 => Self::Fim,
+            3 => Self::Image,
+            4 => Self::Audio,
+            5 => Self::Transcription,
+            6 => Self::Video,
+            7 => Self::VideoStatus,
+            8 => Self::Balance,
+            9 => Self::Other,
+            _ => return None,
+        })
+    }
+}
+
+/// Unit a non-token meter quantity is measured in.
+///
+/// `#[non_exhaustive]`; the wire representation is `snake_case`. Token metering
+/// stays in [`Usage`]; this unit only covers the meters below.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum MeterUnit {
+    /// Tokens (rare here; prefer the [`Usage`] token buckets).
+    Tokens,
+    /// Characters.
+    Characters,
+    /// Seconds (audio/video).
+    Seconds,
+    /// Images.
+    Images,
+    /// Requests.
+    Requests,
+    /// Bytes.
+    Bytes,
+}
+
+/// One non-token meter reading: a unit plus a non-negative quantity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeterQuantity {
+    /// What the quantity counts in.
+    pub unit: MeterUnit,
+    /// Non-negative amount in `unit`.
+    pub quantity: u64,
+}
+
 /// One append-only usage record.
 ///
 /// `request_id` is unique: a sink must be idempotent on it so a retried
@@ -144,6 +255,21 @@ pub struct UsageEvent {
     /// Event creation time in Unix seconds. A sink stamps it when `0`.
     #[serde(default)]
     pub created_at_unix_secs: u64,
+    /// AI capability served, when the model alias is capability-ambiguous.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capability: Option<AiCapability>,
+    /// Quota reservation this request settled against, when one was held.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reservation_id: Option<String>,
+    /// Billing ledger charge this event is attributed to, when the ledger has
+    /// already produced one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charge_id: Option<String>,
+    /// Non-token meter readings. Keys are `snake_case` (e.g. `images`,
+    /// `audio_seconds`); token metering remains in [`Usage`]. An empty map is
+    /// omitted from the wire.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub meters: BTreeMap<String, MeterQuantity>,
 }
 
 impl UsageEvent {
@@ -170,6 +296,10 @@ impl UsageEvent {
             ttft_ms: None,
             status,
             created_at_unix_secs: 0,
+            capability: None,
+            reservation_id: None,
+            charge_id: None,
+            meters: BTreeMap::new(),
         }
     }
 
@@ -194,6 +324,34 @@ impl UsageEvent {
     /// Set the event timestamp (Unix seconds).
     pub fn with_timestamp(mut self, created_at_unix_secs: u64) -> Self {
         self.created_at_unix_secs = created_at_unix_secs;
+        self
+    }
+
+    /// Set the served AI capability.
+    pub fn with_capability(mut self, capability: AiCapability) -> Self {
+        self.capability = Some(capability);
+        self
+    }
+
+    /// Attach the quota reservation id this request settled against.
+    pub fn with_reservation(mut self, reservation_id: impl Into<String>) -> Self {
+        self.reservation_id = Some(reservation_id.into());
+        self
+    }
+
+    /// Attach the billing ledger charge id this event is attributed to.
+    pub fn with_charge(mut self, charge_id: impl Into<String>) -> Self {
+        self.charge_id = Some(charge_id.into());
+        self
+    }
+
+    /// Record one non-token meter reading.
+    ///
+    /// `meter` keys are `snake_case` (e.g. `images`, `audio_seconds`). A later
+    /// call with the same key replaces the earlier reading.
+    pub fn with_meter(mut self, meter: impl Into<String>, unit: MeterUnit, quantity: u64) -> Self {
+        self.meters
+            .insert(meter.into(), MeterQuantity { unit, quantity });
         self
     }
 }
@@ -483,6 +641,10 @@ mod tests {
             ttft_ms: None,
             status: UsageStatus::Completed,
             created_at_unix_secs: 0,
+            capability: None,
+            reservation_id: None,
+            charge_id: None,
+            meters: BTreeMap::new(),
         };
 
         let value = serde_json::to_value(&event).expect("event serializes");
@@ -494,6 +656,118 @@ mod tests {
 
         let decoded: UsageEvent = serde_json::from_value(value).expect("event deserializes");
         assert_eq!(decoded, event);
+    }
+
+    #[test]
+    fn usage_event_keeps_capability_reservation_charge_and_meters() {
+        let event = UsageEvent::new(
+            "req-1",
+            "tenant-1",
+            "key-1",
+            "fast",
+            "openai",
+            Usage::new(12, 34),
+            UsageStatus::Completed,
+        )
+        .with_capability(AiCapability::Image)
+        .with_reservation("res-1")
+        .with_charge("charge-1")
+        .with_meter("images", MeterUnit::Images, 3)
+        .with_meter("audio_seconds", MeterUnit::Seconds, 15);
+
+        let value = serde_json::to_value(&event).expect("event serializes");
+        assert_eq!(value["capability"], json!("image"));
+        assert_eq!(value["reservation_id"], json!("res-1"));
+        assert_eq!(value["charge_id"], json!("charge-1"));
+        assert_eq!(value["meters"]["images"]["unit"], json!("images"));
+        assert_eq!(value["meters"]["images"]["quantity"], json!(3));
+        assert_eq!(value["meters"]["audio_seconds"]["unit"], json!("seconds"));
+        assert_eq!(value["meters"]["audio_seconds"]["quantity"], json!(15));
+
+        let decoded: UsageEvent = serde_json::from_value(value).expect("event deserializes");
+        assert_eq!(decoded, event);
+    }
+
+    #[test]
+    fn usage_event_omits_optional_contract_fields_when_absent() {
+        let event = UsageEvent::new(
+            "req-1",
+            "tenant-1",
+            "key-1",
+            "fast",
+            "openai",
+            Usage::new(12, 34),
+            UsageStatus::Completed,
+        );
+        let value = serde_json::to_value(&event).expect("event serializes");
+        assert!(value.get("capability").is_none());
+        assert!(value.get("reservation_id").is_none());
+        assert!(value.get("charge_id").is_none());
+        assert!(value.get("meters").is_none());
+    }
+
+    #[test]
+    fn legacy_event_json_without_new_fields_deserializes() {
+        let legacy = json!({
+            "request_id": "req-1",
+            "tenant_id": "tenant-1",
+            "key_id": "key-1",
+            "model": "fast",
+            "provider": "openai",
+            "usage": {
+                "prompt_tokens": 12,
+                "completion_tokens": 34,
+                "cached_tokens": 0,
+                "reasoning_tokens": 0
+            },
+            "cost_micros": 56,
+            "latency_ms": 789,
+            "status": "completed",
+            "created_at_unix_secs": 0
+        });
+        let decoded: UsageEvent =
+            serde_json::from_value(legacy).expect("legacy event deserializes");
+        assert_eq!(decoded.request_id, "req-1");
+        assert!(decoded.capability.is_none());
+        assert!(decoded.reservation_id.is_none());
+        assert!(decoded.charge_id.is_none());
+        assert!(decoded.meters.is_empty());
+    }
+
+    #[test]
+    fn capability_and_meter_units_use_snake_case_on_the_wire() {
+        let cases = [
+            (AiCapability::Chat, "chat"),
+            (AiCapability::Embedding, "embedding"),
+            (AiCapability::Fim, "fim"),
+            (AiCapability::Image, "image"),
+            (AiCapability::Audio, "audio"),
+            (AiCapability::Transcription, "transcription"),
+            (AiCapability::Video, "video"),
+            (AiCapability::VideoStatus, "video_status"),
+            (AiCapability::Balance, "balance"),
+            (AiCapability::Other, "other"),
+        ];
+        for (capability, expected) in cases {
+            assert_eq!(
+                serde_json::to_value(capability).expect("capability serializes"),
+                json!(expected)
+            );
+        }
+        let units = [
+            (MeterUnit::Tokens, "tokens"),
+            (MeterUnit::Characters, "characters"),
+            (MeterUnit::Seconds, "seconds"),
+            (MeterUnit::Images, "images"),
+            (MeterUnit::Requests, "requests"),
+            (MeterUnit::Bytes, "bytes"),
+        ];
+        for (unit, expected) in units {
+            assert_eq!(
+                serde_json::to_value(unit).expect("unit serializes"),
+                json!(expected)
+            );
+        }
     }
 
     #[test]

@@ -46,12 +46,16 @@ mod catalog;
 mod error;
 mod events;
 mod factory;
+mod health;
 mod ids;
+mod invalidation;
 mod model;
 mod money;
 mod payments;
 mod provider;
+mod reconciliation;
 mod register;
+mod schema;
 mod scope;
 mod status;
 pub mod testing;
@@ -68,7 +72,9 @@ pub use factory::{
     IPaymentServiceFactory, PaymentProviderBuilders, PaymentProviderConfig,
     StaticPaymentProviderFactory,
 };
+pub use health::{IPaymentProviderHealthProbe, ProviderHealth};
 pub use ids::{AccountId, ProviderId, TenantId};
+pub use invalidation::{IPaymentInvalidationObserver, InvalidationReport, PaymentConfigChange};
 pub use model::{
     CaptureMode, ClientAction, CreatePayment, PaymentAccount, PaymentFlow, PaymentIntent,
     PaymentMethod, Refund, RefundCommand,
@@ -76,7 +82,13 @@ pub use model::{
 pub use money::{Currency, Money, MoneyError};
 pub use payments::{PaymentRuntimeOptions, Payments};
 pub use provider::{IPaymentProvider, IPaymentWebhookVerifier, WebhookPayload};
+pub use reconciliation::{
+    reconcile, ISettlementSource, MatchVerdict, ReconcileOptions, ReconciliationItem,
+    ReconciliationReport, SettlementBatch, SettlementDiff, SettlementDiffField, SettlementKind,
+    SettlementQuery, SettlementRecord, SettlementRecordBuilder, SettlementStatus,
+};
 pub use register::PaymentsServiceCollectionExt;
+pub use schema::{ConfigFieldKind, ConfigFieldSchema, ConfigSchema, ConfigSecretClass};
 pub use scope::PaymentScope;
 pub use status::{PaymentStatus, RefundStatus};
 pub use webhook::PaymentWebhook;

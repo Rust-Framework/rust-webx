@@ -581,3 +581,58 @@ add_*_with / payment_webhook!**；`IPaymentProviderFactory`/`IPaymentProviderBui
 - 框架能力：`IOptionsMonitor`、`ISecretStore`/`SecretRef`、`IHealthCheck`、
   `Arc<dyn ScopeFactory>`、`IEventPublisher`。
 - Rust 重载限制：同名方法跨 trait 会 `E0034`（已用 rustc 验证）。
+
+---
+
+## 10. 配置写入 → 缓存失效：单一受控入口（2.17）
+
+> 对应 UP-PAY-05 的失效契约部分（EF 适配器发布归 M3）。`Payments` 的缓存失效只有一个
+> 受控入口；旧 `invalidate(scope)` / `invalidate_provider(provider)` / `clear()` 全部收敛为
+> 该入口的薄封装，仓库内不再存在第二条 evict 路径。
+
+### 10.1 入口
+
+- 唯一实现：`Payments::apply_config_change(change: impl Into<PaymentConfigChange>) -> InvalidationReport`。
+  驱逐缓存条目、通知工厂、调用观察者、写 tracing 日志只在这一处完成。
+- 变更类型 `PaymentConfigChange`：`Scope(PaymentScope)`、`Provider(ProviderId)`、`All`；
+  分别由 `From<PaymentScope>` / `From<ProviderId>` 转换，调用方可以直接传 scope 或 provider。
+- 结果 `InvalidationReport { change, evicted, factory_notified }`：`evicted` 是本次驱逐的
+  缓存项数，`factory_notified` 是工厂被通知的次数。
+
+### 10.2 变更粒度与驱逐 / 通知语义
+
+| 变更粒度 | 驱逐语义 | 工厂通知 | `factory_notified` |
+|---|---|---|---|
+| `Scope(scope)` | 驱逐该 scope；命中 `evicted = 1`，未命中 `0` | 无论缓存命中与否，都通知一次 `factory.invalidate(&scope)`（与 2.16 `invalidate` 行为一致） | `1` |
+| `Provider(provider)` | 驱逐该 provider 的全部缓存条目；其他 provider 的条目保留 | 对**每一个被驱逐的 scope** 通知一次 `factory.invalidate(&scope)` | `== evicted` |
+| `All` | 清空整个缓存 | 对**每一个被驱逐的 scope** 通知一次 `factory.invalidate(&scope)` | `== evicted` |
+
+- **幂等**：重复调用同一变更时 `evicted = 0`；`Scope` 变更即使未命中仍通知工厂一次。
+- 观察者（`Option<Arc<dyn IPaymentInvalidationObserver>>`）存在时，每次失效完成后同步调用
+  恰好一次 `on_invalidated(&change, &report)`；回调不得阻塞，只做审计记录、指标计数或测试
+  断言，重活异步化。通过 `Payments::with_invalidation_observer(observer)` 挂载。
+- tracing：`tracing::info!(target: "webx_pay::invalidation", change, evicted, factory_notified, …)`，
+  与观察者共同构成可观察契约（返回值 + 观察者回调 + 日志）。
+
+### 10.3 与 TTL 的关系
+
+- TTL（`PaymentRuntimeOptions::cache_ttl`）是**上限兜底**：配置即使未主动失效，缓存条目
+  到期后也会自然重建。
+- `apply_config_change` 是**即时失效**：配置提交成功后立即驱逐，新请求按新配置解析。
+- 两者正交、互不替代：TTL 兜住漏调/跨实例/事件丢失，受控入口提供确定性的即时生效；
+  跨实例广播仍按 §4.7 的可选事件机制处理，本入口不负责跨进程通知。
+
+### 10.4 调用时机约束
+
+- 调用方是**配置写入方**（DB/KMS 适配器、配置控制台等）：在配置**提交成功之后**调用
+  `apply_config_change`；写入未成功不得提前失效。
+- 业务代码（下单、退款、回调等请求路径）不参与缓存失效，也没有公开 API 可以直接操作
+  内部缓存；禁止绕过该入口手工 evict。
+
+### 10.5 工厂自持缓存的职责边界
+
+- `IPaymentServiceFactory::invalidate(&scope)` 是工厂**自身缓存**的通知钩子（默认空实现）。
+  `Provider` / `All` 变更按被驱逐的 scope 逐一通知；框架只清自己的运行时缓存，不替工厂
+  清理其内部缓存，工厂实现方需在该钩子中失效自持状态。
+- `Payments` 缓存（scope → provider 实例）的生命周期归门面；工厂侧缓存（配置/凭证/连接池等）
+  归工厂实现，两侧通过 `invalidate` 钩子解耦。

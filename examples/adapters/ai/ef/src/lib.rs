@@ -123,6 +123,10 @@ impl UsageEventEntity {
             ttft_ms: self.ttft_ms.and_then(|ttft| u32::try_from(ttft).ok()),
             status: parse_status(&self.status),
             created_at_unix_secs: u64::try_from(self.created_at_unix_secs).unwrap_or(0),
+            capability: None,
+            reservation_id: None,
+            charge_id: None,
+            meters: std::collections::BTreeMap::new(),
         }
     }
 }

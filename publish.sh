@@ -176,12 +176,26 @@ internal_deps() {
         rust-webx-oauth2) echo "rust-webx-core rust-webx-client rust-webx" ;;
         rust-webx-oidc) echo "rust-webx-core rust-webx-host rust-webx-client" ;;
         rust-webx-redis|rust-webx-nats|rust-webx-rabbitmq|rust-webx-kafka) echo "rust-webx-core rust-webx-host" ;;
+        rust-webx-ai-redis) echo "rust-webx-ai rust-webx-redis rust-webx-core" ;;
         rust-webx-pay) echo "rust-webx-core rust-webx-host rust-webx-client" ;;
         rust-webx-pay-stripe|rust-webx-pay-alipay|rust-webx-pay-wechatpay|rust-webx-pay-paypal|rust-webx-pay-adyen|rust-webx-pay-square) echo "rust-webx-pay" ;;
         # `rust-webx` is a dev-dependency (the e2e tests drive a real host); it is
         # published before this crate, so the dry run can resolve it.
         rust-webx-h3) echo "rust-webx-core rust-webx-engine rust-webx" ;;
         rust-webx-apns|rust-webx-fcm) echo "rust-webx-core rust-webx-client" ;;
+        # rust-ef adapter family and object storage (published after the core runtime).
+        rust-webx-ef-migrations) ;;
+        # Depends on `rust-webx-ef-migrations` (publish order: #32 before #33);
+        # all other dependencies are external (`rust-ef`, `native-tls`).
+        rust-webx-ef-migrate) echo "rust-webx-ef-migrations" ;;
+        # `rust-webx` is a dev-dependency (integration tests); it is published earlier.
+        rust-webx-outbox-ef) echo "rust-webx-core rust-webx-host rust-webx-outbox rust-webx-ef-migrations rust-webx" ;;
+        # `rust-webx-ef-migrations` is a dev-dependency (realdb tests); published earlier.
+        rust-webx-readiness-ef) echo "rust-webx-core rust-webx-host rust-webx-ef-migrations" ;;
+        rust-webx-idempotency-ef|rust-webx-auth-ef) echo "rust-webx-core rust-webx-ef-migrations" ;;
+        rust-webx-pay-ef) echo "rust-webx-core rust-webx-host rust-webx-pay rust-webx-ef-migrations" ;;
+        rust-webx-ai-quota-ef) echo "rust-webx-core rust-webx-ai rust-webx-outbox-ef rust-webx-ef-migrations" ;;
+        rust-webx-storage-s3) echo "rust-webx-core rust-webx-client" ;;
         rust-webx) echo "rust-webx-core rust-webx-engine rust-webx-host rust-webx-client rust-webx-macros rust-webx-spa rust-webx-openapi rust-webx-outbox" ;;
     esac
 }
@@ -320,6 +334,15 @@ publish_crate "rust-webx-pay-square"
 publish_crate "rust-webx-h3"
 publish_crate "rust-webx-apns"
 publish_crate "rust-webx-fcm"
+publish_crate "rust-webx-ef-migrations"
+publish_crate "rust-webx-ef-migrate"
+publish_crate "rust-webx-outbox-ef"
+publish_crate "rust-webx-readiness-ef"
+publish_crate "rust-webx-idempotency-ef"
+publish_crate "rust-webx-auth-ef"
+publish_crate "rust-webx-pay-ef"
+publish_crate "rust-webx-ai-quota-ef"
+publish_crate "rust-webx-storage-s3"
 
 echo ""
 echo "================================================================================"

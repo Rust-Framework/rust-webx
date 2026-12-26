@@ -21,6 +21,7 @@ use serde_json::Value;
 use crate::error::PaymentError;
 use crate::ids::{AccountId, ProviderId, TenantId};
 use crate::provider::IPaymentProvider;
+use crate::schema::ConfigSchema;
 use crate::scope::PaymentScope;
 
 /// Configuration envelope for [`IPaymentProviderBuilder`].
@@ -79,6 +80,32 @@ pub trait IPaymentProviderBuilder: Send + Sync {
     /// Optional admin-UI example of the settings JSON.
     fn settings_example(&self) -> Option<Value> {
         None
+    }
+
+    /// Declarative field schema for this builder's settings (empty by default,
+    /// so a custom builder compiles without declaring one).
+    fn config_schema(&self) -> ConfigSchema {
+        ConfigSchema::default()
+    }
+
+    /// Validate raw settings: schema-driven checks first, then adapter-specific
+    /// cross-field constraints.
+    fn validate_settings(&self, settings: &Value) -> Result<(), PaymentError> {
+        self.config_schema().validate(self.provider(), settings)?;
+        self.validate_constraints(settings)
+    }
+
+    /// Fill missing schema defaults, then validate the assembled settings.
+    fn assemble_settings(&self, settings: &Value) -> Result<Value, PaymentError> {
+        let assembled = self.config_schema().assemble(self.provider(), settings)?;
+        self.validate_settings(&assembled)?;
+        Ok(assembled)
+    }
+
+    /// Cross-field constraints the schema cannot express (default: none). The
+    /// same rules must hold for settings parsed from legacy configuration.
+    fn validate_constraints(&self, _settings: &Value) -> Result<(), PaymentError> {
+        Ok(())
     }
 }
 
@@ -248,6 +275,29 @@ impl PaymentProviderBuilders {
         self.builders.get(provider).ok_or_else(|| {
             PaymentError::not_found(provider.clone(), "provider builder not registered")
         })
+    }
+
+    /// Declared settings schema for `provider`.
+    pub fn schema(&self, provider: &ProviderId) -> Result<ConfigSchema, PaymentError> {
+        Ok(self.get(provider)?.config_schema())
+    }
+
+    /// Validate raw settings for `provider` against its schema and constraints.
+    pub fn validate_settings(
+        &self,
+        provider: &ProviderId,
+        settings: &Value,
+    ) -> Result<(), PaymentError> {
+        self.get(provider)?.validate_settings(settings)
+    }
+
+    /// Assemble defaults then validate settings for `provider`.
+    pub fn assemble_settings(
+        &self,
+        provider: &ProviderId,
+        settings: &Value,
+    ) -> Result<Value, PaymentError> {
+        self.get(provider)?.assemble_settings(settings)
     }
 
     /// Build a provider from a config envelope.

@@ -16,13 +16,18 @@
 #   bash scripts/check-pairing-rust-ef.sh /path/to/rust-ef
 #
 # What it does:
-#   1. resolves the `rust-ef` / `rust-ef-sqlite` manifests from the checkout;
-#   2. writes a throwaway `[patch.crates-io]` config outside the repository and
-#      reconciles Cargo.lock so the local tree is actually used;
+#   1. resolves the local rust-ef family manifests (`rust-ef`, `rust-ef-sqlite`,
+#      `rust-ef-postgres`, `rust-ef-mysql`, `rust-ef-macros`) and the sibling
+#      `rust-core` checkout that the local rust-ef workspace pins by path
+#      (`[workspace.dependencies] rust-core = { path = "../rust-dix/crates/core" }`);
+#   2. writes a throwaway `[patch.crates-io]` config outside the repository (all
+#      family crates plus `rust-core`, so the registry family crates cannot pull a
+#      second, registry copy of `rust-ef` / `rust-core`) and reconciles Cargo.lock
+#      so the local trees are actually used;
 #   3. runs `cargo check --workspace --locked` on the root workspace and
-#      `cargo test --manifest-path examples/adapters/Cargo.toml -p rust-webx-idempotency-ef`
-#      on the reference-adapter workspace (`rust-webx-idempotency-ef` lives
-#      there; the adapters are unpublished);
+#      `cargo test -p rust-webx-idempotency-ef` for the published
+#      `rust-webx-idempotency-ef` adapter (crates/ef/idempotency, a root
+#      workspace member since 2.16.0);
 #   4. always restores the original Cargo.lock on exit (trap), leaving the
 #      working tree byte-identical.
 #
@@ -71,7 +76,6 @@ done
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/rust-webx-pairing.XXXXXX")" || die "cannot create a temporary directory"
 LOCK_BACKUP=""
-ADAPTERS_LOCK_BACKUP=""
 cleanup() {
     if [ -n "$LOCK_BACKUP" ] && [ -f "$LOCK_BACKUP" ]; then
         cp "$LOCK_BACKUP" Cargo.lock
@@ -80,10 +84,6 @@ cleanup() {
         # The workspace had no lockfile before this run; do not leave the
         # reconciliation behind.
         rm -f Cargo.lock
-    fi
-    if [ -n "$ADAPTERS_LOCK_BACKUP" ] && [ -f "$ADAPTERS_LOCK_BACKUP" ]; then
-        cp "$ADAPTERS_LOCK_BACKUP" examples/adapters/Cargo.lock
-        echo "check-pairing-rust-ef: restored the original examples/adapters/Cargo.lock"
     fi
     rm -rf "$TMP_DIR"
 }
@@ -94,52 +94,54 @@ if [ -f Cargo.lock ]; then
     cp Cargo.lock "$TMP_DIR/Cargo.lock.original"
     LOCK_BACKUP="$TMP_DIR/Cargo.lock.original"
 fi
-# The reference adapters live in their own workspace (`examples/adapters/`), so
-# its lockfile must be restored too when the local patch re-resolves it.
-if [ -f examples/adapters/Cargo.lock ]; then
-    cp examples/adapters/Cargo.lock "$TMP_DIR/adapters.lock.original"
-    ADAPTERS_LOCK_BACKUP="$TMP_DIR/adapters.lock.original"
-fi
 
 WEBX_VERSION="$(sed -n -E 's/^version = "(.*)"/\1/p' Cargo.toml | head -1 | tr -d '\r')"
 [ -n "$WEBX_VERSION" ] || die "cannot read the workspace version from rust-webx/Cargo.toml"
 
-# -- 1. Locate the rust-ef manifests -----------------------------------------
+# -- 1. Locate the rust-ef family and rust-core manifests ---------------------
 if ! cargo metadata --manifest-path "$RUST_EF_PATH/Cargo.toml" --no-deps --format-version 1 \
     > "$TMP_DIR/ef-metadata.json" 2> "$TMP_DIR/ef-metadata.err"; then
     cat "$TMP_DIR/ef-metadata.err" >&2
     die "cargo metadata failed for $RUST_EF_PATH"
 fi
-if ! "$PY" - "$TMP_DIR/ef-metadata.json" > "$TMP_DIR/ef-paths.txt" <<'PY'; then
+if ! "$PY" - "$TMP_DIR/ef-metadata.json" "$RUST_EF_PATH" > "$TMP_DIR/ef-paths.txt" <<'PY'; then
 import json
 import sys
+import tomllib
 from pathlib import Path
 
 meta = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+ef_root = Path(sys.argv[2])
 packages = {package["name"]: package for package in meta.get("packages", [])}
-missing = [name for name in ("rust-ef", "rust-ef-sqlite") if name not in packages]
+family = [
+    "rust-ef",
+    "rust-ef-sqlite",
+    "rust-ef-postgres",
+    "rust-ef-mysql",
+    "rust-ef-macros",
+]
+missing = [name for name in family if name not in packages]
 if missing:
     sys.exit("missing workspace package(s): " + ", ".join(missing))
 print(packages["rust-ef"]["version"])
-print(Path(packages["rust-ef"]["manifest_path"]).parent)
-print(Path(packages["rust-ef-sqlite"]["manifest_path"]).parent)
+for name in family:
+    print(f"{name}={Path(packages[name]['manifest_path']).parent}")
+# The local rust-ef workspace pins `rust-core` to the sibling rust-dix checkout
+# by path; patching only the registry rust-core would leave two `rust_core`
+# copies in the graph and break the webx error conversions.
+workspace = tomllib.loads((ef_root / "Cargo.toml").read_text(encoding="utf-8"))
+core = workspace.get("workspace", {}).get("dependencies", {}).get("rust-core", {})
+core_path = core.get("path") if isinstance(core, dict) else None
+if core_path:
+    resolved = (ef_root / core_path).resolve()
+    if not (resolved / "Cargo.toml").is_file():
+        sys.exit(f"rust-core path {core_path} from {ef_root}/Cargo.toml does not exist ({resolved})")
+    print(f"rust-core={resolved}")
 PY
-    die "$RUST_EF_PATH does not look like the rust-ef workspace (need packages rust-ef and rust-ef-sqlite)"
+    die "$RUST_EF_PATH does not look like the rust-ef workspace (need rust-ef and its provider/macros crates)"
 fi
-{
-    IFS= read -r EF_VERSION
-    IFS= read -r EF_CORE
-    IFS= read -r EF_SQLITE
-} < "$TMP_DIR/ef-paths.txt"
-# Native Windows tooling ends redirected output with CRLF; strip the CR so the
-# paths are usable by `cd`/TOML/grep on every platform.
-EF_VERSION="${EF_VERSION%$'\r'}"
-EF_CORE="${EF_CORE%$'\r'}"
-EF_SQLITE="${EF_SQLITE%$'\r'}"
-[ -n "$EF_VERSION" ] && [ -n "$EF_CORE" ] && [ -n "$EF_SQLITE" ] \
-    || die "could not resolve rust-ef package paths from $RUST_EF_PATH"
 
-# -- 2. Throwaway [patch.crates-io] config (never written into the repo) -----
+# Convert a path to a TOML-friendly form (forward slashes, escaped quotes).
 toml_path() {
     local path="$1"
     if command -v cygpath >/dev/null 2>&1; then
@@ -147,17 +149,36 @@ toml_path() {
     fi
     printf '%s' "$path" | sed -e 's|\\|/|g' -e 's|"|\\"|g'
 }
+
+# First line is the rust-ef version; each following line is `crate=path`.
+EF_VERSION=""
+PATCH_NAMES=()
+PATCH_ENTRIES=""
+while IFS= read -r line; do
+    line="${line%$'\r'}"
+    [ -n "$line" ] || continue
+    if [ -z "$EF_VERSION" ]; then
+        EF_VERSION="$line"
+        continue
+    fi
+    name="${line%%=*}"
+    path="${line#*=}"
+    PATCH_NAMES+=("$name")
+    PATCH_ENTRIES+="$(printf '%s = { path = "%s" }' "$name" "$(toml_path "$path")")"$'\n'
+done < "$TMP_DIR/ef-paths.txt"
+[ -n "$EF_VERSION" ] && [ "${#PATCH_NAMES[@]}" -gt 0 ] \
+    || die "could not resolve rust-ef package paths from $RUST_EF_PATH"
+
+# -- 2. Throwaway [patch.crates-io] config (never written into the repo) -----
 {
     echo "[patch.crates-io]"
-    echo "rust-ef = { path = \"$(toml_path "$EF_CORE")\" }"
-    echo "rust-ef-sqlite = { path = \"$(toml_path "$EF_SQLITE")\" }"
+    printf '%s' "$PATCH_ENTRIES"
 } > "$TMP_DIR/patch.toml"
 
 PATCH_CONFIG="$TMP_DIR/patch.toml"
 cat <<EOF
 check-pairing-rust-ef: pairing rust-ef $EF_VERSION (local) with rust-webx $WEBX_VERSION
-  rust-ef        -> $EF_CORE
-  rust-ef-sqlite -> $EF_SQLITE
+  patched crates : ${PATCH_NAMES[*]}
   patch config   : $PATCH_CONFIG (temporary; Cargo.lock is restored on exit)
 EOF
 if [ "$EF_VERSION" != "$WEBX_VERSION" ]; then
@@ -171,29 +192,39 @@ fi
 # still restores the caller's original lock on exit.
 PAIRED_LOCK="$TMP_DIR/Cargo.lock.paired"
 
-# Succeeds when Cargo.lock resolves rust-ef to the local path version.
+# Succeeds when every patched crate resolves to a path package (no registry
+# copy left in the lock) and `rust-ef` carries the local checkout's version.
 lock_is_paired() {
-    "$PY" - "$1" "$EF_VERSION" <<'PY'
+    "$PY" - "$1" "$EF_VERSION" "${PATCH_NAMES[@]}" <<'PY'
 import sys
 import tomllib
 from pathlib import Path
 
 lock = tomllib.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+version = sys.argv[2]
+wanted = set(sys.argv[3:])
+found = set()
 for package in lock.get("package", []):
-    if (
-        package.get("name") == "rust-ef"
-        and package.get("version") == sys.argv[2]
-        and "source" not in package
-    ):
-        raise SystemExit(0)
-raise SystemExit(1)
+    name = package.get("name")
+    if name not in wanted:
+        continue
+    if "source" in package:
+        raise SystemExit(1)
+    if name == "rust-ef" and package.get("version") != version:
+        raise SystemExit(1)
+    found.add(name)
+if not wanted.issubset(found):
+    raise SystemExit(1)
 PY
 }
 
 seed_paired_lock() {
-    local attempt
+    local attempt args=() name
+    for name in "${PATCH_NAMES[@]}"; do
+        args+=(-p "$name")
+    done
     for attempt in 1 2 3; do
-        if cargo --config "$PATCH_CONFIG" update -p rust-ef -p rust-ef-sqlite \
+        if cargo --config "$PATCH_CONFIG" update "${args[@]}" \
             > "$TMP_DIR/update.log" 2>&1 && lock_is_paired Cargo.lock; then
             cp Cargo.lock "$PAIRED_LOCK"
             return 0
@@ -232,10 +263,10 @@ if ! run_locked cargo --config "$PATCH_CONFIG" check --workspace --locked; then
     die "cargo check --workspace --locked failed (see the cargo output above)"
 fi
 
-# `rust-webx-idempotency-ef` lives in the reference-adapter workspace
-# (`examples/adapters/Cargo.toml`), not in the root one; resolve the patch there.
+# `rust-webx-idempotency-ef` is a root workspace member (crates/ef/idempotency);
+# resolve the patched graph for it there.
 if ! run_locked cargo --config "$PATCH_CONFIG" tree \
-    --manifest-path examples/adapters/Cargo.toml -p rust-webx-idempotency-ef --depth 1 \
+    -p rust-webx-idempotency-ef --depth 1 \
     > "$TMP_DIR/tree.txt" 2> "$TMP_DIR/tree.err"; then
     cat "$TMP_DIR/tree.err" >&2
     die "cargo tree failed for rust-webx-idempotency-ef"
@@ -250,9 +281,9 @@ if ! grep -Fq "rust-ef v$EF_VERSION (" "$TMP_DIR/tree.txt"; then
 fi
 
 # -- 4. Adapter tests against the patched ORM -------------------------------
-echo "check-pairing-rust-ef: [3/3] cargo test --manifest-path examples/adapters/Cargo.toml -p rust-webx-idempotency-ef"
-if ! run_locked cargo --config "$PATCH_CONFIG" test --manifest-path examples/adapters/Cargo.toml -p rust-webx-idempotency-ef; then
-    die "cargo test --manifest-path examples/adapters/Cargo.toml -p rust-webx-idempotency-ef failed (see the cargo output above)"
+echo "check-pairing-rust-ef: [3/3] cargo test -p rust-webx-idempotency-ef"
+if ! run_locked cargo --config "$PATCH_CONFIG" test -p rust-webx-idempotency-ef; then
+    die "cargo test -p rust-webx-idempotency-ef failed (see the cargo output above)"
 fi
 
 echo "check-pairing-rust-ef: pairing verified -- rust-webx $WEBX_VERSION compiles against rust-ef $EF_VERSION and rust-webx-idempotency-ef tests pass."

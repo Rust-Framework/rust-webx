@@ -151,6 +151,15 @@ pub fn parse_event(value: &Value, account: AccountId) -> Result<PaymentEvent, Pa
         .unwrap_or_else(unix_now_secs);
     normalized.provider_status = provider_status_from_resource(resource);
     normalized.raw = value.clone();
+    if matches!(
+        normalized.event_type,
+        PaymentEventType::RefundSucceeded | PaymentEventType::RefundFailed
+    ) {
+        // The refund event's `resource` is the Refund object; its `id` is the
+        // provider-side refund id. PayPal has no mapped dispute event type in
+        // this adapter, so no dispute reference is extracted.
+        normalized.provider_refund_id = text_field(resource, "id").map(str::to_string);
+    }
     Ok(normalized)
 }
 
@@ -416,6 +425,10 @@ mod tests {
             Some(webx_pay::Money::new(webx_pay::Currency::USD, 500))
         );
         assert_eq!(event.order_id.as_deref(), Some("ORDER-1"));
+        assert_eq!(
+            event.provider_refund_id.as_deref(),
+            Some("3C679366HH908993F")
+        );
 
         // Legacy Payments v1 sale shape: `{total, currency}` + `state`.
         let sale_refund = json!({
@@ -434,6 +447,7 @@ mod tests {
             event.amount,
             Some(webx_pay::Money::new(webx_pay::Currency::USD, 747))
         );
+        assert_eq!(event.provider_refund_id.as_deref(), Some("SALE1"));
     }
 
     #[test]
@@ -480,6 +494,10 @@ mod tests {
         assert_eq!(event.order_id, None);
         assert_eq!(event.amount, None);
         assert!(event.occurred_at > 0);
+        // No mapped dispute event type in this adapter: the dispute resource id
+        // is not promoted into `provider_dispute_id`.
+        assert_eq!(event.provider_refund_id, None);
+        assert_eq!(event.provider_dispute_id, None);
     }
 
     #[test]

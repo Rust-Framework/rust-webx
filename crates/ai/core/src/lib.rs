@@ -34,6 +34,8 @@ pub mod error;
 pub mod executor;
 pub mod ir;
 pub mod openai;
+pub mod ports;
+pub mod principal;
 pub mod provider;
 pub mod quota;
 pub mod resilience;
@@ -52,21 +54,28 @@ pub use catalog_file::{
     CapabilityFlags, CatalogFileError, CatalogFileWatcher, CatalogManifest, ManifestAlias,
     ManifestModel, ManifestStrategy, ManifestTarget,
 };
-pub use cost::{ICostCalculator, ModelPrice, NoCost, StaticCostTable};
-pub use error::{OpenAiError, OpenAiErrorBody, OpenAiErrorWriter};
+pub use cost::{ICostCalculator, ModelPrice, NoCost, Rounding, StaticCostTable};
+pub use error::{IOpenAiErrorMapper, OpenAiError, OpenAiErrorBody, OpenAiErrorWriter};
 pub use executor::{GatewayContext, GatewayError, GatewayEstimate, GatewayExecutor, GatewayStream};
 pub use ir::{
     CanonicalRequest, CanonicalResponse, ContentPart, Delta, FinishReason, Message, Role,
     SamplingParams, StreamEvent, ToolCall, ToolCallDelta, ToolDef,
 };
 pub use openai::OpenAiProvider;
+pub use ports::{
+    AiServiceRegistry, CapabilitySet, EmbeddingRequest, EmbeddingResponse, FimRequest, FimResponse,
+    IBalanceProbe, ICapabilityProfile, IEmbeddingService, IFimService, IMediaService, MediaInput,
+    MediaItem, MediaOptions, MediaRequest, MediaResponse, ProviderBalance,
+};
+pub use principal::{GatewayPrincipal, IGatewayPrincipalResolver, IdentityPrincipalResolver};
 pub use provider::{
     Alias, CanonicalStream, CatalogHandle, ChatProvider, ModelCatalog, ModelKey, ModelSpec,
     ProviderCapabilities, ProviderError, RouteStrategy, RouteTarget,
 };
 pub use quota::{
-    IQuotaPolicy, IQuotaStore, MemoryQuotaStore, QuotaDimension, QuotaError, QuotaKey, QuotaLimits,
-    Reservation, ReserveRequest, StaticQuotaPolicy,
+    CachedQuotaPolicy, IAsyncQuotaPolicy, IQuotaPolicy, IQuotaStore, MemoryQuotaStore,
+    QuotaDimension, QuotaError, QuotaKey, QuotaLimits, Reservation, ReserveRequest,
+    StaticQuotaPolicy, DEFAULT_LEASE_TTL,
 };
 pub use resilience::{
     Bulkhead, BulkheadError, BulkheadPermit, CircuitBreaker, CircuitSnapshot, CircuitState,
@@ -77,6 +86,6 @@ pub use routing::{
     RoutePlan, RouteRequest,
 };
 pub use usage::{
-    rollup_events, HeuristicTokenizer, ITokenizer, IUsageSink, MemoryUsageSink, Usage, UsageError,
-    UsageEvent, UsageRollup, UsageStatus,
+    rollup_events, AiCapability, HeuristicTokenizer, ITokenizer, IUsageSink, MemoryUsageSink,
+    MeterQuantity, MeterUnit, Usage, UsageError, UsageEvent, UsageRollup, UsageStatus,
 };

@@ -1,0 +1,34 @@
+[package]
+name = "rust-webx-storage-s3"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+documentation.workspace = true
+description = "S3-compatible object storage adapter for rust-webx (IObjectStore over the S3 REST API with SigV4 signing)"
+readme = "README.md"
+keywords = ["web", "storage", "s3", "object-store"]
+categories = ["web-programming"]
+
+[lib]
+name = "rust_webx_storage_s3"
+
+[dependencies]
+rust-webx-core.workspace = true
+rust-webx-client.workspace = true
+async-trait.workspace = true
+aws-sigv4.workspace = true
+aws-credential-types = "1"
+aws-smithy-runtime-api = { version = "1", features = ["client"] }
+http.workspace = true
+quick-xml.workspace = true
+percent-encoding.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

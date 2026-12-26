@@ -8,11 +8,7 @@ authors.workspace = true
 homepage.workspace = true
 repository.workspace = true
 documentation.workspace = true
-# Reference adapter, not published to crates.io: downstream services copy this
-# crate into their own repository. The framework never resolves it as an
-# external dependency.
-publish = false
-description = "rust-ef MigrationGate readiness contributor adapter for rust-webx (E-04)"
+description = "rust-ef MigrationGate readiness contributor adapter for rust-webx"
 readme = "README.md"
 keywords = ["web", "orm", "readiness", "migration", "rust-ef"]
 categories = ["web-programming", "database"]
@@ -25,9 +21,20 @@ rust-webx-core.workspace = true
 rust-webx-host.workspace = true
 rust-ef.workspace = true
 async-trait.workspace = true
+# Optional real-database providers, only needed by the env-driven `#[ignore]`
+# tests (`cargo test -p rust-webx-readiness-ef --features postgres,mysql -- --ignored`).
+rust-ef-postgres = { workspace = true, optional = true }
+rust-ef-mysql = { workspace = true, optional = true }
 
 [dev-dependencies]
+rust-webx-ef-migrations.workspace = true
+tempfile.workspace = true
+native-tls.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+
+[features]
+postgres = ["dep:rust-ef-postgres"]
+mysql = ["dep:rust-ef-mysql"]
 
 [lints]
 workspace = true

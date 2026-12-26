@@ -11,12 +11,12 @@ use webx_host::health::HealthCheckSpec;
 use webx_host::health::HealthStatus;
 use webx_host::server::HostBuilder;
 use webx_pay::{
-    AccountId, AccountSet, CaptureMode, CreatePayment, CurrencyScope, IPaymentProvider,
-    IPaymentProviderBuilder, IPaymentProviderFactory, IPaymentWebhookVerifier, Money,
-    PaymentAccount, PaymentError, PaymentFlow, PaymentFlowKind, PaymentIntent, PaymentMethod,
-    PaymentOption, PaymentProviderConfig, PaymentScope, PaymentStatus,
-    PaymentsServiceCollectionExt, ProviderCapabilities, ProviderId, Refund, RefundCommand,
-    WebhookCapability,
+    AccountId, AccountSet, CaptureMode, ConfigFieldSchema, ConfigSchema, CreatePayment,
+    CurrencyScope, IPaymentProvider, IPaymentProviderBuilder, IPaymentProviderFactory,
+    IPaymentWebhookVerifier, Money, PaymentAccount, PaymentError, PaymentFlow, PaymentFlowKind,
+    PaymentIntent, PaymentMethod, PaymentOption, PaymentProviderConfig, PaymentScope,
+    PaymentStatus, PaymentsServiceCollectionExt, ProviderCapabilities, ProviderId, Refund,
+    RefundCommand, WebhookCapability,
 };
 
 use crate::mapping;
@@ -688,17 +688,40 @@ impl IPaymentProviderBuilder for AdyenProviderBuilder {
         PROVIDER
     }
 
+    fn config_schema(&self) -> ConfigSchema {
+        ConfigSchema::new(vec![
+            ConfigFieldSchema::array("accounts")
+                .field(ConfigFieldSchema::string("id").default_value("default"))
+                .field(ConfigFieldSchema::string("api_key").required().secret())
+                .field(ConfigFieldSchema::string("merchant_account").required())
+                .field(ConfigFieldSchema::string("hmac_key").required().secret())
+                .field(ConfigFieldSchema::string("client_key"))
+                .field(ConfigFieldSchema::boolean("live").default_value(false))
+                .field(ConfigFieldSchema::string("live_url_prefix"))
+                .field(ConfigFieldSchema::string("api_base"))
+                .field(ConfigFieldSchema::integer("timeout_seconds")),
+            ConfigFieldSchema::string("default_account"),
+            ConfigFieldSchema::string("test_api_base").default_value(crate::options::TEST_API_BASE),
+            ConfigFieldSchema::string("live_api_base"),
+            ConfigFieldSchema::string("api_version")
+                .default_value(crate::options::DEFAULT_API_VERSION),
+            ConfigFieldSchema::integer("timeout_seconds").default_value(30),
+            ConfigFieldSchema::integer("connect_timeout_seconds").default_value(5),
+            ConfigFieldSchema::boolean("allow_private_networks").default_value(false),
+        ])
+    }
+
     fn build(
         &self,
         config: &PaymentProviderConfig,
     ) -> Result<Arc<dyn IPaymentProvider>, PaymentError> {
-        let options: AdyenOptions =
-            serde_json::from_value(config.settings.clone()).map_err(|error| {
-                PaymentError::config(
-                    PROVIDER,
-                    format!("invalid Adyen provider settings: {error}"),
-                )
-            })?;
+        let settings = self.assemble_settings(&config.settings)?;
+        let options: AdyenOptions = serde_json::from_value(settings).map_err(|error| {
+            PaymentError::config(
+                PROVIDER,
+                format!("invalid Adyen provider settings: {error}"),
+            )
+        })?;
         let provider = AdyenProvider::new(options);
         provider.validate()?;
         Ok(Arc::new(provider))
@@ -1305,5 +1328,123 @@ mod tests {
             .map(|_| ())
             .unwrap_err();
         assert_eq!(invalid.http_status(), 500);
+    }
+}
+
+#[cfg(test)]
+mod config_schema {
+    use super::*;
+    use serde_json::{json, Value};
+
+    fn fixture() -> Value {
+        json!({
+            "accounts": [{
+                "id": "acct",
+                "api_key": "API_KEY_FIXTURE",
+                "merchant_account": "MERCHANT_ACCOUNT",
+                "hmac_key": "HMAC_KEY_FIXTURE",
+                "client_key": "CLIENT_KEY_FIXTURE",
+                "live": false,
+                "live_url_prefix": "prefix"
+            }],
+            "default_account": "acct",
+            "test_api_base": crate::options::TEST_API_BASE,
+            "api_version": crate::options::DEFAULT_API_VERSION,
+            "timeout_seconds": 30,
+            "connect_timeout_seconds": 5,
+            "allow_private_networks": false
+        })
+    }
+
+    fn assert_covered(fixture: &Value, schema: &ConfigSchema, path: &str) {
+        let Some(object) = fixture.as_object() else {
+            return;
+        };
+        for (key, value) in object {
+            let field = schema
+                .field(key)
+                .unwrap_or_else(|| panic!("undeclared key {path}.{key}"));
+            let child_schema = ConfigSchema::new(field.fields.clone());
+            match value {
+                Value::Object(child) => assert_covered(
+                    &Value::Object(child.clone()),
+                    &child_schema,
+                    &format!("{path}.{key}"),
+                ),
+                Value::Array(items) => {
+                    for (index, item) in items.iter().enumerate() {
+                        assert_covered(item, &child_schema, &format!("{path}[{index}]"));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn schema_covers_every_fixture_key() {
+        assert_covered(&fixture(), &AdyenProviderBuilder.config_schema(), "");
+    }
+
+    #[test]
+    fn declared_defaults_match_serde_defaults() {
+        let schema = AdyenProviderBuilder.config_schema();
+        let default = AdyenOptions::default();
+        assert_eq!(
+            schema.field("test_api_base").unwrap().default,
+            Some(json!(default.test_api_base))
+        );
+        assert_eq!(
+            schema.field("api_version").unwrap().default,
+            Some(json!(default.api_version))
+        );
+        assert_eq!(
+            schema.field("timeout_seconds").unwrap().default,
+            Some(json!(default.timeout_seconds))
+        );
+        assert_eq!(
+            schema.field("connect_timeout_seconds").unwrap().default,
+            Some(json!(default.connect_timeout_seconds))
+        );
+        assert_eq!(
+            schema.field("allow_private_networks").unwrap().default,
+            Some(json!(default.allow_private_networks))
+        );
+        let account = schema.field("accounts").unwrap();
+        let account_id = account
+            .fields
+            .iter()
+            .find(|field| field.key == "id")
+            .unwrap();
+        assert_eq!(account_id.default, Some(json!("default")));
+        let live = account
+            .fields
+            .iter()
+            .find(|field| field.key == "live")
+            .unwrap();
+        assert_eq!(live.default, Some(json!(false)));
+    }
+
+    #[test]
+    fn assembled_fixture_deserializes_to_options() {
+        let assembled = AdyenProviderBuilder
+            .assemble_settings(&fixture())
+            .expect("assemble fixture settings");
+        let options: AdyenOptions = serde_json::from_value(assembled).expect("deserialize");
+        assert_eq!(options.timeout_seconds, 30);
+        assert_eq!(options.accounts.len(), 1);
+    }
+
+    #[test]
+    fn missing_required_field_reports_field_path() {
+        let error = AdyenProviderBuilder
+            .validate_settings(&json!({ "accounts": [{}] }))
+            .expect_err("missing api_key");
+        assert!(matches!(error, PaymentError::Config { .. }));
+        assert!(
+            error.to_string().contains("accounts[0].api_key"),
+            "{}",
+            error.to_string()
+        );
     }
 }

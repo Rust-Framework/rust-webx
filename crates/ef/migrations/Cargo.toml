@@ -1,0 +1,26 @@
+[package]
+name = "rust-webx-ef-migrations"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+documentation.workspace = true
+description = "Migration set registry and rust-ef migration directory writer shared by rust-webx rust-ef adapters"
+readme = "README.md"
+keywords = ["web", "orm", "migrations", "rust-ef"]
+categories = ["web-programming", "database"]
+
+[lib]
+name = "rust_webx_ef_migrations"
+
+[dependencies]
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

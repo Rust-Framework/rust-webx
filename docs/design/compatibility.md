@@ -1,6 +1,6 @@
 # 兼容性政策（SemVer、N-2 升级、锁步版本）
 
-> 当前发布 rust-webx 2.15.0；SemVer 门禁基线 v2.11.2。门禁在 `.github/workflows/ci.yml` 的
+> 当前发布 rust-webx 2.16.0；SemVer 门禁基线 v2.11.2。门禁在 `.github/workflows/ci.yml` 的
 > `semver`、`upgrade`、`lint`（内部版本钉）三个 job。
 
 ## 1. 三条承诺
@@ -42,7 +42,7 @@
 **2.9.4 是加性能力 + 安全硬化补丁**（见 §3 第 8 条）；**2.9.5 是加性补丁**（见 §3 第 9 条）；
 **2.10.0 是依赖对齐版本**（见 §3 第 10 条）；**2.11.0 是加性版本**（见 §3 第 11 条）；
 **2.11.1 是 Fuzz 加固补丁**（见 §3 第 12 条）；**2.11.2 是 Fuzz 幂等性与依赖安全补丁**
-（见 §3 第 13 条）。
+（见 §3 第 13 条）；**2.16.0（M1 契约层）是加性契约版本**（见 §3 第 14 条）；**同一 2.16.0 窗口合并 M2 配置与组合点、M3 适配器与持久化产品化、M4 能力端口与工具链的加性补全**（见 §3 第 15、16 条）。
 
 ## 2. 门禁
 
@@ -113,7 +113,7 @@ testing/upgrade-smoke/current/Cargo.toml  → rust-webx = { path = "../../../cra
 `Features (workspace --all-features)` 在 linux 上把整棵工作区的每个 target 用全特性跑一遍，
 两处互补而不是互相替代。
 
-## 3. 已知例外：幂等值类型的新增字段与 `#[non_exhaustive]`（配置 section / `IdempotentResponse`）、2.9.1 通知端口改名、`EmailMessage` 新字段、限流枚举新变体、2.9.3 行为变更
+## 3. 已知例外：幂等值类型的新增字段与 `#[non_exhaustive]`（配置 section / `IdempotentResponse`）、2.9.1 通知端口改名、`EmailMessage` 新字段、限流枚举新变体、2.9.3 行为变更、2.16.0 契约层新字段与错误信封省略
 
 `constructible_struct_adds_field`、`struct_marked_non_exhaustive` 与
 `enum_marked_non_exhaustive` 设为 `allow`，覆盖以下已文档化的 2.8.0 变更；第 7 条不靠 lint
@@ -246,6 +246,120 @@ testing/upgrade-smoke/current/Cargo.toml  → rust-webx = { path = "../../../cra
     `p256` 0.14 的传递依赖 `ecdsa` 锁文件推进到 0.17.1，覆盖 RUSTSEC-2026-0675。
     无公开 API 变更、无迁移。新增第二个 fuzz 崩溃种子。
 
+14. **2.16.0（M1 契约层）加性契约补全的登记**：`cargo-semver-checks` 对 v2.15.0 只报告
+    新增项，以下三处语义面按本节既有口径登记（`constructible_struct_adds_field` 的全局 allow
+    见根 `Cargo.toml`）：
+   - **公共 struct 加字段**：`PaymentEvent` 新增 `provider_refund_id` / `merchant_refund_id` /
+     `provider_dispute_id`（`#[serde(default, skip_serializing_if = "Option::is_none")]`）；
+     `UsageEvent` 新增 `capability` / `reservation_id` / `charge_id` / `meters`
+     （`#[serde(default)]`，`None` 与空 map 省略）。既有字段、JSON 既有键、`new()` 与 builder
+     全部不变；旧事件 JSON（无新字段）反序列化兼容；只破坏结构体字面量构造，文档化构造是
+     `PaymentEvent::new(..)` / `UsageEvent::new(..)` + `with_*`。字段语义见
+     [ai-contracts.md](ai-contracts.md)（`UsageEvent`）与 [payments.md](payments.md) §6.3.1
+     （`PaymentEvent` 事件引用）。
+   - **`OpenAiErrorBody.param` 缺省 wire 变化**：`param: None` 由 `"param": null` 改为省略
+     `param` 键（OpenAI 官方响应同样省略可选字段，OpenAI SDK 都按可选字段解析）。
+     `OpenAiErrorBody.kind` / `code` 由 `&'static str` 放宽为 `Cow<'static, str>`（只放宽，
+     静态字面量调用点无需修改）。`new()` / `with_path_prefix()` / `write()` / `matches()` /
+     `from_error()` / `from_status()` 签名与内置分类表不变；新增 `OpenAiError::custom`、
+     `IOpenAiErrorMapper`、`OpenAiErrorWriter::with_path_prefixes` / `with_mapper`（mapper 返回
+     `Some` 时优先于内置映射，返回 `None` 回落内置映射）。迁移：若有逐字节响应快照断言，改为
+     断言 `param` 键不存在。
+   - **`OpenAiErrorWriter` 保持 `UnwindSafe` / `RefUnwindSafe`**：`IOpenAiErrorMapper` 以
+     `UnwindSafe + RefUnwindSafe` 为 supertrait，新增 `mapper: Option<Arc<dyn IOpenAiErrorMapper>>`
+     字段不改变 writer 的 auto trait（无需 `AssertUnwindSafe` 兜底）；`new()` / builder /
+     `write()` 签名不变。
+   - **新增公开枚举**：`AiCapability` / `MeterUnit` 为 `#[non_exhaustive]`，下游 `match`
+     必须保留 `_` 分支；`Rounding` 为三态普通枚举（`#[default] Ceil` / `HalfUp` / `Floor`）。
+     `StaticCostTable::with_rounding` 未调用时保持历史逐桶 `ceil` 语义（`ModelPrice::cost_micros`）
+     字节级不变，只有显式 opt-in 才切换到聚合舍入（`ModelPrice::cost_micros_with`）。
+   - **纯加性（无例外）**：`ISecretWriter` 写端口、`FileSecretStore::read_only` +
+     `ISecretWriter` 实现、`SecretMaterial` / `SecretFile::{load_or_create, load_existing}`、
+     `AesGcmSecretProtector::from_key_dir`；`ISecretStore` 保持只读、签名未动，
+     `FileSecretStore::new(root)` 语义不变（仍可写）。`from_key_dir` 的自动生成只适用于单实例
+     首次引导，多实例须预置同一密钥环（见 [secrets-rotation.md](secrets-rotation.md) §2.4）。
+
+15. **2.16.0（M2 配置与组合点）加性契约补全的登记**：
+   - **AI 网关组合点（纯加性）**：`GatewayPrincipal` / `IGatewayPrincipalResolver` /
+     `IdentityPrincipalResolver`（`rust-webx-ai`）；`IApiKeyClaimsPolicy` /
+     `DefaultApiKeyClaimsPolicy` / `StoreApiKeyValidator::with_claims_policy`；
+     `OpenAiWireOptions` / `AiGatewayOptions`；`AiGatewayOptionsHostBuilderExt::add_ai_gateway_with`
+     （独立加性扩展 trait；`AiGatewayHostBuilderExt` 维持 2.15 表面，只含 `add_ai_gateway`）；
+     `OpenAiSseEncoder::with_options`。`add_ai_gateway(executor)` 与 `AiGatewayOptions::default()`
+     逐帧等价 2.16，默认 claims 投影逐字段等于 2.16；`#[fromclaim]` 字段仍为 `IdentityUser`
+     （没有新路由、没有第二路由器）。`GatewayPrincipal::require_tenant()` 与 resolver 投影失败
+     使用既有框架错误模型 `webx::Error`（缺租户 → `Error::forbidden`，403），不新增
+     `GatewayError` 变体。规则详见 [ai-contracts.md](ai-contracts.md) §5。
+   - **支付配置 schema（纯加性）**：`ConfigFieldKind` / `ConfigSecretClass` / `ConfigFieldSchema` /
+     `ConfigSchema`（`rust-webx-pay`）；`IPaymentProviderBuilder` 新增带默认实现的方法
+     `config_schema`（默认空 schema，既有自定义 builder 零改动）/ `validate_settings` /
+     `assemble_settings` / `validate_constraints`；`PaymentProviderBuilders::{schema,
+     validate_settings, assemble_settings}`。6 家适配器 `build()` 改为先按 schema 补默认值再反序列化
+     （默认值与 serde 默认一致，行为不变）；未知键保留、`null` 等同缺失；错误只含字段路径、不回显值；
+     schema 不含 label/help/文案。详见 [payments.md](payments.md) §6.4.2。
+   - **支付健康探测端口（纯加性）**：`IPaymentProviderHealthProbe`、`ProviderHealth`、
+     `Payments::provider_health`；`IPaymentProvider::health_probe()` 默认返回 `None`（既有实现者零
+     改动）。`None` = 显式不支持（2.17：Stripe / PayPal 支持；alipay / wechatpay / adyen / square
+     显式不支持）。`validate()` 仍绝不联网。详见 [payments.md](payments.md) §6.8。
+   - **支付缓存失效受控入口（纯加性，含一处修正）**：`PaymentConfigChange`、
+     `IPaymentInvalidationObserver`、`InvalidationReport`、`Payments::apply_config_change`、
+     `Payments::with_invalidation_observer`；`invalidate` / `invalidate_provider` / `clear` 签名不变
+     并委托新入口。修正：`invalidate_provider` 现在会对每个被驱逐 scope 调用
+     `IPaymentServiceFactory::invalidate`（2.16 不调用），自持缓存的工厂按 scope 收到通知；该修正
+     只影响工厂的通知次数，不影响缓存命中语义。详见
+     [payment-runtime-factory.md](payment-runtime-factory.md) §10。
+
+16. **2.16.0（M3 适配器与持久化产品化 / M4 能力端口与工具链）加性补全的登记**：
+   - **rust-ef 适配器家族进入发布线（纯加性）**：`rust-webx-ef-migrations`（`SqlDialect` /
+     `SqlScript::{shared, per_dialect, for_dialect}` / `SqlMigration { id, description, up, down }` /
+     `MigrationError` / `MigrationSet::{new, push, with, ids, len, is_empty, get, write_to(root, dialect)}`，
+     `write_to` 按方言物化脚本）；
+     `rust-webx-idempotency-ef`、`rust-webx-auth-ef`、`rust-webx-pay-ef`、`rust-webx-outbox-ef`、
+     `rust-webx-readiness-ef` 由未发布参考适配器转为发布成员（包名、lib 名、表名不变：
+     `webx_outbox` / `webx_inbox` / `webx_idempotency` / `auth_refresh_tokens` / `auth_sessions` /
+     `payment_webhook_inbox`）；新增 `rust-webx-ai-quota-ef`（`EfQuotaStore` / `EfQuotaOptions` /
+     `MIGRATIONS`，表 `ai_quota_counters` / `ai_quota_leases`）。每家 crate 暴露
+     `pub const MIGRATIONS: &[SqlMigration]`（id：`0001_outbox_init`、`0010_idempotency_init`、
+     `0020_auth_init`、`0030_pay_webhook_inbox_init`、`0040_ai_quota_init`）。详见
+     [ef-adapters.md](ef-adapters.md)。
+   - **rust-ef 迁移 CLI/库（新增 crate）**：`rust-webx-ef-migrate`（lib `rust_webx_ef_migrate`，
+     bin `webx-ef-migrate`）：`MigrateRequest` / `MigrateReport` / `MigrateError` / `run`；
+     `--check` 优先、`--apply` 受 check 门控；退出码 0 / 1 / 2；`--format json` 单对象输出。
+     依赖 rust-ef 2.14.0 迁移 API。详见 [ef-migrate.md](ef-migrate.md)。
+   - **AI 配额租约（纯加性）**：`IQuotaStore::reserve_idempotent(request, idempotency_key)` 为带
+     默认实现的加性方法（未覆写时 fail-closed `QuotaError::Unavailable` 503；`MemoryQuotaStore` /
+     `EfQuotaStore` 覆写；空 key 返回 `QuotaError::Invalid` 400），`ReserveRequest` 保持 2.15
+     形态（字段与 `new` / builder 不变，可继续字面量构造；无幂等键字段/builder 残留）；
+     `IAsyncQuotaPolicy`（`async fn limits_for(&self, &QuotaKey) -> Result<QuotaLimits, QuotaError>`）、
+     `CachedQuotaPolicy`（`new` / `refresh` / `cached` / `invalidate` / `invalidate_all`）、
+     `DEFAULT_LEASE_TTL` 重导出。`IQuotaPolicy` / `IQuotaStore` 既有方法签名不变。详见
+     [ai-contracts.md](ai-contracts.md) §6。
+   - **AI 非 chat 能力端口（纯加性）**：`IEmbeddingService` / `IFimService` / `IMediaService` /
+     `IBalanceProbe` 及各自请求/响应类型（私有字段 + builder）；`CapabilitySet` /
+     `ICapabilityProfile` / `CAPABILITY_PORTS` / `AiServiceRegistry`；`AiCapability` 增
+     `ALL`、`bit`、`from_bit`。**`GatewayError` 不新增变体**：未注册服务 = 注册表 `None`（fail-closed），
+     错误信封复用既有 `NoProvider` 与 `Provider(InvalidRequest | Unsupported)`。详见
+     [ai-contracts.md](ai-contracts.md) §7。
+   - **支付对账端口与三态结算模型（纯加性）**：`SettlementKind`、`SettlementStatus`
+     （`Pending` / `Settled` / `Failed` 三态）、`SettlementRecord`（私有字段 + builder）、
+     `SettlementRecordBuilder`、`SettlementQuery`、`SettlementBatch`、`ISettlementSource`、
+     `ReconcileOptions`、`MatchVerdict`、`SettlementDiffField`、`SettlementDiff`、
+     `ReconciliationItem`、`ReconciliationReport`、`reconcile`。既有事件/状态枚举与
+     `IPaymentProvider` 不变；2.16 不提供渠道适配器实现。详见 [payments.md](payments.md) §6.9。
+   - **对象存储可选能力（纯加性，默认实现）**：`ListPage`；`IObjectStore::presign_get`（默认 `None`）、
+     `IObjectStore::list_prefix`（默认 501 `not_implemented`，fail-closed）；`UploadId::{new, as_str}`。
+     既有实现者零改动。新增 crate `rust-webx-storage-s3`（`S3Options` / `S3ObjectStore` /
+     `S3Transport` / `S3Clock` / `SystemClock`）。详见 [storage-s3.md](storage-s3.md)。
+   - **`rust-webx-build` exclude 过滤（纯加性）**：`Builder::exclude(pattern: impl Into<String>) -> Self`
+     （可多次累积；`*` 不跨 `/`、`**` 任意深度、`?` 单字符；`\` 与前导 `/` 归一）；未调用
+     `exclude` 时生成结果字节级不变；`embed_assets(dir)` 签名不变。
+
+**2.16.0 对 v2.15.0 的 `cargo-semver-checks` 实测**（cargo-semver-checks 0.51.0，`--baseline-rev v2.15.0`）：
+30 个既有库 crate `no semver update required`（0 failure）；`rust-webx-macros` 无库目标（proc-macro）
+跳过；9 个新发布 crate（`ef-migrations` / `ef-migrate` / `outbox-ef` / `readiness-ef` /
+`idempotency-ef` / `auth-ef` / `pay-ef` / `ai-quota-ef` / `storage-s3`）在 v2.15.0 无发布基线。
+无失败项、无例外登记；`rust-webx-ai` 与 `rust-webx-ai-gateway` 各 199 项检查全部通过。
+
 ## 4. 边界约定：rust-ef 错误映射
 
 `rust-ef` 是 Web 无关的 ORM：2.6 起它不再提供 `webx` feature，也不依赖 `rust-webx`。
@@ -267,11 +381,11 @@ let blogs = ctx.set::<Blog>().query().to_list().await?;
 | 需求 | 依赖 |
 |---|---|
 | 持久层错误 → `AppError` | 不需要额外 crate；用 `rust-ef` 的 `From<EFError> for AppError`（2.9.1 起） |
-| 持久化 `Idempotency-Key` store | 框架端口 `IIdempotencyStore`；持久化实现由下游提供，参考适配器 `examples/adapters/idempotency/ef`（非发布，可复制） |
+| 持久化 `Idempotency-Key` store | 框架端口 `IIdempotencyStore`；持久化实现由下游提供，2.16.0 起官方实现为发布 crate `rust-webx-idempotency-ef`（`crates/ef/idempotency`） |
 
-配对发布：2.9.1 时是 **rust-ef 2.9.1 → rust-webx 2.9.1**（历史顺序）；当前 2.15.0 按
+配对发布：2.9.1 时是 **rust-ef 2.9.1 → rust-webx 2.9.1**（历史顺序）；当前 2.16.0 按
 `rust-ef` 2.14 配对验证（发布顺序为
-**rust-ef 2.14 → rust-webx 2.15.0**）。workspace 依赖写
+**rust-ef 2.14 → rust-webx 2.16.0**）。workspace 依赖写
 `rust-ef = "2.13"`（semver 范围，已含 2.13.x / 2.14.x，本版按 2.14.0 验证），不收紧为精确 pin——
 否则在 ORM 发布前 `Cargo.lock` 不可解析。
 
@@ -322,8 +436,8 @@ host 写入日志。新增 rust-ef 变体走同一隐藏 500 分支，升级依�
 
 ### 配对验证（pairing verified）的证据边界
 
-发布顺序：2.9.1 时为 **rust-ef 2.9.1 → rust-webx 2.9.1**；当前 2.15.0 为
-**rust-ef 2.14 → rust-webx 2.15.0**（见上）。发布前用本地 rust-ef
+发布顺序：2.9.1 时为 **rust-ef 2.9.1 → rust-webx 2.9.1**；当前 2.16.0 为
+**rust-ef 2.14 → rust-webx 2.16.0**（见上）。发布前用本地 rust-ef
 checkout 做编译级配对验证：
 
 ```bash
@@ -407,7 +521,7 @@ rust-ef 发布后、给 rust-webx 打 tag 前，执行 `cargo update -p rust-ef 
   2.9.4 的 `extra` 保留 claim 剥离、多 issuer 启动收紧、JWKS 重复 `kid` 拒绝（§3 第 8 条）
 □ 启动校验只对不可工作配置硬失败：2.9.2 可运行的 clamp 数值（`max_len`/`read_count`/`block_ms`/
   `claim_idle_ms`/`max_deliveries = 0`）保持可用（仅 warn），`dead_letter_stream == stream` 仅 warn
-□ 配对 ORM 已先行发布（rust-ef x.y.z → rust-webx x.y.z；当前 rust-ef 2.14 → rust-webx 2.15.0；`rust-ef = "2.13"` 范围覆盖 2.13.x / 2.14.x，不收紧为精确 pin）
+□ 配对 ORM 已先行发布（rust-ef x.y.z → rust-webx x.y.z；当前 rust-ef 2.14 → rust-webx 2.16.0；`rust-ef = "2.13"` 范围覆盖 2.13.x / 2.14.x，不收紧为精确 pin）
 □ 配对验证已跑：`RUST_EF_PATH=… bash scripts/check-pairing-rust-ef.sh`（或 CI `pairing` job）通过，证据边界见 §4
 □ semver-checks 对上一发布通过（例外仅 §3）
 □ N-2 冒烟通过（testing/upgrade-smoke；2.12.x 的 N-2 = rust-webx 2.10.0）

@@ -8,12 +8,17 @@
 //! * [`EnvSecretStore`] reads the environment (container secrets, local dev);
 //! * [`FileSecretStore`] reads one file per secret under a directory (Docker /
 //!   Kubernetes secret mounts), rejecting traversal, symlinks, empty files and
-//!   group/world-readable files on Unix;
+//!   group/world-readable files on Unix; its [`ISecretWriter`] implementation
+//!   writes atomically (exclusive create / temp file + fsync + rename);
 //! * [`ChainSecretStore`] tries several stores in order.
 //!
 //! [`SecretValue`] is not `Debug`-printable (the redacted form is used instead)
 //! and zeroizes its buffer on drop. Production envelope encryption / KMS and key
 //! rotation implement [`ISecretStore`] without changing callers.
+//!
+//! [`SecretFile`] bootstraps a raw key-material file: load an existing `0600`
+//! file, or generate a CSPRNG key on first boot; [`SecretMaterial`] wraps that
+//! material with the same redacted/zeroized discipline as [`SecretValue`].
 //!
 //! ```ignore
 //! let secret = store.get("OPENAI_API_KEY").await?;
@@ -22,10 +27,12 @@
 
 use async_trait::async_trait;
 use std::fmt;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use thiserror::Error;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Secret lookup failure. Details stay server-side (they may contain paths).
 ///
@@ -140,6 +147,224 @@ impl From<&str> for SecretValue {
     }
 }
 
+/// Bootstrap-derived key material: redacted in `Debug`, zeroized on drop, and
+/// deliberately not `Clone` (cloning a secret multiplies the buffers that must
+/// be wiped).
+///
+/// Share it through an `Arc` when several callers need the same material; hand
+/// the raw buffer to a consumer via [`Self::into_zeroizing`] only at the point
+/// of use.
+pub struct SecretMaterial(Zeroizing<Vec<u8>>);
+
+impl SecretMaterial {
+    /// Borrow the raw material; use it at the call site, never log it.
+    pub fn expose(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// Consume the wrapper and hand out the zeroizing buffer to the caller.
+    pub fn into_zeroizing(self) -> Zeroizing<Vec<u8>> {
+        self.0
+    }
+}
+
+impl fmt::Debug for SecretMaterial {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SecretMaterial(<redacted>)")
+    }
+}
+
+/// Bootstrap a raw key-material file: load an existing `0600` file, or generate
+/// a fresh CSPRNG key and persist it atomically on first boot.
+///
+/// An existing file that is a symlink, loose-permissioned, or the wrong length
+/// is rejected and **never overwritten**. The failure detail carries the path
+/// and the system error only — never the material.
+pub struct SecretFile;
+
+impl SecretFile {
+    /// Minimum accepted material length: below this the key is too short to be
+    /// a bootstrap key (defends against a misconfigured short secret).
+    pub const MIN_LEN: usize = 16;
+
+    /// Load `path`, generating a fresh `expected_len`-byte CSPRNG key and
+    /// persisting it atomically when the file is absent.
+    ///
+    /// The existing file must be a regular file (not a symlink), have Unix
+    /// permissions `0600`, and be exactly `expected_len` bytes; a loose-perms,
+    /// truncated, empty or symlinked existing file is rejected with
+    /// `Unavailable` and is never overwritten. A missing parent directory is
+    /// created `0700`. `expected_len` below [`Self::MIN_LEN`] is rejected.
+    ///
+    /// Concurrent bootstraps: if another process creates the file first, the
+    /// loser reads it back and validates it instead of retrying the write.
+    pub fn load_or_create(path: &Path, expected_len: usize) -> Result<SecretMaterial, SecretError> {
+        if expected_len < Self::MIN_LEN {
+            return Err(bootstrap_error(
+                path,
+                format!(
+                    "key material length must be at least {} bytes",
+                    Self::MIN_LEN
+                ),
+            ));
+        }
+        ensure_parent_dir(path)?;
+        match Self::load_existing(path, expected_len) {
+            Ok(material) => Ok(material),
+            Err(SecretError::NotFound(_)) => generate_and_persist(path, expected_len),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Read-only load of an existing key file.
+    ///
+    /// Missing file → `NotFound`; present-but-invalid (symlink, loose perms,
+    /// wrong length) → `Unavailable`, and the file is never modified.
+    pub fn load_existing(path: &Path, expected_len: usize) -> Result<SecretMaterial, SecretError> {
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(SecretError::NotFound(path.display().to_string()));
+            }
+            Err(error) => return Err(bootstrap_error(path, format!("cannot stat: {error}"))),
+        };
+        if meta.file_type().is_symlink() {
+            return Err(bootstrap_error(path, "key file must not be a symlink"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o077 != 0 {
+                return Err(bootstrap_error(path, "key file permissions must be 0600"));
+            }
+        }
+
+        // Open race-free: O_NOFOLLOW on Unix; the opened handle is fstat-checked
+        // below, so a swap after metadata cannot escape the permission check.
+        #[cfg(unix)]
+        let open_result = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(path)
+        };
+        #[cfg(not(unix))]
+        let open_result = std::fs::File::open(path);
+
+        let mut file =
+            open_result.map_err(|error| bootstrap_error(path, format!("cannot open: {error}")))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            match file.metadata() {
+                Ok(meta) if meta.permissions().mode() & 0o077 != 0 => {
+                    return Err(bootstrap_error(path, "key file permissions must be 0600"));
+                }
+                Err(error) => return Err(bootstrap_error(path, format!("cannot stat: {error}"))),
+                _ => {}
+            }
+        }
+
+        let mut raw = Vec::new();
+        file.read_to_end(&mut raw)
+            .map_err(|error| bootstrap_error(path, format!("cannot read: {error}")))?;
+        if raw.len() != expected_len {
+            raw.zeroize();
+            return Err(bootstrap_error(
+                path,
+                format!("key file is {} bytes, expected {expected_len}", raw.len()),
+            ));
+        }
+        Ok(SecretMaterial(Zeroizing::new(raw)))
+    }
+}
+
+/// Generate CSPRNG material and persist it exclusively; on a concurrent-create
+/// race, read the existing file back instead of overwriting it.
+fn generate_and_persist(path: &Path, expected_len: usize) -> Result<SecretMaterial, SecretError> {
+    // Hold the material in a zeroizing buffer from the start: every failure
+    // path drops it wiped, and the success path hands the buffer over without a
+    // second copy.
+    let mut buf: Zeroizing<Vec<u8>> = Zeroizing::new(vec![0u8; expected_len]);
+    getrandom::fill(&mut buf[..])
+        .map_err(|error| bootstrap_error(path, format!("CSPRNG failed: {error}")))?;
+
+    match write_material_file(path, &buf[..]) {
+        Ok(()) => Ok(SecretMaterial(buf)),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            SecretFile::load_existing(path, expected_len)
+        }
+        Err(error) => Err(bootstrap_error(path, format!("cannot write: {error}"))),
+    }
+}
+
+/// Create the key file with `O_CREAT|O_EXCL` (Unix) / `create_new` (Windows),
+/// mode `0600`, fsynced before returning.
+fn write_material_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+/// Recursively create `dir` with mode `0700` at creation time on Unix (no
+/// umask window between mkdir and chmod); platforms without Unix mode bits
+/// keep the default directory permissions.
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)
+}
+
+/// Create `path`'s parent directory `0700` if it is missing.
+fn ensure_parent_dir(path: &Path) -> Result<(), SecretError> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    if parent.as_os_str().is_empty() {
+        return Ok(());
+    }
+    match std::fs::metadata(parent) {
+        Ok(meta) if meta.is_dir() => Ok(()),
+        Ok(_) => Err(bootstrap_error(path, "parent is not a directory")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            create_private_dir(parent)
+                .map_err(|error| bootstrap_error(path, format!("cannot create parent: {error}")))?;
+            Ok(())
+        }
+        Err(error) => Err(bootstrap_error(
+            path,
+            format!("cannot stat parent: {error}"),
+        )),
+    }
+}
+
+/// Bootstrap failure carrying the file path as the diagnostic name.
+fn bootstrap_error(path: &Path, detail: impl Into<String>) -> SecretError {
+    SecretError::Unavailable {
+        name: path.display().to_string(),
+        detail: detail.into(),
+    }
+}
+
 /// A reference to a secret by name (and optional version).
 ///
 /// Store this in provider configuration instead of the plaintext; rotating the
@@ -186,6 +411,29 @@ pub trait ISecretStore: Send + Sync {
     async fn get(&self, name: &str) -> Result<SecretValue, SecretError>;
 }
 
+/// Secret write port, kept separate from the read-only [`ISecretStore`] (ISP):
+/// KMS/Vault adapters that expose reads need not implement writes, and a
+/// read-only store can be handed out without a write capability.
+///
+/// Implementations must write atomically, never follow a symlink, and keep any
+/// secret value out of error details.
+#[async_trait]
+pub trait ISecretWriter: Send + Sync {
+    /// Atomically write `value` only when `name` is absent.
+    ///
+    /// Returns `Ok(true)` when this call created the secret, `Ok(false)` when
+    /// it already existed and was left untouched. Under concurrency only one
+    /// caller reports `true`; the losing call leaves the existing value alone.
+    async fn put_if_absent(&self, name: &str, value: SecretValue) -> Result<bool, SecretError>;
+
+    /// Atomically replace `name`'s value (temp file + fsync + rename); symlinks
+    /// are never followed and a loose-permissioned target is refused.
+    async fn replace(&self, name: &str, value: SecretValue) -> Result<(), SecretError>;
+
+    /// Delete `name`; a missing target returns `Ok(())` (idempotent).
+    async fn delete(&self, name: &str) -> Result<(), SecretError>;
+}
+
 /// Read secrets from environment variables.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct EnvSecretStore;
@@ -218,9 +466,14 @@ impl ISecretStore for EnvSecretStore {
 /// A trailing `\r`/`\n` from `echo`/mounted files is stripped; the rest of the
 /// content is used verbatim. On Unix the file must not be group/world readable
 /// (`0600`), which mirrors the JWT secret-file rule.
+///
+/// A store built with [`FileSecretStore::read_only`] refuses every write; the
+/// default [`FileSecretStore::new`] remains writable and implements
+/// [`ISecretWriter`].
 #[derive(Debug, Clone)]
 pub struct FileSecretStore {
     root: PathBuf,
+    read_only: bool,
 }
 
 /// Whether an open error means "path is a symlink". On Unix, `O_NOFOLLOW`
@@ -236,9 +489,23 @@ fn is_symlink_error(_error: &std::io::Error) -> bool {
 }
 
 impl FileSecretStore {
-    /// Read secrets beneath `root`.
+    /// Read and write secrets beneath `root`.
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            read_only: false,
+        }
+    }
+
+    /// Read-only store beneath `root`: every [`ISecretWriter`] method fails with
+    /// `Unavailable("store is read-only")`. Reads behave exactly like [`new`].
+    ///
+    /// [`new`]: Self::new
+    pub fn read_only(root: impl Into<PathBuf>) -> Self {
+        Self {
+            root: root.into(),
+            read_only: true,
+        }
     }
 
     /// The directory this store reads from.
@@ -260,6 +527,131 @@ impl FileSecretStore {
             });
         }
         Ok(self.root.join(name))
+    }
+
+    /// Refuse writes on a read-only store.
+    fn guard_writable(&self, name: &str) -> Result<(), SecretError> {
+        if self.read_only {
+            return Err(SecretError::Unavailable {
+                name: name.to_string(),
+                detail: "store is read-only".to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Ensure the root directory exists, `0700` on Unix.
+    fn ensure_root_dir(&self) -> Result<(), SecretError> {
+        match std::fs::metadata(&self.root) {
+            Ok(meta) if meta.is_dir() => Ok(()),
+            Ok(_) => Err(SecretError::Unavailable {
+                name: "root".to_string(),
+                detail: "secret root is not a directory".to_string(),
+            }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                create_private_dir(&self.root).map_err(|error| SecretError::Unavailable {
+                    name: "root".to_string(),
+                    detail: format!("cannot create secret root: {error}"),
+                })?;
+                Ok(())
+            }
+            Err(error) => Err(SecretError::Unavailable {
+                name: "root".to_string(),
+                detail: format!("cannot stat secret root: {error}"),
+            }),
+        }
+    }
+
+    /// Refuse to touch an existing target that is a symlink or loose-perms; a
+    /// missing file is left to the caller's exclusive-create path.
+    fn reject_existing_target(&self, name: &str, path: &Path) -> Result<(), SecretError> {
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                return Err(SecretError::Unavailable {
+                    name: name.to_string(),
+                    detail: format!("cannot stat {}: {error}", path.display()),
+                });
+            }
+        };
+        if meta.file_type().is_symlink() {
+            return Err(SecretError::Unavailable {
+                name: name.to_string(),
+                detail: "secret file must not be a symlink".to_string(),
+            });
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o077 != 0 {
+                return Err(SecretError::Unavailable {
+                    name: name.to_string(),
+                    detail: "secret file permissions must be 0600".to_string(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Unique temp-file name inside the root (same directory, so the rename
+    /// stays atomic). The name is built from the already-validated secret name.
+    fn temp_path(&self, name: &str) -> PathBuf {
+        static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        self.root
+            .join(format!("{name}.tmp-{}-{seq}", std::process::id()))
+    }
+
+    /// Write an exclusive temp file `0600`, fsynced before rename.
+    fn write_temp_atomic(&self, temp: &Path, bytes: &[u8]) -> Result<(), SecretError> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(temp)
+            .map_err(|error| self.write_error("temp", temp, error))?;
+        file.write_all(bytes)
+            .map_err(|error| self.write_error("temp", temp, error))?;
+        file.sync_all()
+            .map_err(|error| self.write_error("temp", temp, error))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(temp, std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
+    }
+
+    /// Fsync the containing directory so the rename persists; a no-op on
+    /// platforms where directory fsync is not supported.
+    fn fsync_dir(&self) -> Result<(), SecretError> {
+        #[cfg(unix)]
+        {
+            let dir =
+                std::fs::File::open(&self.root).map_err(|error| SecretError::Unavailable {
+                    name: "root".to_string(),
+                    detail: format!("cannot open secret root: {error}"),
+                })?;
+            dir.sync_all().map_err(|error| SecretError::Unavailable {
+                name: "root".to_string(),
+                detail: format!("cannot sync secret root: {error}"),
+            })?;
+        }
+        #[cfg(not(unix))]
+        let _ = ();
+        Ok(())
+    }
+
+    fn write_error(&self, what: &str, path: &Path, error: std::io::Error) -> SecretError {
+        SecretError::Unavailable {
+            name: what.to_string(),
+            detail: format!("cannot write {}: {error}", path.display()),
+        }
     }
 }
 
@@ -343,7 +735,6 @@ impl ISecretStore for FileSecretStore {
             }
         }
 
-        use std::io::Read;
         let mut file = file;
         let mut raw = Vec::new();
         file.read_to_end(&mut raw)
@@ -359,6 +750,98 @@ impl ISecretStore for FileSecretStore {
         let value = String::from_utf8(raw)
             .map_err(|_| unavailable("secret file is not valid UTF-8".into()))?;
         Ok(SecretValue::new(value))
+    }
+}
+
+#[async_trait]
+impl ISecretWriter for FileSecretStore {
+    async fn put_if_absent(&self, name: &str, value: SecretValue) -> Result<bool, SecretError> {
+        self.guard_writable(name)?;
+        let path = self.path_for(name)?;
+        self.ensure_root_dir()?;
+
+        // An existing target: report it unchanged. A symlink or loose-perms
+        // target fails closed instead of being left in a state the reader
+        // rejects; this check also covers the concurrent-create race below.
+        if path.exists() {
+            self.reject_existing_target(name, &path)?;
+            return Ok(false);
+        }
+
+        let bytes = value.expose().as_bytes();
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let open_result = options.open(&path);
+        match open_result {
+            Ok(mut file) => {
+                file.write_all(bytes)
+                    .map_err(|error| self.write_error(name, &path, error))?;
+                file.sync_all()
+                    .map_err(|error| self.write_error(name, &path, error))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+                }
+                Ok(true)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                self.reject_existing_target(name, &path)?;
+                Ok(false)
+            }
+            Err(error) => Err(self.write_error(name, &path, error)),
+        }
+    }
+
+    async fn replace(&self, name: &str, value: SecretValue) -> Result<(), SecretError> {
+        self.guard_writable(name)?;
+        let path = self.path_for(name)?;
+        self.ensure_root_dir()?;
+
+        // Refuse to replace a symlink or a loose-permissioned file; the target
+        // is inspected before the atomic rename so the TOCTOU window stays narrow.
+        self.reject_existing_target(name, &path)?;
+
+        let bytes = value.expose().as_bytes();
+        let temp = self.temp_path(name);
+        self.write_temp_atomic(&temp, bytes)?;
+        if let Err(error) = std::fs::rename(&temp, &path) {
+            let _ = std::fs::remove_file(&temp);
+            return Err(self.write_error(name, &path, error));
+        }
+        self.fsync_dir()?;
+        Ok(())
+    }
+
+    async fn delete(&self, name: &str) -> Result<(), SecretError> {
+        self.guard_writable(name)?;
+        let path = self.path_for(name)?;
+        match std::fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                return Err(SecretError::Unavailable {
+                    name: name.to_string(),
+                    detail: format!("cannot stat {}: {error}", path.display()),
+                });
+            }
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(SecretError::Unavailable {
+                    name: name.to_string(),
+                    detail: "secret file must not be a symlink".to_string(),
+                });
+            }
+            Ok(_) => {}
+        }
+        std::fs::remove_file(&path).map_err(|error| SecretError::Unavailable {
+            name: name.to_string(),
+            detail: format!("cannot delete {}: {error}", path.display()),
+        })?;
+        Ok(())
     }
 }
 
@@ -657,5 +1140,286 @@ mod tests {
             chain.get("x").await,
             Err(SecretError::Unavailable { .. })
         ));
+    }
+
+    // ---- S3: write port + bootstrap primitives ----
+
+    #[tokio::test]
+    async fn put_if_absent_creates_then_reports_existing() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = FileSecretStore::new(dir.path());
+
+        let created = store
+            .put_if_absent("api.key", SecretValue::new("first"))
+            .await
+            .expect("create");
+        assert!(created, "first call creates the secret");
+
+        let again = store
+            .put_if_absent("api.key", SecretValue::new("second"))
+            .await
+            .expect("recheck");
+        assert!(!again, "existing secret is left untouched");
+        assert_eq!(store.get("api.key").await.expect("read").expose(), "first");
+    }
+
+    #[tokio::test]
+    async fn concurrent_put_if_absent_only_one_wins() {
+        use futures_util::future::join_all;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = Arc::new(FileSecretStore::new(dir.path()));
+        let tasks: Vec<_> = (0..16)
+            .map(|_| {
+                let store = store.clone();
+                async move {
+                    store
+                        .put_if_absent("race.key", SecretValue::new("winner"))
+                        .await
+                        .expect("race put")
+                }
+            })
+            .collect();
+
+        let results = join_all(tasks).await;
+        let winners = results.iter().filter(|&&created| created).count();
+        assert_eq!(winners, 1, "exactly one concurrent caller reports true");
+        assert_eq!(
+            store.get("race.key").await.expect("read").expose(),
+            "winner"
+        );
+    }
+
+    #[tokio::test]
+    async fn replace_writes_atomically_and_keeps_0600() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = FileSecretStore::new(dir.path());
+        store
+            .put_if_absent("api.key", SecretValue::new("v1"))
+            .await
+            .expect("seed");
+        store
+            .replace("api.key", SecretValue::new("v2"))
+            .await
+            .expect("replace");
+
+        assert_eq!(store.get("api.key").await.expect("read").expose(), "v2");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.path().join("api.key"))
+                .expect("stat")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn replace_rejects_world_readable_target_without_overwriting() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("loose");
+        std::fs::write(&path, "original").expect("seed loose file");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod 0644");
+
+        let store = FileSecretStore::new(dir.path());
+        let result = store.replace("loose", SecretValue::new("tampered")).await;
+        assert!(matches!(result, Err(SecretError::Unavailable { .. })));
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read back"),
+            "original"
+        );
+    }
+
+    #[tokio::test]
+    async fn writer_rejects_symlink_targets_on_all_platforms() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let outside = dir.path().join("outside.txt");
+        std::fs::write(&outside, "external").expect("write outside file");
+
+        let link = dir.path().join("linked");
+        #[cfg(unix)]
+        let created = std::os::unix::fs::symlink(&outside, &link);
+        #[cfg(windows)]
+        let created = std::os::windows::fs::symlink_file(&outside, &link);
+        // Symlink creation needs extra privileges on some hosts; skip rather
+        // than false-fail when the OS refuses.
+        if created.is_err() {
+            return;
+        }
+
+        let store = FileSecretStore::new(dir.path());
+        assert!(matches!(
+            store.replace("linked", SecretValue::new("x")).await,
+            Err(SecretError::Unavailable { .. })
+        ));
+        assert!(matches!(
+            store.put_if_absent("linked", SecretValue::new("x")).await,
+            Err(SecretError::Unavailable { .. })
+        ));
+        assert!(matches!(
+            store.delete("linked").await,
+            Err(SecretError::Unavailable { .. })
+        ));
+        assert_eq!(
+            std::fs::read_to_string(&outside).expect("outside intact"),
+            "external"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_only_store_refuses_every_write() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(dir.path().join("existing"), "mounted").expect("seed");
+        let store = FileSecretStore::read_only(dir.path());
+
+        for result in [
+            store
+                .put_if_absent("new", SecretValue::new("x"))
+                .await
+                .map(|_| ()),
+            store.replace("existing", SecretValue::new("x")).await,
+            store.delete("existing").await,
+        ] {
+            match result {
+                Err(SecretError::Unavailable { detail, .. }) => {
+                    assert_eq!(detail, "store is read-only");
+                }
+                other => panic!("read-only write must fail closed, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            store.get("existing").await.expect("read").expose(),
+            "mounted"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_is_idempotent() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = FileSecretStore::new(dir.path());
+        store
+            .put_if_absent("gone", SecretValue::new("x"))
+            .await
+            .expect("seed");
+        store.delete("gone").await.expect("delete");
+        store
+            .delete("gone")
+            .await
+            .expect("second delete is a no-op");
+        assert!(matches!(
+            store.get("gone").await,
+            Err(SecretError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn secret_file_generates_then_reloads_consistently() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("ring.key");
+
+        let first = SecretFile::load_or_create(&path, 32).expect("bootstrap");
+        let bytes = first.expose().to_vec();
+        assert_eq!(bytes.len(), 32);
+
+        let second = SecretFile::load_or_create(&path, 32).expect("reload");
+        assert_eq!(second.expose(), bytes);
+
+        let third = SecretFile::load_existing(&path, 32).expect("load existing");
+        assert_eq!(third.expose(), bytes);
+    }
+
+    #[test]
+    fn secret_file_rejects_short_configured_length() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("short.key");
+        assert!(matches!(
+            SecretFile::load_or_create(&path, SecretFile::MIN_LEN - 1),
+            Err(SecretError::Unavailable { .. })
+        ));
+    }
+
+    #[test]
+    fn secret_file_rejects_empty_or_truncated_existing_without_overwriting() {
+        let dir = tempfile::tempdir().expect("temp dir");
+
+        let empty = dir.path().join("empty.key");
+        std::fs::write(&empty, [] as [u8; 0]).expect("empty file");
+        assert!(matches!(
+            SecretFile::load_existing(&empty, 32),
+            Err(SecretError::Unavailable { .. })
+        ));
+
+        let short = dir.path().join("truncated.key");
+        std::fs::write(&short, vec![7u8; 16]).expect("truncated file");
+        assert!(matches!(
+            SecretFile::load_existing(&short, 32),
+            Err(SecretError::Unavailable { .. })
+        ));
+        // load_or_create must not regenerate over an invalid present file.
+        assert!(matches!(
+            SecretFile::load_or_create(&short, 32),
+            Err(SecretError::Unavailable { .. })
+        ));
+        assert_eq!(std::fs::read(&short).expect("read back").len(), 16);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secret_file_rejects_loose_perms_without_overwriting() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("loose.key");
+        std::fs::write(&path, vec![9u8; 32]).expect("seed loose file");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod 0644");
+
+        let result = SecretFile::load_or_create(&path, 32);
+        assert!(matches!(result, Err(SecretError::Unavailable { .. })));
+        assert_eq!(std::fs::read(&path).expect("read back"), vec![9u8; 32]);
+    }
+
+    #[test]
+    fn secret_file_rejects_symlink_on_all_platforms() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let outside = dir.path().join("outside.key");
+        std::fs::write(&outside, vec![3u8; 32]).expect("write outside file");
+
+        let link = dir.path().join("linked.key");
+        #[cfg(unix)]
+        let created = std::os::unix::fs::symlink(&outside, &link);
+        #[cfg(windows)]
+        let created = std::os::windows::fs::symlink_file(&outside, &link);
+        if created.is_err() {
+            return;
+        }
+        assert!(matches!(
+            SecretFile::load_existing(&link, 32),
+            Err(SecretError::Unavailable { .. })
+        ));
+    }
+
+    #[test]
+    fn secret_file_missing_is_not_found() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("missing.key");
+        assert!(matches!(
+            SecretFile::load_existing(&path, 32),
+            Err(SecretError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn secret_material_is_redacted_in_debug() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let material =
+            SecretFile::load_or_create(&dir.path().join("m.key"), 32).expect("bootstrap material");
+        assert_eq!(format!("{material:?}"), "SecretMaterial(<redacted>)");
+        assert_ne!(format!("{:?}", material.expose()), format!("{material:?}"));
     }
 }

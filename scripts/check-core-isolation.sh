@@ -2,14 +2,13 @@
 # -----------------------------------------------------------------------------
 # Architecture gate: the runtime framework must not depend on rust-ef.
 #
-# `rust-webx` (umbrella), `rust-webx-core`, `rust-webx-host` and
-# `rust-webx-engine` are the runtime surface. The ORM adapter crates
-# (`rust-webx-idempotency-ef`, `-auth-ef`, `-pay-ef`, `-ai-ef` in
-# examples/adapters; `rust-webx-outbox-ef` in crates/ef/outbox) are opt-in
-# reference adapters (unpublished) and are allowed to depend on both sides;
-# they must never leak into the core feature graph.
-# Feedback §37 defines the target: no `webx ↔ ef` edge; only reference adapters
-# may link both.
+# `rust-webx`, `rust-webx-core`, `rust-webx-host` and `rust-webx-engine` are
+# the runtime surface. The published ORM adapter crates in `crates/ef/*`
+# (`rust-webx-outbox-ef`, `-readiness-ef`, `-idempotency-ef`, `-auth-ef`,
+# `-pay-ef`, `-ai-quota-ef`, plus the `rust-webx-ef-migrate` CLI) are opt-in
+# integration crates and may depend on both sides; they must never leak into
+# the core feature graph. The runtime crates may not depend on rust-ef at all:
+# no `webx -> ef` edge exists; only the opt-in adapters link both.
 #
 # This check is cheap (metadata only) and runs in CI before a build, so a stray
 # `rust-ef` dependency fails the PR that introduces it instead of a release.

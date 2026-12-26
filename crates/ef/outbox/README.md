@@ -4,7 +4,7 @@ Transactional outbox + inbox durable adapter for [rust-webx](https://github.com/
 backed by [rust-ef](https://github.com/Rust-Framework/rust-ef).
 
 The framework contract, dispatcher and in-memory stores live in `rust-webx-outbox`; this
-reference adapter binds them to the application's database:
+adapter binds them to the application's database:
 
 - `EfOutbox` implements `webx_outbox::IOutbox` on the `webx_outbox` table;
 - `EfInbox` implements `webx_outbox::IInboxStore` on the `webx_inbox` table;
@@ -14,9 +14,9 @@ reference adapter binds them to the application's database:
 ## Register the model and the stores
 
 ```rust,ignore
-use webx_outbox_ef::{register_consistency_model, OutboxEfHostBuilderExt};
+use rust_webx_outbox_ef::{register_consistency_model, OutboxEfHostBuilderExt};
 
-// once, where the DbContext model is registered (before bootstrap/migrate)
+// once, where the DbContext model is registered (before migrate)
 register_consistency_model(&mut ctx);
 
 // in the host
@@ -29,10 +29,34 @@ Host::builder().add_outbox_ef(OutboxOptions::default());
 `add_dbcontext`; each store resolves an owned context from a fresh DI scope per storage
 operation.
 
+## Migrations
+
+The [`MIGRATIONS`](rust_webx_outbox_ef::MIGRATIONS) set (`0001_outbox_init`) creates
+`webx_outbox` and `webx_inbox`. The dead-letter queue reuses `webx_outbox` (rows flagged
+by `dead_lettered_at`); it has no separate table. Assemble the sets of the adapters you
+use into a `MigrationSet`, write the scripts, and run `ctx.migrate(dir)`:
+
+```rust,ignore
+use rust_webx_ef_migrations::{MigrationSet, SqlDialect};
+use rust_webx_outbox_ef::MIGRATIONS;
+
+let set = MigrationSet::new().with(MIGRATIONS)?;
+set.write_to(Path::new("db/migrations"), SqlDialect::Sqlite)?;
+// ctx.migrate("db/migrations").await?;
+```
+
+Each migration carries a per-dialect up/down script (SQLite / PostgreSQL /
+MySQL); `write_to` materializes the variant for the dialect the caller is about
+to migrate. MySQL 8.0 index DDL has no `IF NOT EXISTS` (it runs once after the
+history check).
+
+`ensure_created` / `bootstrap` are test-only shortcuts; production schema changes go
+through versioned migrations.
+
 ## Enqueue in the same transaction as the business write
 
 ```rust,ignore
-use webx_outbox_ef::OutboxDbContextExt;
+use rust_webx_outbox_ef::OutboxDbContextExt;
 
 ctx.use_transaction(|ctx| async move {
     ctx.add(order);
@@ -52,7 +76,7 @@ as "already queued".
 On the consumer side, the claim row, the business write and the commit ride one transaction:
 
 ```rust,ignore
-use webx_outbox_ef::InboxDbContextExt;
+use rust_webx_outbox_ef::InboxDbContextExt;
 
 let claim = ctx.claim_inbox(
     "order-projection",
@@ -84,11 +108,3 @@ if claim == InboxClaim::Started {
   worker, `MaxAttempts` before dead-letter, `RetentionDays` cleanup.
 - **Partition ordering**: rows declaring the same partition key stay sequential; rows
   on different keys may run concurrently, bounded by the `OutboxRelayOptions.max_concurrent_partitions` cap.
-- **No schema at runtime**: the tables are declared as entities and materialized by the
-  official rust-ef migration tooling; `ensure_created`/`bootstrap` is for tests only.
-
-## Reference adapter note
-
-This crate ships with `publish = false`: it is copied into a downstream service, where the
-package name, entities and migrations are owned by that service. The framework never
-resolves it as an external crates.io dependency.

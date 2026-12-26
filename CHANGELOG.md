@@ -2,6 +2,76 @@
 
 All notable changes to **rust-webx** are documented in this file.
 
+## [2.16.0] — 2026-12-26
+
+Four milestones shipped as one additive minor release: M1 contract layer, M2 configuration and
+composition points, M3 adapters and persistence productization, M4 capability ports and toolchain.
+All changes are additive; existing applications need no migration.
+
+### M1 — contract layer
+
+- `webx-pay`: `PaymentEvent` gains `provider_refund_id` / `merchant_refund_id` / `provider_dispute_id` (+ builders); Stripe / WeChat Pay / PayPal / Adyen / Square webhook normalization fills them (Alipay has no async refund notification; documented); Stripe `charge.refund.updated` is detected by payload object shape first.
+- `webx-ai`: `OpenAiError::custom`, `OpenAiErrorBody { kind, code }` (`param` omitted when `None`), `IOpenAiErrorMapper` (requires `UnwindSafe + RefUnwindSafe`, so `OpenAiErrorWriter` stays unwind-safe), `OpenAiErrorWriter::{with_path_prefixes, with_mapper}`; `UsageEvent` gains `capability` / `reservation_id` / `charge_id` / `meters` + `AiCapability` / `MeterUnit` / `MeterQuantity`; `ModelPrice::{from_per_thousand, cost_micros_with}`, `Rounding { Ceil, HalfUp, Floor }`, `StaticCostTable::with_rounding` (legacy per-bucket ceil stays byte-identical by default).
+- `webx-core` / `webx-host`: `ISecretWriter`, `FileSecretStore::read_only`, `SecretMaterial`, `SecretFile::{load_or_create, load_existing, MIN_LEN}`, `AesGcmSecretProtector::from_key_dir`.
+- Design authority: [`docs/design/ai-contracts.md`](docs/design/ai-contracts.md) (new), `payments.md` §6.3.1, `secrets-rotation.md` §2.4.
+
+### M2 — configuration and composition points
+
+- Payment config schema: `ConfigSchema` / `ConfigFieldSchema` / `ConfigFieldKind` / `ConfigSecretClass`; `IPaymentProviderBuilder::{config_schema, validate_settings, assemble_settings, validate_constraints}`; `PaymentProviderBuilders::{schema, validate_settings, assemble_settings}`; the six provider adapters declare their schema and enum constraints (no label/help text; secrets classified; errors carry field paths only).
+- AI gateway composition: `GatewayPrincipal` / `IGatewayPrincipalResolver` / `IdentityPrincipalResolver`; `IApiKeyClaimsPolicy` / `DefaultApiKeyClaimsPolicy` / `StoreApiKeyValidator::with_claims_policy`; `OpenAiWireOptions` / `AiGatewayOptions`; `AiGatewayOptionsHostBuilderExt::add_ai_gateway_with` (separate additive trait; `AiGatewayHostBuilderExt` keeps its 2.15 surface); `OpenAiSseEncoder::with_options`. Principal scope/projection failures use the framework error model (`webx::Error`; `GatewayPrincipal::require_tenant` returns 403), not a new `GatewayError` variant. The default path is frame-identical to 2.15 and no route is added.
+- Payment health probe: `IPaymentProviderHealthProbe` / `ProviderHealth` / `Payments::provider_health`; `IPaymentProvider::health_probe()` defaults to `None`; Stripe (`GET /v1/balance`) and PayPal (`POST /v1/oauth2/token`) implemented; alipay / wechatpay / adyen / square explicitly unsupported.
+- Payment cache invalidation: `PaymentConfigChange` / `IPaymentInvalidationObserver` / `InvalidationReport` / `Payments::apply_config_change` / `with_invalidation_observer`; `invalidate` / `invalidate_provider` / `clear` delegate to the single entry; `invalidate_provider` now notifies the factory for every evicted scope (fix).
+
+### M3 — adapters and persistence
+
+- New crate `rust-webx-ef-migrations`: `SqlDialect` / `SqlScript` (`shared` / `per_dialect` / `for_dialect`) / `SqlMigration { id, description, up, down }` / `MigrationError` / `MigrationSet` (`write_to(root, dialect)` materializes the selected dialect variant into the rust-ef `{id}/up.sql` + `down.sql` layout; duplicate id and conflicting content fail closed).
+- New crate `rust-webx-ef-migrate` (lib `rust_webx_ef_migrate`, bin `webx-ef-migrate`): `--check` first, `--apply` gated by the check, `--format json`; exit codes 0 / 1 / 2; drift = history id missing from the dir + script hash mismatch against the sidecar manifest. PostgreSQL connections honour libpq-style `sslmode` / `sslrootcert` (`verify-ca` / `verify-full` via `native-tls`), and MySQL connections accept sqlx-style `ssl-mode` / `ssl-ca`.
+- New crate `rust-webx-ai-quota-ef`: `EfQuotaStore` / `EfQuotaOptions` / `MIGRATIONS` (`ai_quota_counters`, `ai_quota_leases`); cross-process atomic reserve, `idempotency_key` replay, `expire_stale`, settle + `ai.quota.settled` outbox event in one transaction. `webx-ai`: `IQuotaStore::reserve_idempotent(request, idempotency_key)` (defaulted method that fails closed with 503; `MemoryQuotaStore` / `EfQuotaStore` override it; empty key = 400), `IAsyncQuotaPolicy`, `CachedQuotaPolicy`; `ReserveRequest` keeps its 2.15 shape (literal construction unchanged).
+- New crate `rust-webx-storage-s3`: `S3ObjectStore` (`S3Options` / `S3Transport` / `S3Clock` / `SystemClock`) implementing `IObjectStore` incl. multipart, `presign_put` / `presign_get` and `list_prefix` (ListObjectsV2); SigV4 via `aws-sigv4`. `webx-core`: `ListPage`, `IObjectStore::{presign_get (default None), list_prefix (default 501)}`, `UploadId::{new, as_str}`.
+- EF adapters on the release line: `rust-webx-idempotency-ef`, `rust-webx-auth-ef`, `rust-webx-pay-ef`, `rust-webx-outbox-ef`, `rust-webx-readiness-ef` moved to `crates/ef/*` and published; each exposes `MIGRATIONS` with per-dialect SQLite / PostgreSQL / MySQL scripts and migration-path contract tests (`write_to(dir, dialect)` → `DbContext::migrate` → column-set guard → port round-trip), plus opt-in real-database suites that run the migration path and port contracts against PostgreSQL and MySQL over TLS (MySQL uses `verify_ca` with its CA certificate; PostgreSQL pins its root CA and uses `verify-full`).
+- Design authority: [`docs/design/ef-adapters.md`](docs/design/ef-adapters.md), [`ef-migrate.md`](docs/design/ef-migrate.md), [`storage-s3.md`](docs/design/storage-s3.md) (new), `ai-contracts.md` §6.
+
+### M4 — capability ports and toolchain
+
+- `webx-ai`: non-chat capability ports `IEmbeddingService`, `IFimService`, `IMediaService`, `IBalanceProbe` with request/response types; `CapabilitySet`, `ICapabilityProfile`, `CAPABILITY_PORTS`, `AiServiceRegistry`; `AiCapability::{ALL, bit, from_bit}`. No new `GatewayError` variant (unregistered = `None`, error envelopes reuse `NoProvider` / `Provider(InvalidRequest | Unsupported)`).
+- `webx-pay`: reconciliation port and three-state settlement model — `SettlementKind`, `SettlementStatus { Pending, Settled, Failed }`, `SettlementRecord` (+ builder), `SettlementQuery`, `SettlementBatch`, `ISettlementSource`, `ReconcileOptions`, `MatchVerdict`, `SettlementDiffField`, `SettlementDiff`, `ReconciliationItem`, `ReconciliationReport`, `reconcile`.
+- `webx-build`: `Builder::exclude(pattern)` (`*` does not cross `/`, `**` any depth, `?` one character; backslash and leading `/` normalized); default output is byte-identical.
+- Design authority: `ai-contracts.md` §7, `payments.md` §6.9.
+
+### 简体中文
+
+四个里程碑合并为一个加性 minor 发布：M1 契约层、M2 配置与组合点、M3 适配器与持久化产品化、M4 能力端口与工具链。全部为加性变更，既有应用无需迁移。
+
+**M1 契约层**
+
+- `webx-pay`：`PaymentEvent` 新增 `provider_refund_id` / `merchant_refund_id` / `provider_dispute_id`（+ builder）；Stripe / 微信支付 / PayPal / Adyen / Square 回调归一填充（alipay 无异步退款通知，已文档化）；Stripe `charge.refund.updated` 先按载荷 object 结构判定。
+- `webx-ai`：`OpenAiError::custom`、`OpenAiErrorBody { kind, code }`（`param` 为 `None` 时省略）、`IOpenAiErrorMapper`（以 `UnwindSafe + RefUnwindSafe` 为 supertrait，`OpenAiErrorWriter` 保持 unwind-safe）、`OpenAiErrorWriter::{with_path_prefixes, with_mapper}`；`UsageEvent` 新增 `capability` / `reservation_id` / `charge_id` / `meters` + `AiCapability` / `MeterUnit` / `MeterQuantity`；`ModelPrice::{from_per_thousand, cost_micros_with}`、`Rounding { Ceil, HalfUp, Floor }`、`StaticCostTable::with_rounding`（默认仍为历史逐桶 ceil，字节级一致）。
+- `webx-core` / `webx-host`：`ISecretWriter`、`FileSecretStore::read_only`、`SecretMaterial`、`SecretFile::{load_or_create, load_existing, MIN_LEN}`、`AesGcmSecretProtector::from_key_dir`。
+- 设计权威：[`docs/design/ai-contracts.md`](docs/design/ai-contracts.md)（新建）、`payments.md` §6.3.1、`secrets-rotation.md` §2.4。
+
+**M2 配置与组合点**
+
+- 支付配置 schema：`ConfigSchema` / `ConfigFieldSchema` / `ConfigFieldKind` / `ConfigSecretClass`；`IPaymentProviderBuilder::{config_schema, validate_settings, assemble_settings, validate_constraints}`；`PaymentProviderBuilders::{schema, validate_settings, assemble_settings}`；六家适配器声明 schema 与枚举约束（不含 label/help 文案；密钥分类；错误只含字段路径）。
+- AI 网关组合点：`GatewayPrincipal` / `IGatewayPrincipalResolver` / `IdentityPrincipalResolver`；`IApiKeyClaimsPolicy` / `DefaultApiKeyClaimsPolicy` / `StoreApiKeyValidator::with_claims_policy`；`OpenAiWireOptions` / `AiGatewayOptions`；`AiGatewayOptionsHostBuilderExt::add_ai_gateway_with`（独立加性 trait；`AiGatewayHostBuilderExt` 保持 2.15 表面）；`OpenAiSseEncoder::with_options`。主体作用域/投影失败用框架错误模型表达（`webx::Error`；`GatewayPrincipal::require_tenant` 返回 403），不新增 `GatewayError` 变体。默认路径与 2.15 逐帧等价，不新增路由。
+- 支付健康探测：`IPaymentProviderHealthProbe` / `ProviderHealth` / `Payments::provider_health`；`IPaymentProvider::health_probe()` 默认 `None`；Stripe（`GET /v1/balance`）与 PayPal（`POST /v1/oauth2/token`）真实实现；alipay / wechatpay / adyen / square 显式不支持。
+- 支付缓存失效：`PaymentConfigChange` / `IPaymentInvalidationObserver` / `InvalidationReport` / `Payments::apply_config_change` / `with_invalidation_observer`；`invalidate` / `invalidate_provider` / `clear` 委托单一入口；`invalidate_provider` 现在对每个被驱逐 scope 通知工厂（修正）。
+
+**M3 适配器与持久化**
+
+- 新 crate `rust-webx-ef-migrations`：`SqlDialect` / `SqlScript`（`shared` / `per_dialect` / `for_dialect`）/ `SqlMigration { id, description, up, down }` / `MigrationError` / `MigrationSet`（`write_to(root, dialect)` 按指定方言落盘为 rust-ef 的 `{id}/up.sql` + `down.sql` 布局；重复 id 与内容冲突 fail closed）。
+- 新 crate `rust-webx-ef-migrate`（lib `rust_webx_ef_migrate`，bin `webx-ef-migrate`）：`--check` 优先、`--apply` 受 check 门控、`--format json`；退出码 0 / 1 / 2；漂移 = 历史 id 在目录缺失 + 脚本哈希与侧车清单不符。PostgreSQL 连接支持 libpq 风格 `sslmode` / `sslrootcert`（经 `native-tls` 做 `verify-ca` / `verify-full`），MySQL 连接接受 sqlx 风格 `ssl-mode` / `ssl-ca`。
+- 新 crate `rust-webx-ai-quota-ef`：`EfQuotaStore` / `EfQuotaOptions` / `MIGRATIONS`（`ai_quota_counters`、`ai_quota_leases`）；跨进程原子 reserve、`idempotency_key` 重放、`expire_stale`、settle 同事务写 `ai.quota.settled` outbox 事件。`webx-ai`：`IQuotaStore::reserve_idempotent(request, idempotency_key)`（带默认实现的加性方法，未覆写时 fail-closed 503；`MemoryQuotaStore` / `EfQuotaStore` 覆写；空 key = 400）、`IAsyncQuotaPolicy`、`CachedQuotaPolicy`；`ReserveRequest` 保持 2.15 形态（字面量构造不变）。
+- 新 crate `rust-webx-storage-s3`：`S3ObjectStore`（`S3Options` / `S3Transport` / `S3Clock` / `SystemClock`）实现 `IObjectStore`，含 multipart、`presign_put` / `presign_get`、`list_prefix`（ListObjectsV2）；SigV4 由 `aws-sigv4` 完成。`webx-core`：`ListPage`、`IObjectStore::{presign_get（默认 None）, list_prefix（默认 501）}`、`UploadId::{new, as_str}`。
+- EF 适配器进入发布线：`rust-webx-idempotency-ef`、`rust-webx-auth-ef`、`rust-webx-pay-ef`、`rust-webx-outbox-ef`、`rust-webx-readiness-ef` 迁入 `crates/ef/*` 并发布；各自暴露 `MIGRATIONS`（按方言给出 SQLite / PostgreSQL / MySQL 脚本）与迁移路径契约测试（`write_to(dir, dialect)` → `DbContext::migrate` → 列集守卫 → 端口往返），并提供可选真实库套件：在 PostgreSQL / MySQL 上经 TLS 实跑迁移路径与端口契约（MySQL 用其 CA 证书做 `verify_ca`；PostgreSQL 固定根 CA 做 `verify-full`）。
+- 设计权威：[`docs/design/ef-adapters.md`](docs/design/ef-adapters.md)、[`ef-migrate.md`](docs/design/ef-migrate.md)、[`storage-s3.md`](docs/design/storage-s3.md)（新建）、`ai-contracts.md` §6。
+
+**M4 能力端口与工具链**
+
+- `webx-ai`：非 chat 能力端口 `IEmbeddingService`、`IFimService`、`IMediaService`、`IBalanceProbe` 及请求/响应类型；`CapabilitySet`、`ICapabilityProfile`、`CAPABILITY_PORTS`、`AiServiceRegistry`；`AiCapability::{ALL, bit, from_bit}`。不新增 `GatewayError` 变体（未注册 = `None`，错误信封复用 `NoProvider` / `Provider(InvalidRequest | Unsupported)`）。
+- `webx-pay`：对账端口与三态结算模型——`SettlementKind`、`SettlementStatus { Pending, Settled, Failed }`、`SettlementRecord`（+ builder）、`SettlementQuery`、`SettlementBatch`、`ISettlementSource`、`ReconcileOptions`、`MatchVerdict`、`SettlementDiffField`、`SettlementDiff`、`ReconciliationItem`、`ReconciliationReport`、`reconcile`。
+- `webx-build`：`Builder::exclude(pattern)`（`*` 不跨 `/`、`**` 任意深度、`?` 单字符；反斜杠与前导 `/` 归一）；默认输出字节级不变。
+- 设计权威：`ai-contracts.md` §7、`payments.md` §6.9。
+
 ## [2.15.0] — 2026-12-24
 
 ### English

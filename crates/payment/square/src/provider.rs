@@ -39,12 +39,12 @@ use webx_host::health::HealthCheckSpec;
 use webx_host::health::HealthStatus;
 use webx_host::server::HostBuilder;
 use webx_pay::{
-    AccountId, AccountSet, CaptureMode, ClientAction, CreatePayment, CurrencyScope,
-    IPaymentProvider, IPaymentProviderBuilder, IPaymentProviderFactory, IPaymentWebhookVerifier,
-    Money, PaymentAccount, PaymentError, PaymentFlow, PaymentFlowKind, PaymentIntent,
-    PaymentMethod, PaymentOption, PaymentProviderConfig, PaymentScope, PaymentStatus,
-    PaymentsServiceCollectionExt, ProviderCapabilities, ProviderId, Refund, RefundCommand,
-    RefundStatus, WebhookCapability,
+    AccountId, AccountSet, CaptureMode, ClientAction, ConfigFieldSchema, ConfigSchema,
+    CreatePayment, CurrencyScope, IPaymentProvider, IPaymentProviderBuilder,
+    IPaymentProviderFactory, IPaymentWebhookVerifier, Money, PaymentAccount, PaymentError,
+    PaymentFlow, PaymentFlowKind, PaymentIntent, PaymentMethod, PaymentOption,
+    PaymentProviderConfig, PaymentScope, PaymentStatus, PaymentsServiceCollectionExt,
+    ProviderCapabilities, ProviderId, Refund, RefundCommand, RefundStatus, WebhookCapability,
 };
 
 use crate::mapping::{
@@ -863,17 +863,61 @@ impl IPaymentProviderBuilder for SquareProviderBuilder {
         PROVIDER
     }
 
+    fn config_schema(&self) -> ConfigSchema {
+        ConfigSchema::new(vec![
+            ConfigFieldSchema::array("accounts")
+                .field(ConfigFieldSchema::string("id").default_value("default"))
+                .field(
+                    ConfigFieldSchema::string("access_token")
+                        .required()
+                        .secret(),
+                )
+                .field(ConfigFieldSchema::string("signature_key").secret())
+                .field(ConfigFieldSchema::string("location_id"))
+                .field(ConfigFieldSchema::string("application_id"))
+                .field(
+                    ConfigFieldSchema::string("api_version")
+                        .default_value(crate::options::DEFAULT_API_VERSION),
+                )
+                .field(ConfigFieldSchema::string("environment").default_value("production"))
+                .field(ConfigFieldSchema::string("api_base")),
+            ConfigFieldSchema::string("default_account"),
+            ConfigFieldSchema::string("webhook_url"),
+            ConfigFieldSchema::integer("timeout_seconds").default_value(30),
+            ConfigFieldSchema::integer("connect_timeout_seconds").default_value(5),
+            ConfigFieldSchema::boolean("allow_private_networks").default_value(false),
+        ])
+    }
+
+    fn validate_constraints(&self, settings: &Value) -> Result<(), PaymentError> {
+        let Some(accounts) = settings.get("accounts").and_then(Value::as_array) else {
+            return Ok(());
+        };
+        for (index, account) in accounts.iter().enumerate() {
+            let Some(environment) = account.get("environment").and_then(Value::as_str) else {
+                continue;
+            };
+            if !matches!(environment, "production" | "sandbox") {
+                return Err(PaymentError::config(
+                    PROVIDER,
+                    format!("accounts[{index}].environment: expected one of production, sandbox"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn build(
         &self,
         config: &PaymentProviderConfig,
     ) -> Result<Arc<dyn IPaymentProvider>, PaymentError> {
-        let options: SquareOptions =
-            serde_json::from_value(config.settings.clone()).map_err(|error| {
-                PaymentError::config(
-                    PROVIDER,
-                    format!("invalid Square provider settings: {error}"),
-                )
-            })?;
+        let settings = self.assemble_settings(&config.settings)?;
+        let options: SquareOptions = serde_json::from_value(settings).map_err(|error| {
+            PaymentError::config(
+                PROVIDER,
+                format!("invalid Square provider settings: {error}"),
+            )
+        })?;
         let provider = SquareProvider::new(options);
         provider.validate()?;
         Ok(Arc::new(provider))
@@ -1360,5 +1404,140 @@ mod tests {
         let provider = factory.resolve(&scope()).await.unwrap();
         assert_eq!(provider.id(), ProviderId::Square);
         assert_eq!(provider.accounts().len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod config_schema {
+    use super::*;
+
+    fn fixture() -> Value {
+        json!({
+            "accounts": [{
+                "id": "acct",
+                "access_token": "ACCESS_TOKEN_FIXTURE",
+                "signature_key": "SIGNATURE_KEY_FIXTURE",
+                "location_id": "LOCATION_ID",
+                "application_id": "APPLICATION_ID",
+                "api_version": crate::options::DEFAULT_API_VERSION,
+                "environment": "production"
+            }],
+            "default_account": "acct",
+            "webhook_url": "https://example.com/webhook",
+            "timeout_seconds": 30,
+            "connect_timeout_seconds": 5,
+            "allow_private_networks": false
+        })
+    }
+
+    fn assert_covered(fixture: &Value, schema: &ConfigSchema, path: &str) {
+        let Some(object) = fixture.as_object() else {
+            return;
+        };
+        for (key, value) in object {
+            let field = schema
+                .field(key)
+                .unwrap_or_else(|| panic!("undeclared key {path}.{key}"));
+            let child_schema = ConfigSchema::new(field.fields.clone());
+            match value {
+                Value::Object(child) => assert_covered(
+                    &Value::Object(child.clone()),
+                    &child_schema,
+                    &format!("{path}.{key}"),
+                ),
+                Value::Array(items) => {
+                    for (index, item) in items.iter().enumerate() {
+                        assert_covered(item, &child_schema, &format!("{path}[{index}]"));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn schema_covers_every_fixture_key() {
+        assert_covered(&fixture(), &SquareProviderBuilder.config_schema(), "");
+    }
+
+    #[test]
+    fn declared_defaults_match_serde_defaults() {
+        let schema = SquareProviderBuilder.config_schema();
+        let default = SquareOptions::default();
+        assert_eq!(
+            schema.field("timeout_seconds").unwrap().default,
+            Some(json!(default.timeout_seconds))
+        );
+        assert_eq!(
+            schema.field("connect_timeout_seconds").unwrap().default,
+            Some(json!(default.connect_timeout_seconds))
+        );
+        assert_eq!(
+            schema.field("allow_private_networks").unwrap().default,
+            Some(json!(default.allow_private_networks))
+        );
+        let account = schema.field("accounts").unwrap();
+        let account_id = account
+            .fields
+            .iter()
+            .find(|field| field.key == "id")
+            .unwrap();
+        assert_eq!(account_id.default, Some(json!("default")));
+        let api_version = account
+            .fields
+            .iter()
+            .find(|field| field.key == "api_version")
+            .unwrap();
+        assert_eq!(
+            api_version.default,
+            Some(json!(crate::options::DEFAULT_API_VERSION))
+        );
+        let environment = account
+            .fields
+            .iter()
+            .find(|field| field.key == "environment")
+            .unwrap();
+        assert_eq!(environment.default, Some(json!("production")));
+    }
+
+    #[test]
+    fn assembled_fixture_deserializes_to_options() {
+        let assembled = SquareProviderBuilder
+            .assemble_settings(&fixture())
+            .expect("assemble fixture settings");
+        let options: SquareOptions = serde_json::from_value(assembled).expect("deserialize");
+        assert_eq!(options.timeout_seconds, 30);
+        assert_eq!(options.accounts.len(), 1);
+    }
+
+    #[test]
+    fn missing_required_field_reports_field_path() {
+        let error = SquareProviderBuilder
+            .validate_settings(&json!({ "accounts": [{}] }))
+            .expect_err("missing access_token");
+        assert!(matches!(error, PaymentError::Config { .. }));
+        assert!(
+            error.to_string().contains("accounts[0].access_token"),
+            "{}",
+            error.to_string()
+        );
+    }
+
+    #[test]
+    fn invalid_environment_is_a_constraint_error() {
+        let error = SquareProviderBuilder
+            .validate_settings(&json!({
+                "accounts": [{
+                    "access_token": "ACCESS_TOKEN_FIXTURE",
+                    "environment": "staging"
+                }]
+            }))
+            .expect_err("invalid environment");
+        assert!(matches!(error, PaymentError::Config { .. }));
+        assert!(
+            error.to_string().contains("accounts[0].environment"),
+            "{}",
+            error.to_string()
+        );
     }
 }

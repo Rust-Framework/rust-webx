@@ -174,6 +174,94 @@ impl IQuotaPolicy for StaticQuotaPolicy {
     }
 }
 
+/// Async policy port for distributed quota stores.
+///
+/// The synchronous [`IQuotaPolicy`] cannot await a database/cache lookup;
+/// distributed adapters resolve limits through this port instead. A failed
+/// lookup is reported as [`QuotaError::Unavailable`] so a caller can fail
+/// closed rather than serving an unbounded request on a stale copy.
+#[async_trait]
+pub trait IAsyncQuotaPolicy: Send + Sync {
+    /// Limits that apply to `key`; [`QuotaLimits::unlimited`] for none.
+    async fn limits_for(&self, key: &QuotaKey) -> Result<QuotaLimits, QuotaError>;
+}
+
+/// Process-local positive TTL cache in front of an async [`IAsyncQuotaPolicy`].
+///
+/// Every resolved limit (including unlimited) is cached for `ttl`. A policy
+/// change lands after at most the TTL, unless [`CachedQuotaPolicy::invalidate`]
+/// (or [`CachedQuotaPolicy::invalidate_all`]) drops the entry explicitly. A
+/// refresh failure propagates to the caller; stale cached limits are never
+/// served to paper over a failed inner lookup.
+pub struct CachedQuotaPolicy<P: IAsyncQuotaPolicy> {
+    inner: P,
+    ttl: Duration,
+    entries: Mutex<HashMap<QuotaKey, (Instant, QuotaLimits)>>,
+}
+
+impl<P: IAsyncQuotaPolicy> CachedQuotaPolicy<P> {
+    /// Wrap `inner` with a positive-result TTL cache.
+    pub fn new(inner: P, ttl: Duration) -> Self {
+        Self {
+            inner,
+            ttl,
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Resolve limits for `key`, serving a live cached entry when present and
+    /// otherwise refreshing from the inner policy. A successful refresh is
+    /// cached; an inner failure is returned without falling back to a stale
+    /// entry.
+    pub async fn refresh(&self, key: &QuotaKey) -> Result<QuotaLimits, QuotaError> {
+        if let Some(limits) = self.cached(key) {
+            return Ok(limits);
+        }
+        let limits = self.inner.limits_for(key).await?;
+        self.entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(key.clone(), (Instant::now(), limits.clone()));
+        Ok(limits)
+    }
+
+    /// Return the cached limits for `key` if the entry is still live; `None`
+    /// when absent or expired. Does not call the inner policy.
+    pub fn cached(&self, key: &QuotaKey) -> Option<QuotaLimits> {
+        let now = Instant::now();
+        self.entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(key)
+            .and_then(|(inserted, limits)| {
+                (now.duration_since(*inserted) < self.ttl).then(|| limits.clone())
+            })
+    }
+
+    /// Drop the cached entry for `key` (call on a policy-change event).
+    pub fn invalidate(&self, key: &QuotaKey) {
+        self.entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(key);
+    }
+
+    /// Drop every cached entry (bulk policy change).
+    pub fn invalidate_all(&self) {
+        self.entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+    }
+}
+
+#[async_trait]
+impl<P: IAsyncQuotaPolicy> IAsyncQuotaPolicy for CachedQuotaPolicy<P> {
+    async fn limits_for(&self, key: &QuotaKey) -> Result<QuotaLimits, QuotaError> {
+        self.refresh(key).await
+    }
+}
+
 /// A reservation request.
 #[derive(Debug, Clone)]
 pub struct ReserveRequest {
@@ -292,6 +380,30 @@ pub trait IQuotaStore: Send + Sync {
     /// Reserve `request` atomically or fail with [`QuotaError`].
     async fn reserve(&self, request: ReserveRequest) -> Result<Reservation, QuotaError>;
 
+    /// Reserve `request` idempotently under the operation's `idempotency_key`.
+    ///
+    /// While an active lease carrying the same `(request.key, idempotency_key)`
+    /// exists, the store returns that original [`Reservation`] without counting
+    /// the estimate a second time; otherwise it reserves normally and binds the
+    /// new lease to the key until it is settled, released or expires.
+    ///
+    /// This is the operation-boundary entry point for replay protection.
+    /// [`reserve`](Self::reserve) keeps its shape and never replays. The
+    /// default implementation fails closed with [`QuotaError::Unavailable`]
+    /// (503) for stores that cannot provide replay protection, so a missing
+    /// implementation never silently double-charges. An empty key is rejected
+    /// with [`QuotaError::Invalid`] (400).
+    async fn reserve_idempotent(
+        &self,
+        request: ReserveRequest,
+        idempotency_key: &str,
+    ) -> Result<Reservation, QuotaError> {
+        let _ = (request, idempotency_key);
+        Err(QuotaError::Unavailable(
+            "this quota store does not support idempotent reservations".to_string(),
+        ))
+    }
+
     /// Replace the estimate with real usage/cost and release the concurrency
     /// slot. Idempotent: a repeated call for the same lease is a no-op.
     async fn settle(
@@ -338,10 +450,13 @@ struct KeyState {
 }
 
 struct ActiveLease {
+    lease_id: String,
     expires_at: Instant,
     reserved_tokens: u64,
     reserved_cost_micros: u64,
     streams: u32,
+    lease_ttl: Duration,
+    idempotency_key: Option<String>,
 }
 
 impl KeyState {
@@ -431,9 +546,14 @@ impl MemoryQuotaStore {
     }
 }
 
-#[async_trait]
-impl IQuotaStore for MemoryQuotaStore {
-    async fn reserve(&self, request: ReserveRequest) -> Result<Reservation, QuotaError> {
+impl MemoryQuotaStore {
+    /// Shared reservation path; `idempotency_key` is the operation-boundary
+    /// replay key (`None` for plain [`IQuotaStore::reserve`]).
+    fn reserve_with(
+        &self,
+        request: ReserveRequest,
+        idempotency_key: Option<&str>,
+    ) -> Result<Reservation, QuotaError> {
         let mut inner = self
             .inner
             .lock()
@@ -444,6 +564,27 @@ impl IQuotaStore for MemoryQuotaStore {
         // Always expire this key's own leases so a short TTL frees its slot
         // even while the global scan is throttled.
         inner.purge_key(&request.key, now);
+
+        // Idempotent replay: an active lease carrying the same idempotency key
+        // is reused as-is, without charging the estimate a second time.
+        if let Some(idempotency_key) = idempotency_key {
+            if let Some(state) = inner.states.get(&request.key) {
+                if let Some(lease) = state
+                    .active
+                    .values()
+                    .find(|lease| lease.idempotency_key.as_deref() == Some(idempotency_key))
+                {
+                    return Ok(Reservation {
+                        lease_id: lease.lease_id.clone(),
+                        key: request.key,
+                        reserved_tokens: lease.reserved_tokens,
+                        reserved_cost_micros: lease.reserved_cost_micros,
+                        concurrency_streams: lease.streams,
+                        lease_ttl: lease.lease_ttl,
+                    });
+                }
+            }
+        }
 
         let limits = self.policy.limits_for(&request.key);
         let lease_seq = inner.next_lease;
@@ -521,10 +662,13 @@ impl IQuotaStore for MemoryQuotaStore {
         state.active.insert(
             lease_id.clone(),
             ActiveLease {
+                lease_id: lease_id.clone(),
                 expires_at: now + lease_ttl,
                 reserved_tokens: request.estimated_tokens,
                 reserved_cost_micros: request.estimated_cost_micros,
                 streams: request.streams,
+                lease_ttl,
+                idempotency_key: idempotency_key.map(str::to_string),
             },
         );
 
@@ -536,6 +680,26 @@ impl IQuotaStore for MemoryQuotaStore {
             concurrency_streams: request.streams,
             lease_ttl,
         })
+    }
+}
+
+#[async_trait]
+impl IQuotaStore for MemoryQuotaStore {
+    async fn reserve(&self, request: ReserveRequest) -> Result<Reservation, QuotaError> {
+        self.reserve_with(request, None)
+    }
+
+    async fn reserve_idempotent(
+        &self,
+        request: ReserveRequest,
+        idempotency_key: &str,
+    ) -> Result<Reservation, QuotaError> {
+        if idempotency_key.is_empty() {
+            return Err(QuotaError::Invalid(
+                "idempotency key must not be empty".to_string(),
+            ));
+        }
+        self.reserve_with(request, Some(idempotency_key))
     }
 
     async fn settle(
@@ -860,5 +1024,134 @@ mod tests {
         assert_eq!(QuotaError::Unavailable("down".into()).http_status(), 503);
         assert_eq!(QuotaError::Invalid("bad".into()).http_status(), 400);
         assert_eq!(QuotaError::Unavailable("down".into()).retry_after(), None);
+    }
+
+    #[tokio::test]
+    async fn idempotent_replay_returns_the_same_reservation_without_recounting() {
+        let store = store(QuotaLimits::default().requests_per_minute(1));
+
+        let first = store
+            .reserve_idempotent(ReserveRequest::new(key(), 0), "idem-1")
+            .await
+            .expect("first reservation");
+        let replay = store
+            .reserve_idempotent(ReserveRequest::new(key(), 0), "idem-1")
+            .await
+            .expect("replayed reservation");
+
+        assert_eq!(first.lease_id, replay.lease_id);
+        assert_eq!(first.reserved_tokens, replay.reserved_tokens);
+
+        // The replay did not consume a second request slot: a fresh key (no
+        // idempotency key) and a different idempotency key both exceed the limit.
+        assert!(matches!(
+            store
+                .reserve(ReserveRequest::new(key(), 0))
+                .await
+                .expect_err("no second slot without the replay key"),
+            QuotaError::Exceeded {
+                dimension: QuotaDimension::RequestsPerMinute,
+                ..
+            }
+        ));
+        assert!(matches!(
+            store
+                .reserve_idempotent(ReserveRequest::new(key(), 0), "idem-2")
+                .await
+                .expect_err("a different idempotency key takes a new slot"),
+            QuotaError::Exceeded {
+                dimension: QuotaDimension::RequestsPerMinute,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn cached_policy_serves_hit_and_refreshes_after_invalidation() {
+        let calls = Arc::new(Mutex::new(0u32));
+        let inner = RecordingPolicy::new(calls.clone(), QuotaLimits::unlimited());
+        let cached = CachedQuotaPolicy::new(inner, Duration::from_secs(60));
+        let key = key();
+
+        let first = cached.refresh(&key).await.expect("first refresh");
+        let second = cached.refresh(&key).await.expect("cached hit");
+        assert_eq!(first, second);
+        assert_eq!(*calls.lock().unwrap(), 1, "inner is called once on a hit");
+        assert_eq!(cached.cached(&key), Some(first));
+
+        cached.invalidate(&key);
+        assert!(cached.cached(&key).is_none());
+        cached
+            .refresh(&key)
+            .await
+            .expect("refresh after invalidate");
+        assert_eq!(*calls.lock().unwrap(), 2, "invalidated entry is refreshed");
+
+        cached.invalidate_all();
+        assert!(cached.cached(&key).is_none());
+    }
+
+    #[tokio::test]
+    async fn cached_policy_entry_expires_after_ttl() {
+        let calls = Arc::new(Mutex::new(0u32));
+        let inner = RecordingPolicy::new(calls.clone(), QuotaLimits::unlimited());
+        let cached = CachedQuotaPolicy::new(inner, Duration::from_millis(1));
+        let key = key();
+
+        cached.refresh(&key).await.expect("refresh");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert!(cached.cached(&key).is_none(), "entry is past its TTL");
+        cached.refresh(&key).await.expect("refresh after expiry");
+        assert_eq!(*calls.lock().unwrap(), 2, "expired entry is refreshed");
+    }
+
+    #[tokio::test]
+    async fn cached_policy_propagates_inner_failure_without_stale_fallback() {
+        let calls = Arc::new(Mutex::new(0u32));
+        let inner = RecordingPolicy::failing(calls.clone());
+        let cached = CachedQuotaPolicy::new(inner, Duration::from_secs(60));
+        let key = key();
+
+        let error = cached.refresh(&key).await.expect_err("inner failure");
+        assert!(matches!(error, QuotaError::Unavailable(_)));
+        assert!(cached.cached(&key).is_none(), "no stale entry is cached");
+        assert_eq!(*calls.lock().unwrap(), 1);
+    }
+
+    /// Async policy helper used by the cached-policy tests above.
+    struct RecordingPolicy {
+        calls: Arc<Mutex<u32>>,
+        limits: QuotaLimits,
+        fail: bool,
+    }
+
+    impl RecordingPolicy {
+        fn new(calls: Arc<Mutex<u32>>, limits: QuotaLimits) -> Self {
+            Self {
+                calls,
+                limits,
+                fail: false,
+            }
+        }
+
+        fn failing(calls: Arc<Mutex<u32>>) -> Self {
+            Self {
+                calls,
+                limits: QuotaLimits::unlimited(),
+                fail: true,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl IAsyncQuotaPolicy for RecordingPolicy {
+        async fn limits_for(&self, _key: &QuotaKey) -> Result<QuotaLimits, QuotaError> {
+            *self.calls.lock().unwrap() += 1;
+            if self.fail {
+                Err(QuotaError::Unavailable("policy lookup failed".into()))
+            } else {
+                Ok(self.limits.clone())
+            }
+        }
     }
 }

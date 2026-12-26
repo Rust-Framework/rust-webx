@@ -10,6 +10,7 @@ use crate::error::PaymentError;
 use crate::events::PaymentEvent;
 use crate::factory::IPaymentServiceFactory;
 use crate::ids::{ProviderId, TenantId};
+use crate::invalidation::{IPaymentInvalidationObserver, InvalidationReport, PaymentConfigChange};
 use crate::model::{CreatePayment, PaymentAccount, PaymentIntent, Refund, RefundCommand};
 use crate::money::Money;
 use crate::provider::IPaymentProvider;
@@ -66,6 +67,7 @@ pub struct Payments {
     cache: RwLock<HashMap<PaymentScope, CacheEntry>>,
     inflight: Mutex<HashMap<PaymentScope, Arc<Mutex<()>>>>,
     options: PaymentRuntimeOptions,
+    invalidation_observer: Option<Arc<dyn IPaymentInvalidationObserver>>,
 }
 
 impl std::fmt::Debug for Payments {
@@ -84,6 +86,7 @@ impl Payments {
             cache: RwLock::new(HashMap::new()),
             inflight: Mutex::new(HashMap::new()),
             options,
+            invalidation_observer: None,
         }
     }
 
@@ -95,6 +98,18 @@ impl Payments {
     /// Runtime cache policy.
     pub fn options(&self) -> &PaymentRuntimeOptions {
         &self.options
+    }
+
+    /// Attach an invalidation observer (audit / metrics / testing).
+    ///
+    /// The observer is invoked synchronously once after every
+    /// [`Self::apply_config_change`]; its callback must not block.
+    pub fn with_invalidation_observer(
+        mut self,
+        observer: Arc<dyn IPaymentInvalidationObserver>,
+    ) -> Self {
+        self.invalidation_observer = Some(observer);
+        self
     }
 
     /// Resolve (and cache) the provider for `scope`.
@@ -134,20 +149,109 @@ impl Payments {
     }
 
     /// Drop the cached provider for `scope`.
+    ///
+    /// Thin wrapper over [`Self::apply_config_change`]; kept for 2.x
+    /// compatibility.
     pub fn invalidate(&self, scope: impl Into<PaymentScope>) {
-        let scope = scope.into();
-        write_cache(&self.cache).remove(&scope);
-        self.factory.invalidate(&scope);
+        let _ = self.apply_config_change(scope.into());
     }
 
     /// Drop every cached provider of `provider`.
+    ///
+    /// Thin wrapper over [`Self::apply_config_change`]; kept for 2.x
+    /// compatibility.
     pub fn invalidate_provider(&self, provider: &ProviderId) {
-        write_cache(&self.cache).retain(|scope, _| scope.provider() != provider);
+        let _ = self.apply_config_change(provider.clone());
     }
 
     /// Drop the whole cache.
+    ///
+    /// Thin wrapper over [`Self::apply_config_change`]; kept for 2.x
+    /// compatibility.
     pub fn clear(&self) {
-        write_cache(&self.cache).clear();
+        let _ = self.apply_config_change(PaymentConfigChange::All);
+    }
+
+    /// Apply a configuration change through the single controlled invalidation
+    /// entry: evict the matching cached providers, notify the service factory
+    /// for every evicted scope, record the outcome and invoke the attached
+    /// observer.
+    ///
+    /// - [`PaymentConfigChange::Scope`]: evict that scope (`evicted = 1` on a
+    ///   hit, `0` otherwise) and notify the factory once, even when the scope
+    ///   was not cached (matches the 2.16 `invalidate` behaviour).
+    /// - [`PaymentConfigChange::Provider`]: evict every scope of that provider
+    ///   and notify the factory once per evicted scope (`factory_notified ==
+    ///   evicted`); other providers' entries are retained.
+    /// - [`PaymentConfigChange::All`]: evict the whole cache and notify the
+    ///   factory once per evicted scope (`factory_notified == evicted`).
+    ///
+    /// The operation is idempotent: a repeated change reports `evicted = 0`
+    /// (a [`PaymentConfigChange::Scope`] change still notifies the factory
+    /// once).
+    pub fn apply_config_change(
+        &self,
+        change: impl Into<PaymentConfigChange>,
+    ) -> InvalidationReport {
+        let change = change.into();
+        let evicted_scopes: Vec<PaymentScope>;
+
+        match &change {
+            PaymentConfigChange::Scope(scope) => {
+                let mut cache = write_cache(&self.cache);
+                let removed = cache.remove(scope).is_some();
+                drop(cache);
+                // Preserve 2.16 semantics: notify the factory once whether or
+                // not the scope was cached.
+                self.factory.invalidate(scope);
+                evicted_scopes = removed.then_some(scope.clone()).into_iter().collect();
+            }
+            PaymentConfigChange::Provider(provider) => {
+                let mut cache = write_cache(&self.cache);
+                evicted_scopes = cache
+                    .extract_if(|scope, _| scope.provider() == provider)
+                    .map(|(scope, _)| scope)
+                    .collect();
+                drop(cache);
+                for scope in &evicted_scopes {
+                    self.factory.invalidate(scope);
+                }
+            }
+            PaymentConfigChange::All => {
+                let mut cache = write_cache(&self.cache);
+                evicted_scopes = cache.drain().map(|(scope, _)| scope).collect();
+                drop(cache);
+                for scope in &evicted_scopes {
+                    self.factory.invalidate(scope);
+                }
+            }
+        }
+
+        let evicted = evicted_scopes.len();
+        let factory_notified = match &change {
+            PaymentConfigChange::Scope(_) => 1,
+            PaymentConfigChange::Provider(_) | PaymentConfigChange::All => evicted,
+        };
+
+        let report = InvalidationReport {
+            change: change.clone(),
+            evicted,
+            factory_notified,
+        };
+
+        tracing::info!(
+            target: "webx_pay::invalidation",
+            change = ?change,
+            evicted = evicted,
+            factory_notified = factory_notified,
+            "payment provider cache invalidated"
+        );
+
+        if let Some(observer) = &self.invalidation_observer {
+            observer.on_invalidated(&change, &report);
+        }
+
+        report
     }
 
     /// Number of currently cached provider instances.

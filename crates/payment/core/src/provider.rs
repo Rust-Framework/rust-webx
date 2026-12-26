@@ -7,6 +7,7 @@ use webx_core::action::Response;
 use crate::capabilities::ProviderCapabilities;
 use crate::error::PaymentError;
 use crate::events::PaymentEvent;
+use crate::health::IPaymentProviderHealthProbe;
 use crate::ids::ProviderId;
 use crate::model::{CreatePayment, PaymentAccount, PaymentIntent, Refund, RefundCommand};
 use crate::money::Money;
@@ -102,6 +103,15 @@ pub trait IPaymentProvider: Send + Sync {
     /// Static validation: required fields, parseable keys/certificates,
     /// HTTPS endpoints, supported currencies. Must not perform network calls.
     fn validate(&self) -> Result<(), PaymentError>;
+
+    /// Optional real-time readiness probe.
+    ///
+    /// Default `None`: the adapter explicitly does not support a verified
+    /// read-only ping. Adapters that expose one return `Some(self)`; the probe
+    /// must only call read-only endpoints and must not reveal secrets.
+    fn health_probe(&self) -> Option<&dyn IPaymentProviderHealthProbe> {
+        None
+    }
 
     /// Create a payment (or a hosted checkout intent).
     async fn create_payment(

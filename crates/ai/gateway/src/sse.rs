@@ -13,6 +13,7 @@ use std::task::{Context, Poll};
 use webx::SseEvent;
 use webx_ai::{FinishReason, GatewayError, OpenAiError, StreamEvent};
 
+use crate::options::OpenAiWireOptions;
 use crate::response::{finish_reason, usage_json};
 
 /// Adapts canonical stream events to OpenAI SSE frames.
@@ -23,13 +24,15 @@ pub struct OpenAiSseEncoder<S> {
     created: u64,
     pending: VecDeque<SseEvent>,
     terminated: bool,
+    wire: OpenAiWireOptions,
 }
 
 impl<S> OpenAiSseEncoder<S>
 where
     S: Stream<Item = Result<StreamEvent, GatewayError>> + Unpin,
 {
-    /// Wrap a canonical stream for the public `model` alias.
+    /// Wrap a canonical stream for the public `model` alias with the default
+    /// wire options (usage frame on, `[DONE]` sentinel on).
     pub fn new(inner: S, model: impl Into<String>) -> Self {
         Self {
             inner,
@@ -38,7 +41,14 @@ where
             created: unix_secs(),
             pending: VecDeque::new(),
             terminated: false,
+            wire: OpenAiWireOptions::default(),
         }
+    }
+
+    /// Replace the wire frame options.
+    pub fn with_options(mut self, options: OpenAiWireOptions) -> Self {
+        self.wire = options;
+        self
     }
 
     fn chunk(&self, choices: Value, usage: Option<Value>) -> SseEvent {
@@ -152,8 +162,10 @@ where
                     }
                 }
                 Poll::Ready(Some(Ok(StreamEvent::Usage(usage)))) => {
-                    let chunk = this.usage_chunk(usage);
-                    this.pending.push_back(chunk);
+                    if this.wire.include_usage_frame {
+                        let chunk = this.usage_chunk(usage);
+                        this.pending.push_back(chunk);
+                    }
                 }
                 Poll::Ready(Some(Ok(StreamEvent::Done(reason)))) => {
                     let chunk = this.finish_chunk(&reason);
@@ -162,16 +174,22 @@ where
                 Poll::Ready(Some(Ok(StreamEvent::Error(error)))) => {
                     this.pending
                         .push_back(Self::error_chunk(&GatewayError::Provider(error)));
-                    this.pending.push_back(Self::done());
+                    if this.wire.done_sentinel {
+                        this.pending.push_back(Self::done());
+                    }
                     this.terminated = true;
                 }
                 Poll::Ready(Some(Err(error))) => {
                     this.pending.push_back(Self::error_chunk(&error));
-                    this.pending.push_back(Self::done());
+                    if this.wire.done_sentinel {
+                        this.pending.push_back(Self::done());
+                    }
                     this.terminated = true;
                 }
                 Poll::Ready(None) => {
-                    this.pending.push_back(Self::done());
+                    if this.wire.done_sentinel {
+                        this.pending.push_back(Self::done());
+                    }
                     this.terminated = true;
                 }
                 Poll::Pending => return Poll::Pending,
@@ -214,6 +232,17 @@ mod tests {
             .await
     }
 
+    async fn collect_with(
+        events: Vec<Result<StreamEvent, GatewayError>>,
+        wire: OpenAiWireOptions,
+    ) -> Vec<SseEvent> {
+        OpenAiSseEncoder::new(stream::iter(events), "fast")
+            .with_options(wire)
+            .map(|event| event.expect("event"))
+            .collect()
+            .await
+    }
+
     fn data(event: &SseEvent) -> String {
         String::from_utf8(event.data.to_vec()).expect("utf8")
     }
@@ -239,5 +268,41 @@ mod tests {
         assert_eq!(frames.len(), 2);
         assert!(data(&frames[0]).contains("server_error"));
         assert_eq!(data(&frames[1]), "[DONE]");
+    }
+
+    #[tokio::test]
+    async fn usage_frame_disabled_omits_the_usage_chunk() {
+        let wire = OpenAiWireOptions::new().with_usage_frame(false);
+        let frames = collect_with(events(), wire).await;
+        // role + 2 deltas + finish + done: the usage chunk is dropped.
+        assert_eq!(frames.len(), 5);
+        assert!(frames
+            .iter()
+            .all(|frame| !data(frame).contains("\"usage\"")));
+        assert_eq!(data(&frames[4]), "[DONE]");
+    }
+
+    #[tokio::test]
+    async fn done_sentinel_disabled_omits_the_sentinel_on_success() {
+        let wire = OpenAiWireOptions::new().with_done_sentinel(false);
+        let frames = collect_with(events(), wire).await;
+        // role + 2 deltas + usage + finish: no trailing sentinel.
+        assert_eq!(frames.len(), 5);
+        assert!(frames.iter().all(|frame| data(frame) != "[DONE]"));
+        assert!(data(&frames[4]).contains("\"finish_reason\":\"stop\""));
+    }
+
+    #[tokio::test]
+    async fn done_sentinel_disabled_omits_the_sentinel_on_error() {
+        let wire = OpenAiWireOptions::new().with_done_sentinel(false);
+        let frames = collect_with(
+            vec![Err(GatewayError::Provider(
+                webx_ai::ProviderError::Unavailable("down".into()),
+            ))],
+            wire,
+        )
+        .await;
+        assert_eq!(frames.len(), 1, "error frame only; no sentinel");
+        assert!(data(&frames[0]).contains("server_error"));
     }
 }

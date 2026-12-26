@@ -11,10 +11,11 @@ use webx_host::health::HealthCheckSpec;
 use webx_host::health::HealthStatus;
 use webx_host::server::HostBuilder;
 use webx_pay::{
-    AccountId, AccountSet, CaptureMode, ClientAction, CreatePayment, CurrencyScope,
-    IPaymentProvider, IPaymentProviderBuilder, IPaymentProviderFactory, IPaymentWebhookVerifier,
-    Money, PaymentAccount, PaymentError, PaymentFlow, PaymentFlowKind, PaymentIntent,
-    PaymentMethod, PaymentOption, PaymentProviderConfig, PaymentScope, PaymentStatus,
+    AccountId, AccountSet, CaptureMode, ClientAction, ConfigFieldSchema, ConfigSchema,
+    CreatePayment, CurrencyScope, IPaymentProvider, IPaymentProviderBuilder,
+    IPaymentProviderFactory, IPaymentProviderHealthProbe, IPaymentWebhookVerifier, Money,
+    PaymentAccount, PaymentError, PaymentFlow, PaymentFlowKind, PaymentIntent, PaymentMethod,
+    PaymentOption, PaymentProviderConfig, PaymentScope, PaymentStatus,
     PaymentsServiceCollectionExt, ProviderCapabilities, ProviderId, Refund, RefundCommand,
     WebhookCapability,
 };
@@ -58,7 +59,7 @@ impl std::fmt::Debug for StripeAccount {
 }
 
 #[derive(Debug, Clone, Copy)]
-enum Verb {
+pub(crate) enum Verb {
     Get,
     Post,
 }
@@ -128,14 +129,14 @@ impl StripeProvider {
         }
     }
 
-    fn account_for(
+    pub(crate) fn account_for(
         &self,
         requested: Option<&AccountId>,
     ) -> Result<&Arc<StripeAccount>, PaymentError> {
         self.account_set()?.resolve(requested)
     }
 
-    async fn send(
+    pub(crate) async fn send(
         &self,
         account: &StripeAccount,
         verb: Verb,
@@ -587,6 +588,10 @@ impl IPaymentProvider for StripeProvider {
             .map_err(|error| PaymentError::config(PROVIDER, error.clone()))
     }
 
+    fn health_probe(&self) -> Option<&dyn IPaymentProviderHealthProbe> {
+        Some(self)
+    }
+
     async fn create_payment(
         &self,
         scope: &PaymentScope,
@@ -952,17 +957,34 @@ impl IPaymentProviderBuilder for StripeProviderBuilder {
         PROVIDER
     }
 
+    fn config_schema(&self) -> ConfigSchema {
+        ConfigSchema::new(vec![
+            ConfigFieldSchema::array("accounts")
+                .field(ConfigFieldSchema::string("id").default_value("default"))
+                .field(ConfigFieldSchema::string("secret_key").required().secret())
+                .field(ConfigFieldSchema::string("publishable_key"))
+                .field(ConfigFieldSchema::string("webhook_secret").secret())
+                .field(ConfigFieldSchema::boolean("live"))
+                .field(ConfigFieldSchema::string("api_version")),
+            ConfigFieldSchema::string("default_account"),
+            ConfigFieldSchema::string("api_base").default_value("https://api.stripe.com"),
+            ConfigFieldSchema::integer("timeout_seconds").default_value(30),
+            ConfigFieldSchema::integer("connect_timeout_seconds").default_value(5),
+            ConfigFieldSchema::boolean("allow_private_networks").default_value(false),
+        ])
+    }
+
     fn build(
         &self,
         config: &PaymentProviderConfig,
     ) -> Result<Arc<dyn IPaymentProvider>, PaymentError> {
-        let options: StripeOptions =
-            serde_json::from_value(config.settings.clone()).map_err(|error| {
-                PaymentError::config(
-                    PROVIDER,
-                    format!("invalid Stripe provider settings: {error}"),
-                )
-            })?;
+        let settings = self.assemble_settings(&config.settings)?;
+        let options: StripeOptions = serde_json::from_value(settings).map_err(|error| {
+            PaymentError::config(
+                PROVIDER,
+                format!("invalid Stripe provider settings: {error}"),
+            )
+        })?;
         let provider = StripeProvider::new(options);
         provider.validate()?;
         Ok(Arc::new(provider))
@@ -1059,5 +1081,111 @@ mod tests {
     async fn stripe_satisfies_the_payment_provider_contract() {
         let provider = StripeProvider::new(StripeOptions::new("fixture-key", "fixture-webhook"));
         webx_pay::testing::payment_provider_contract(&provider).await;
+    }
+}
+
+#[cfg(test)]
+mod config_schema {
+    use super::*;
+
+    fn fixture() -> Value {
+        json!({
+            "accounts": [{
+                "id": "acct",
+                "secret_key": "sk_test_fixture",
+                "publishable_key": "pk_test_fixture",
+                "webhook_secret": "whsec_fixture",
+                "live": false,
+                "api_version": "2025-09-24"
+            }],
+            "default_account": "acct",
+            "api_base": "https://api.stripe.com",
+            "timeout_seconds": 30,
+            "connect_timeout_seconds": 5,
+            "allow_private_networks": false
+        })
+    }
+
+    fn assert_covered(fixture: &Value, schema: &ConfigSchema, path: &str) {
+        let Some(object) = fixture.as_object() else {
+            return;
+        };
+        for (key, value) in object {
+            let field = schema
+                .field(key)
+                .unwrap_or_else(|| panic!("undeclared key {path}.{key}"));
+            let child_schema = ConfigSchema::new(field.fields.clone());
+            match value {
+                Value::Object(child) => assert_covered(
+                    &Value::Object(child.clone()),
+                    &child_schema,
+                    &format!("{path}.{key}"),
+                ),
+                Value::Array(items) => {
+                    for (index, item) in items.iter().enumerate() {
+                        assert_covered(item, &child_schema, &format!("{path}[{index}]"));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn schema_covers_every_fixture_key() {
+        assert_covered(&fixture(), &StripeProviderBuilder.config_schema(), "");
+    }
+
+    #[test]
+    fn declared_defaults_match_serde_defaults() {
+        let schema = StripeProviderBuilder.config_schema();
+        let default = StripeOptions::default();
+        assert_eq!(
+            schema.field("api_base").unwrap().default,
+            Some(json!(default.api_base))
+        );
+        assert_eq!(
+            schema.field("timeout_seconds").unwrap().default,
+            Some(json!(default.timeout_seconds))
+        );
+        assert_eq!(
+            schema.field("connect_timeout_seconds").unwrap().default,
+            Some(json!(default.connect_timeout_seconds))
+        );
+        assert_eq!(
+            schema.field("allow_private_networks").unwrap().default,
+            Some(json!(default.allow_private_networks))
+        );
+        let account_id = schema
+            .field("accounts")
+            .unwrap()
+            .fields
+            .iter()
+            .find(|field| field.key == "id")
+            .unwrap();
+        assert_eq!(account_id.default, Some(json!("default")));
+    }
+
+    #[test]
+    fn assembled_fixture_deserializes_to_options() {
+        let assembled = StripeProviderBuilder
+            .assemble_settings(&fixture())
+            .expect("assemble fixture settings");
+        let options: StripeOptions = serde_json::from_value(assembled).expect("deserialize");
+        assert_eq!(options.timeout_seconds, 30);
+        assert_eq!(options.accounts.len(), 1);
+    }
+
+    #[test]
+    fn missing_required_field_reports_field_path() {
+        let error = StripeProviderBuilder
+            .validate_settings(&json!({ "accounts": [{}] }))
+            .expect_err("missing secret_key");
+        assert!(matches!(error, PaymentError::Config { .. }));
+        assert!(
+            error.to_string().contains("accounts[0].secret_key"),
+            "{}",
+            error.to_string()
+        );
     }
 }

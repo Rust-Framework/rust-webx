@@ -50,12 +50,12 @@ use webx_host::health::HealthCheckSpec;
 use webx_host::health::HealthStatus;
 use webx_host::server::HostBuilder;
 use webx_pay::{
-    AccountId, AccountSet, CaptureMode, ClientAction, CreatePayment, Currency, CurrencyScope,
-    IPaymentProvider, IPaymentProviderBuilder, IPaymentProviderFactory, IPaymentWebhookVerifier,
-    PaymentAccount, PaymentError, PaymentFlow, PaymentFlowKind, PaymentIntent, PaymentMethod,
-    PaymentOption, PaymentProviderConfig, PaymentScope, PaymentStatus,
-    PaymentsServiceCollectionExt, ProviderCapabilities, ProviderId, Refund, RefundCommand,
-    RefundStatus, WebhookCapability,
+    AccountId, AccountSet, CaptureMode, ClientAction, ConfigFieldSchema, ConfigSchema,
+    CreatePayment, Currency, CurrencyScope, IPaymentProvider, IPaymentProviderBuilder,
+    IPaymentProviderFactory, IPaymentWebhookVerifier, PaymentAccount, PaymentError, PaymentFlow,
+    PaymentFlowKind, PaymentIntent, PaymentMethod, PaymentOption, PaymentProviderConfig,
+    PaymentScope, PaymentStatus, PaymentsServiceCollectionExt, ProviderCapabilities, ProviderId,
+    Refund, RefundCommand, RefundStatus, WebhookCapability,
 };
 
 use crate::mapping::{
@@ -909,17 +909,68 @@ impl IPaymentProviderBuilder for AlipayProviderBuilder {
         PROVIDER
     }
 
+    fn config_schema(&self) -> ConfigSchema {
+        ConfigSchema::new(vec![
+            ConfigFieldSchema::array("accounts")
+                .field(ConfigFieldSchema::string("id").default_value("default"))
+                .field(ConfigFieldSchema::string("app_id").required())
+                .field(
+                    ConfigFieldSchema::string("private_key_pem")
+                        .required()
+                        .secret(),
+                )
+                .field(
+                    ConfigFieldSchema::object("mode")
+                        .field(ConfigFieldSchema::string("mode"))
+                        .field(ConfigFieldSchema::string("alipay_public_key_pem").secret())
+                        .field(ConfigFieldSchema::string("app_cert_pem").secret())
+                        .field(ConfigFieldSchema::string("alipay_public_cert_pem").secret())
+                        .field(ConfigFieldSchema::string("alipay_root_cert_pem").secret()),
+                )
+                .field(ConfigFieldSchema::string("notify_url"))
+                .field(ConfigFieldSchema::string("return_url"))
+                .field(ConfigFieldSchema::boolean("live")),
+            ConfigFieldSchema::string("default_account"),
+            ConfigFieldSchema::string("gateway"),
+            ConfigFieldSchema::boolean("sandbox").default_value(false),
+            ConfigFieldSchema::integer("timeout_seconds").default_value(30),
+            ConfigFieldSchema::integer("connect_timeout_seconds").default_value(5),
+            ConfigFieldSchema::boolean("allow_private_networks").default_value(false),
+        ])
+    }
+
+    fn validate_constraints(&self, settings: &Value) -> Result<(), PaymentError> {
+        let Some(accounts) = settings.get("accounts").and_then(Value::as_array) else {
+            return Ok(());
+        };
+        for (index, account) in accounts.iter().enumerate() {
+            let Some(mode) = account.get("mode") else {
+                continue;
+            };
+            let Some(tag) = mode.get("mode").and_then(Value::as_str) else {
+                continue;
+            };
+            if !matches!(tag, "public_key" | "certificate") {
+                return Err(PaymentError::config(
+                    PROVIDER,
+                    format!("accounts[{index}].mode.mode: expected one of public_key, certificate"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn build(
         &self,
         config: &PaymentProviderConfig,
     ) -> Result<Arc<dyn IPaymentProvider>, PaymentError> {
-        let options: AlipayOptions =
-            serde_json::from_value(config.settings.clone()).map_err(|error| {
-                PaymentError::config(
-                    PROVIDER,
-                    format!("invalid Alipay provider settings: {error}"),
-                )
-            })?;
+        let settings = self.assemble_settings(&config.settings)?;
+        let options: AlipayOptions = serde_json::from_value(settings).map_err(|error| {
+            PaymentError::config(
+                PROVIDER,
+                format!("invalid Alipay provider settings: {error}"),
+            )
+        })?;
         let provider = AlipayProvider::new(options);
         provider.validate()?;
         Ok(Arc::new(provider))
@@ -1381,5 +1432,135 @@ mod tests {
         }
         let provider = AlipayProvider::with_client(test_support::options(), Arc::new(UnusedClient));
         assert!(provider.validate().is_ok());
+    }
+}
+
+#[cfg(test)]
+mod config_schema {
+    use super::*;
+    use serde_json::json;
+
+    fn fixture() -> Value {
+        json!({
+            "accounts": [{
+                "id": "acct",
+                "app_id": "2021000000000001",
+                "private_key_pem": "PRIVATE_KEY_FIXTURE",
+                "mode": {
+                    "mode": "public_key",
+                    "alipay_public_key_pem": "PUBLIC_KEY_FIXTURE"
+                },
+                "notify_url": "https://example.com/notify",
+                "return_url": "https://example.com/return",
+                "live": true
+            }],
+            "default_account": "acct",
+            "sandbox": false,
+            "timeout_seconds": 30,
+            "connect_timeout_seconds": 5,
+            "allow_private_networks": false
+        })
+    }
+
+    fn assert_covered(fixture: &Value, schema: &ConfigSchema, path: &str) {
+        let Some(object) = fixture.as_object() else {
+            return;
+        };
+        for (key, value) in object {
+            let field = schema
+                .field(key)
+                .unwrap_or_else(|| panic!("undeclared key {path}.{key}"));
+            let child_schema = ConfigSchema::new(field.fields.clone());
+            match value {
+                Value::Object(child) => assert_covered(
+                    &Value::Object(child.clone()),
+                    &child_schema,
+                    &format!("{path}.{key}"),
+                ),
+                Value::Array(items) => {
+                    for (index, item) in items.iter().enumerate() {
+                        assert_covered(item, &child_schema, &format!("{path}[{index}]"));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn schema_covers_every_fixture_key() {
+        assert_covered(&fixture(), &AlipayProviderBuilder.config_schema(), "");
+    }
+
+    #[test]
+    fn declared_defaults_match_serde_defaults() {
+        let schema = AlipayProviderBuilder.config_schema();
+        let default = AlipayOptions::default();
+        assert_eq!(
+            schema.field("sandbox").unwrap().default,
+            Some(json!(default.sandbox))
+        );
+        assert_eq!(
+            schema.field("timeout_seconds").unwrap().default,
+            Some(json!(default.timeout_seconds))
+        );
+        assert_eq!(
+            schema.field("connect_timeout_seconds").unwrap().default,
+            Some(json!(default.connect_timeout_seconds))
+        );
+        assert_eq!(
+            schema.field("allow_private_networks").unwrap().default,
+            Some(json!(default.allow_private_networks))
+        );
+        let account_id = schema
+            .field("accounts")
+            .unwrap()
+            .fields
+            .iter()
+            .find(|field| field.key == "id")
+            .unwrap();
+        assert_eq!(account_id.default, Some(json!("default")));
+    }
+
+    #[test]
+    fn assembled_fixture_deserializes_to_options() {
+        let assembled = AlipayProviderBuilder
+            .assemble_settings(&fixture())
+            .expect("assemble fixture settings");
+        let options: AlipayOptions = serde_json::from_value(assembled).expect("deserialize");
+        assert_eq!(options.timeout_seconds, 30);
+        assert_eq!(options.accounts.len(), 1);
+    }
+
+    #[test]
+    fn missing_required_field_reports_field_path() {
+        let error = AlipayProviderBuilder
+            .validate_settings(&json!({ "accounts": [{}] }))
+            .expect_err("missing app_id");
+        assert!(matches!(error, PaymentError::Config { .. }));
+        assert!(
+            error.to_string().contains("accounts[0].app_id"),
+            "{}",
+            error.to_string()
+        );
+    }
+
+    #[test]
+    fn invalid_key_mode_tag_is_a_constraint_error() {
+        let error = AlipayProviderBuilder
+            .validate_settings(&json!({
+                "accounts": [{
+                    "app_id": "2021000000000001",
+                    "private_key_pem": "PRIVATE_KEY_FIXTURE",
+                    "mode": { "mode": "oauth" }
+                }]
+            }))
+            .expect_err("invalid mode tag");
+        assert!(matches!(error, PaymentError::Config { .. }));
+        assert!(
+            error.to_string().contains("accounts[0].mode.mode"),
+            "{}",
+            error.to_string()
+        );
     }
 }

@@ -1,0 +1,42 @@
+[package]
+name = "rust-webx-auth-ef"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+documentation.workspace = true
+description = "rust-ef-backed durable refresh-token and browser-session stores for rust-webx"
+readme = "README.md"
+keywords = ["web", "auth", "refresh-token", "session", "rust-ef"]
+categories = ["web-programming", "database"]
+
+[lib]
+name = "webx_auth_ef"
+
+[dependencies]
+rust-webx-core.workspace = true
+rust-webx-ef-migrations.workspace = true
+rust-ef.workspace = true
+async-trait.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+# Optional real-database providers, only needed by the env-driven `#[ignore]`
+# tests (`cargo test -p rust-webx-auth-ef --features postgres,mysql -- --ignored`).
+rust-ef-postgres = { workspace = true, optional = true }
+rust-ef-mysql = { workspace = true, optional = true }
+
+[dev-dependencies]
+rust-ef-sqlite.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+native-tls.workspace = true
+tempfile.workspace = true
+
+[features]
+postgres = ["dep:rust-ef-postgres"]
+mysql = ["dep:rust-ef-mysql"]
+
+[lints]
+workspace = true
